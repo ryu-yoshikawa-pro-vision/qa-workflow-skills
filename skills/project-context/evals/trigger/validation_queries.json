@@ -1,34 +1,12 @@
 [
-  {
-    "query": "別案件のProject Contextを勝手に選ばず、同名候補の重複を検出して。",
-    "should_trigger": true
-  },
-  {
-    "query": "Project Contextのrequired keyと旧文書互換を調べて。",
-    "should_trigger": true
-  },
-  {
-    "query": "編集可能な正本と生成専用一覧を調査して配置合意を記録して。",
-    "should_trigger": true
-  },
-  {
-    "query": "保存先にCASがないならProject Contextの保存を停止して。",
-    "should_trigger": true
-  },
-  {
-    "query": "製品機能IDの階層を作って。",
-    "should_trigger": false
-  },
-  {
-    "query": "製品の機能影響なしを決めて。",
-    "should_trigger": false
-  },
-  {
-    "query": "この新しい機能の仕様根拠を確定して。",
-    "should_trigger": false
-  },
-  {
-    "query": "Product Riskを数値評価して。",
-    "should_trigger": false
-  }
+  { "query": "指定したProject Contextの必要項目だけ確認して。", "should_trigger": true },
+  { "query": "案件固有の用語とQA目的をProject Contextへ整理して。", "should_trigger": true },
+  { "query": "Project ContextのSection 12/13を既存DEC/ASM IDを保って更新して。", "should_trigger": true },
+  { "query": "通常QA作業にProject Contextは必須ですか。", "should_trigger": false },
+  { "query": "CASなしでProject Contextを保存する方法を調べて。", "should_trigger": true },
+  { "query": "登録済みProject Contextの共通制約と用語を今回のQA成果物へ反映して。", "should_trigger": true },
+  { "query": "製品機能IDの階層を作って。", "should_trigger": false },
+  { "query": "製品の機能影響なしを決めて。", "should_trigger": false },
+  { "query": "この新しい機能の仕様根拠を確定して。", "should_trigger": false },
+  { "query": "Product Riskを数値評価して。", "should_trigger": false }
 ]

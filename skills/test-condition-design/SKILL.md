@@ -1,6 +1,6 @@
 ---
 name: test-condition-design
-description: テスト要求を条件・観点へ展開し、同値分割、境界値・Domain、Decision Table、状態遷移、CRUD、組合せ・分類木、文法、schema/UI、Random、Metamorphic等のカバレッジ基準と項目を定義するSkill。候補母集団と扱いを管理し、テストケース設計前に必要なカバレッジを具体化するときに使用する。
+description: Test Requirementが合意済み、技法が選択済み、または技法名が指定され具体的なCoverage設計を求められたとき、例外scenario Coverageと個別case作成前のTest Condition/Coverage Criteria/Itemを設計するために使用する。入力分布からRandom Testingを使うかという採否だけの依頼はtest-analysisへ渡す。Domain Testingの各borderに対するinner/outer point、高Risk TRの境界・状態・権限、CRUD Testingのmissing operation/consistency sequence、Metamorphic Testingのrelation/source input/follow-up/expected relation、固定PCG32 seedによるRandom Testingのinput/sample count/completionを具体化する。Syntax-Based Testingではreachable/unreachable productionとmutation obligationをcase設計前のCoverage Criteria/Itemにする。技法採否だけはtest-analysis、条件・Coverageから操作と期待結果の揃った個別caseを作る作業はtest-case-designへ渡す。
 ---
 
 # テスト観点・条件設計

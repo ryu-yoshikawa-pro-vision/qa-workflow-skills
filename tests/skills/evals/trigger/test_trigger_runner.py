@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import tempfile
@@ -156,6 +157,42 @@ class SelectionAndIsolationTests(unittest.TestCase):
             self.assertEqual(names, run.repository_skills())
             self.assertTrue(all((root / n / "SKILL.md").is_file() for n in names))
             self.assertFalse(any((root / n / "evals").exists() for n in names))
+            codex_names = run.build_workspace(Path(temp), client="codex")
+            codex_root = Path(temp) / ".agents" / "skills"
+            self.assertEqual(codex_names, names)
+            self.assertTrue(all((codex_root / n / "SKILL.md").is_file() for n in names))
+            self.assertFalse(any((codex_root / n / "evals").exists() for n in names))
+
+    def test_attempt_workspaces_are_independent_copies(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            template = root / "template"
+            skill = template / ".agents" / "skills" / "example" / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("original\n", encoding="utf-8")
+            product = template / "product"
+            product.mkdir(parents=True)
+            (product / "source.txt").write_text("source\n", encoding="utf-8")
+            (root / "first").mkdir()
+            (root / "second").mkdir()
+
+            first = run.make_attempt_workspace(template, root / "first")
+            second = run.make_attempt_workspace(template, root / "second")
+            (first / ".agents" / "skills" / "example" / "SKILL.md").write_text(
+                "changed\n", encoding="utf-8"
+            )
+
+            self.assertEqual(
+                (second / ".agents" / "skills" / "example" / "SKILL.md").read_text(
+                    encoding="utf-8"
+                ),
+                "original\n",
+            )
+            self.assertEqual(
+                (second / "product" / "source.txt").read_text(encoding="utf-8"),
+                "source\n",
+            )
+            self.assertEqual(skill.read_text(encoding="utf-8"), "original\n")
 
     def test_parent_session_variables_and_user_config_do_not_leak(self) -> None:
         with mock.patch.dict(
@@ -227,6 +264,387 @@ class SkillMdReadTests(unittest.TestCase):
         self.assertEqual(
             run.skill_loads(text), [("a", "read_skill_md"), ("b", "skill_tool")]
         )
+
+
+class CodexObservationTests(unittest.TestCase):
+    @staticmethod
+    def completed_read(
+        command: str, exit_code: int = 0, aggregated_output: str = ""
+    ) -> dict:
+        return {
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "command": command,
+                "exit_code": exit_code,
+                "aggregated_output": aggregated_output,
+            },
+        }
+
+    def test_exact_skill_markdown_read_counts_if_a_later_shell_command_fails(
+        self,
+    ) -> None:
+        command = (
+            '/bin/bash -lc "cat /tmp/work/.agents/skills/feature-analysis/SKILL.md '
+            '&& rg --files /tmp/work/no-matches"'
+        )
+        output = "---\nname: feature-analysis\ndescription: inspect changes\n---\n"
+        event = self.completed_read(command, 1, output)
+        self.assertEqual(
+            run.codex_skill_loads_in_event(event),
+            [("feature-analysis", "read_skill_md")],
+        )
+
+    def test_failed_exact_skill_read_without_frontmatter_is_not_a_load(self) -> None:
+        command = (
+            '/bin/bash -lc "cat /tmp/work/.agents/skills/feature-analysis/SKILL.md '
+            '&& rg --files /tmp/work/no-matches"'
+        )
+        self.assertEqual(
+            run.codex_skill_loads_in_event(
+                self.completed_read(
+                    command,
+                    1,
+                    "cat: SKILL.md: No such file or directory\n",
+                )
+            ),
+            [],
+        )
+        for unrelated in (
+            "cat /tmp/work/.agents/skills/feature-analysis/references/guidance.md",
+            "rg --files /tmp/work/.agents/skills/feature-analysis/SKILL.md",
+            "cat /tmp/work/product/SKILL.md",
+            "cat /tmp/work/.agents/skills/feature-analysis/nested/SKILL.md",
+        ):
+            self.assertEqual(
+                run.codex_skill_loads_in_event(self.completed_read(unrelated)), []
+            )
+
+    def test_early_skill_read_is_valid_but_no_trigger_requires_completed_turn(
+        self,
+    ) -> None:
+        started = json.dumps({"type": "thread.started"})
+        loaded = json.dumps(
+            self.completed_read(
+                "cat /tmp/work/.agents/skills/feature-analysis/SKILL.md"
+            )
+        )
+        completed = json.dumps({"type": "turn.completed"})
+        self.assertEqual(
+            run.classify_codex_attempt(
+                stream(started, loaded),
+                timed_out=False,
+                returncode=-9,
+                early_skill=True,
+            ),
+            "valid",
+        )
+        self.assertEqual(
+            run.classify_codex_attempt(
+                stream(started, completed), timed_out=False, returncode=0
+            ),
+            "valid",
+        )
+        self.assertEqual(
+            run.classify_codex_attempt(started, timed_out=False, returncode=0),
+            "invalid_no_result",
+        )
+        self.assertEqual(
+            run.classify_codex_attempt(stream(started), timed_out=True, returncode=-9),
+            "invalid_timeout",
+        )
+        self.assertEqual(
+            run.classify_codex_attempt(
+                stream(started, json.dumps({"type": "turn.failed"})),
+                timed_out=False,
+                returncode=1,
+            ),
+            "invalid_error",
+        )
+
+    def test_web_search_invalidates_repository_only_attempt(self) -> None:
+        started = json.dumps({"type": "thread.started"})
+        search = json.dumps(
+            {
+                "type": "item.started",
+                "item": {"type": "web_search", "query": "external query"},
+            }
+        )
+        completed = json.dumps({"type": "turn.completed"})
+        self.assertEqual(
+            run.classify_codex_attempt(
+                stream(started, search, completed),
+                timed_out=False,
+                returncode=0,
+            ),
+            "invalid_external_tool",
+        )
+
+    def test_external_mcp_invalidates_but_codex_inventory_does_not(self) -> None:
+        started = json.dumps({"type": "thread.started"})
+        completed = json.dumps({"type": "turn.completed"})
+
+        def mcp(server: str) -> str:
+            return json.dumps(
+                {
+                    "type": "item.started",
+                    "item": {
+                        "type": "mcp_tool_call",
+                        "server": server,
+                        "tool": "list_resources",
+                    },
+                }
+            )
+
+        for server, expected in (
+            ("codex_apps", "invalid_external_tool"),
+            (None, "invalid_external_tool"),
+            ("codex", "valid"),
+        ):
+            with self.subTest(server=server):
+                event = json.loads(mcp(server))
+                if server is None:
+                    del event["item"]["server"]
+                self.assertEqual(
+                    run.classify_codex_attempt(
+                        stream(started, json.dumps(event), completed),
+                        timed_out=False,
+                        returncode=0,
+                    ),
+                    expected,
+                )
+
+    def test_outside_workspace_paths_are_rejected_but_workspace_paths_are_allowed(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            workdir = Path(temporary) / "attempt" / "workspace"
+            workdir.mkdir(parents=True)
+            inside = {
+                "type": "item.started",
+                "item": {
+                    "type": "command_execution",
+                    "command": (
+                        f"/bin/bash -lc 'cat {workdir}/.agents/skills/example/SKILL.md'"
+                    ),
+                },
+            }
+            system_command = {
+                "type": "item.started",
+                "item": {
+                    "type": "command_execution",
+                    "command": "/bin/bash -lc '/usr/bin/rg --files .'",
+                },
+            }
+            glob_pattern = {
+                "type": "item.started",
+                "item": {
+                    "type": "command_execution",
+                    "command": "/bin/bash -lc \"rg --files -g '!/.git'\"",
+                },
+            }
+            outside = {
+                "type": "item.started",
+                "item": {
+                    "type": "command_execution",
+                    "command": "/bin/bash -lc 'cat /tmp/shared/fixture.json'",
+                },
+            }
+            parent = {
+                "type": "item.started",
+                "item": {
+                    "type": "command_execution",
+                    "command": "/bin/bash -lc 'find ../../other-repo -type f'",
+                },
+            }
+            home = {
+                "type": "item.started",
+                "item": {
+                    "type": "command_execution",
+                    "command": "/bin/bash -lc 'cat ~/.codex/skills/private/SKILL.md'",
+                },
+            }
+            outside_cwd = {
+                "type": "item.started",
+                "item": {
+                    "type": "command_execution",
+                    "command": "pwd",
+                    "cwd": "/tmp/shared",
+                },
+            }
+
+            self.assertFalse(run.codex_command_uses_outside_workspace(inside, workdir))
+            self.assertFalse(
+                run.codex_command_uses_outside_workspace(system_command, workdir)
+            )
+            self.assertFalse(
+                run.codex_command_uses_outside_workspace(glob_pattern, workdir)
+            )
+            for event in (outside, parent, home, outside_cwd):
+                with self.subTest(command=event["item"]["command"]):
+                    self.assertTrue(
+                        run.codex_command_uses_outside_workspace(event, workdir)
+                    )
+
+    def test_outside_workspace_attempt_status_is_invalid(self) -> None:
+        started = json.dumps({"type": "thread.started"})
+        completed = json.dumps({"type": "turn.completed"})
+        self.assertEqual(
+            run.classify_codex_attempt(
+                stream(started, completed),
+                timed_out=False,
+                returncode=0,
+                outside_workspace=True,
+            ),
+            "invalid_out_of_workspace",
+        )
+
+    def test_parent_session_identity_is_removed_without_dropping_safety_env(
+        self,
+    ) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CODEX_SESSION_ID": "parent-session",
+                "CODEX_THREAD_ID": "parent-thread",
+                "CODEX_TOOL_CALL_ID": "parent-tool",
+                "CODEX_SANDBOX_NETWORK_DISABLED": "1",
+                "KEEP_ME": "yes",
+            },
+        ):
+            env = run.clean_codex_environment()
+        for name in ("CODEX_SESSION_ID", "CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID"):
+            self.assertNotIn(name, env)
+        self.assertEqual(env["CODEX_SANDBOX_NETWORK_DISABLED"], "1")
+        self.assertEqual(env["KEEP_ME"], "yes")
+
+    def test_early_skill_read_terminates_and_reaps_codex_process(self) -> None:
+        started = json.dumps({"type": "thread.started"})
+
+        class FakeProcess:
+            pid = 2**30
+
+            def __init__(self) -> None:
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO()
+                self.returncode = None
+                self.killed = False
+                self.waited = False
+
+            def kill(self) -> None:
+                self.killed = True
+                self.returncode = -9
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def wait(self, timeout: int | None = None) -> int:
+                self.waited = True
+                return self.returncode or 0
+
+        process = FakeProcess()
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.object(run.subprocess, "Popen", return_value=process) as popen,
+        ):
+            event = json.dumps(
+                self.completed_read(
+                    f"cat {temporary}/.agents/skills/test-case-design/SKILL.md"
+                )
+            )
+            process.stdout = io.StringIO(started + "\n" + event + "\n")
+            result = run.run_codex_attempt(
+                {
+                    "query_id": "test-case-design:validation:pos:0",
+                    "skill": "test-case-design",
+                    "should_trigger": True,
+                    "query": "Use test-case-design.",
+                },
+                1,
+                workdir=Path(temporary),
+                model="gpt-6-luna",
+                timeout=30,
+                log_dir=Path(temporary) / "logs",
+            )
+
+        command = popen.call_args.args[0]
+        self.assertEqual(command[command.index("--disable") + 1], "apps")
+        self.assertIn("mcp_servers={}", command)
+        self.assertIn('web_search="disabled"', command)
+        self.assertNotIn("web_search_request", command)
+        self.assertIn("--ignore-user-config", command)
+        self.assertEqual(command[command.index("--sandbox") + 1], "workspace-write")
+        self.assertTrue(process.killed)
+        self.assertTrue(process.waited)
+        self.assertEqual(result["status"], "valid")
+        self.assertEqual(result["invoked_skills"], ["test-case-design"])
+
+    def test_outside_workspace_command_stops_before_later_skill_result(self) -> None:
+        started = json.dumps({"type": "thread.started"})
+        external = json.dumps(
+            {
+                "type": "item.started",
+                "item": {
+                    "type": "command_execution",
+                    "command": "/bin/bash -lc 'cat /tmp/shared/fixture.json'",
+                },
+            }
+        )
+        later_skill_read = json.dumps(
+            self.completed_read(
+                "cat /tmp/work/.agents/skills/test-case-design/SKILL.md"
+            )
+        )
+
+        class FakeProcess:
+            pid = 2**30
+
+            def __init__(self) -> None:
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO(
+                    "\n".join((started, external, later_skill_read)) + "\n"
+                )
+                self.returncode = None
+                self.killed = False
+                self.waited = False
+
+            def kill(self) -> None:
+                self.killed = True
+                self.returncode = -9
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def wait(self, timeout: int | None = None) -> int:
+                self.waited = True
+                return self.returncode or 0
+
+        process = FakeProcess()
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.object(run.subprocess, "Popen", return_value=process),
+        ):
+            result = run.run_codex_attempt(
+                {
+                    "query_id": "test-case-design:validation:pos:0",
+                    "skill": "test-case-design",
+                    "should_trigger": True,
+                    "query": "Use test-case-design.",
+                },
+                1,
+                workdir=Path(temporary) / "workspace",
+                model="gpt-6-luna",
+                timeout=30,
+                log_dir=Path(temporary) / "logs",
+            )
+            with Path(result["event_log_ref"]).open(encoding="utf-8") as log:
+                self.assertEqual(len(log.readlines()), 2)
+
+        self.assertTrue(process.killed)
+        self.assertTrue(process.waited)
+        self.assertEqual(result["status"], "invalid_out_of_workspace")
+        self.assertEqual(result["invoked_skills"], [])
+        self.assertFalse(result["target_triggered"])
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@
 
 1. 対象repoとcommit、TCまたは明示testware ref、必要run、build、対象環境・権限、実行入口chain、設定、fixture/hook、データ準備・依存先を確認する。
 2. scriptやpackage managerの入口とpre/post chainを読み、runner管理setup/teardownとrun外の準備・cleanupを区別する。静的解析も外部I/O・ファイル変更・秘密情報に関する権限を確認する。
-3. 副作用はscope単位で最大回数とcleanupを記録する。実行状態不明のattemptも起こり得る副作用を消費したものとし、未確認なら再実行しない。共有資源のreservationは実providerのreadbackが必須で、単なるフラグやoperation claimでは代用できない。
+3. 副作用はscope単位で最大回数とcleanupを記録する。実行状態不明のattemptも起こり得る副作用を消費したものとし、未確認なら再実行しない。隔離されたlocal実行に汎用reservationを要求しない。実際に外部共有resourceを使う場合だけ、そのownerが提供する取得・readback・権限・解放を確認し、単なるflagやoperation claimで代用しない。
 4. 実runnerを開始したことをprocess/API等の証拠で確定し、runner stdout、machine-readable reporter、開始/終了、timeout、exit code、attemptをその実run refへ結び付ける。artifactの鮮度を検査し、旧runを採用しない。
 5. reporterを自動変換して元runner statusを書き換えない。cleanup失敗は元のテストFAILへ書き換えず、対象runの安全な完了を別に制限する。
 
@@ -32,7 +32,7 @@
 
 ## 下流の引継ぎ
 
-H/Jが読む単位はrun ref＋source/build/testware revision、個別test path/title、任意の元TC ref、実効選択条件、attempt、raw evidence、取得完全性、cleanup、診断とする。`regression-testing`のtestware route／補助routeへ渡すときは、runner manifestをそのまま渡さず`scripts/contract.py::regression_source_execution()`でRegressionのsource execution契約（`start_state`・`actual_start_confirmed`・`result_finalized`・`source_result`・`implementation_revision`・`attempt_ref`・`raw_capture_complete`・`cleanup_status`）へ投影する。投影は証拠を格上げせず、実開始・raw取得・プロセス終了・clean workspaceのいずれかが確認できなければ未確定・`未確認`のまま残し、`source_result`はrunnerの`outcome`文字列を変換しない。保存providerのreadback revisionや承認はAの正式公開契約に従い、未接続ならblockedとする。A〜J成果物の実参照をつないだ全体受入はPR #22で行う。
+H/Jが読む単位はrun ref＋source/build/testware revision、個別test path/title、任意の元TC ref、実効選択条件、attempt、raw evidence、取得完全性、cleanup、診断とする。`regression-testing`のtestware route／補助routeへ渡すときは、runner manifestをそのまま渡さず`scripts/contract.py::regression_source_execution()`でRegressionのsource execution契約（`start_state`・`actual_start_confirmed`・`result_finalized`・`source_result`・`implementation_revision`・`attempt_ref`・`raw_capture_complete`・`cleanup_status`）へ投影する。投影は証拠を格上げせず、実開始・raw取得・プロセス終了・clean workspaceのいずれかが確認できなければ未確定・`未確認`のまま残し、`source_result`はrunnerの`outcome`文字列を変換しない。通常成果物は許可rootへの標準file操作で保存し、必要な保存本文・raw・実行状態を確認する。正式公開や共有先への反映にowner固有の権限条件がある場合はそれに従う。A〜J成果物の実参照をつないだ全体受入はPR #22で行う。
 
 ## 実行CLIと独立検証の範囲
 

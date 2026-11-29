@@ -14,6 +14,7 @@ import artifact_graph
 import owner_verifiers
 from runtime_contract import (
     FULL_DIGEST_RE,
+    OWNER_VERIFIED_SKILLS,
     RUNTIME_V2_SKILL_ROOTS,
     InvalidInput,
     _default_expected_runtime_units,
@@ -29,7 +30,6 @@ from runtime_contract import (
     evaluate_target_disposition_closure,
     reject_unknown,
     run_cli,
-    runtime_unit_row,
     validate_current_structure_state,
     validate_entity_collection,
     validate_unsupported_item_closures,
@@ -38,14 +38,11 @@ from runtime_contract import (
 SKILL = "qa-workflow"
 GENERATOR = "workflow_runtime"
 GENERATOR_CONTRACT_VERSION = "workflow-runtime-v2"
-# 工程開始時にqa-workflowが記録した要求集合（requested_scopes）の検査契約。v1は要求集合を持たない過去契約。
+# 機械検証対象を照合する要求集合（requested_scopes）の検査契約。v1は要求集合を持たない過去契約。
 REQUESTED_SCOPE_REQUIREMENTS = frozenset({"required", "excluded_by_approval"})
-# 未確定の対象外を解消する条件。承認照合の手段が定義されるまで、対象外は確定されない。
-EXCLUSION_RESUME_CONDITION = (
-    "対象外の宣言を取り下げてrequiredにする、または承認記録の照合手段（承認provider）が定義され、"
-    "その照合結果が提示されるまで、このscopeは必須として検証する"
-)
+EXCLUSION_RESUME_CONDITION = "実際のscope変更または担当ownerが確認した正式判断の参照・理由・影響を記録するか、scopeをrequiredに戻す"
 SCRIPT_PATH = Path(__file__).resolve()
+MACHINE_VALIDATED_SKILLS = RUNTIME_V2_SKILL_ROOTS | OWNER_VERIFIED_SKILLS
 # RUNTIME_V2_SKILL_ROOTS は runtime_contract.py を正本とする（ここでは再エクスポートのみ）。
 
 _WCAG_STATE_OPERATIONS = {
@@ -55,19 +52,39 @@ _WCAG_STATE_OPERATIONS = {
 }
 
 
-def _current_project_context(
-    args: dict[str, Any], metadata: dict[str, Any]
-) -> dict[str, Any]:
-    try:
-        return artifact_graph.workflow_state_context_from_project_context(
-            args["project_context"],
-            args["project_context_ref"],
-            metadata["reference_refs"],
-        )
-    except (KeyError, TypeError, ValueError) as exc:
-        raise InvalidInput(
-            "current Project Context state-root source is required"
-        ) from exc
+def _safe_wcag_component(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise InvalidInput("WCAG evaluation identity is missing")
+    value = unicodedata.normalize("NFC", value.strip())
+    if (
+        len(value) <= 100
+        and all(char.isalnum() or char in "._-" for char in value)
+        and value not in {".", ".."}
+    ):
+        return value
+    import hashlib
+
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+
+
+def _wcag_evaluation_directory(args: dict[str, Any]) -> Path:
+    supplied = args.get("evaluation_directory")
+    if supplied is not None:
+        if not isinstance(supplied, str) or not supplied.strip():
+            raise InvalidInput("evaluation_directory must be a non-empty path")
+        return Path(supplied).expanduser()
+    initialization = args.get("evaluation_initialization")
+    evaluation_ref = args.get("evaluation_ref")
+    if isinstance(initialization, dict):
+        evaluation_ref = initialization.get("evaluation_ref")
+    scope_ref = args.get("product_scope_ref")
+    if not isinstance(evaluation_ref, str) or not isinstance(scope_ref, str):
+        raise InvalidInput("WCAG evaluation_directory or product scope is required")
+    return (
+        Path("qa/usability")
+        / _safe_wcag_component(scope_ref)
+        / _safe_wcag_component(evaluation_ref)
+    )
 
 
 def _wcag_state_operation(
@@ -77,24 +94,13 @@ def _wcag_state_operation(
     operation = input_value.get("operation")
     args = input_value.get("arguments")
     if operation not in _WCAG_STATE_OPERATIONS or not isinstance(args, dict):
-        raise InvalidInput("qa-workflow WCAG state operation is invalid")
-    context = _current_project_context(args, metadata)
-    root = context["workflow_state_root"]
-    common_context = {
-        "project_context_ref": context["project_context_ref"],
-        "project_context_revision": context["project_context_revision"],
-        "project_context_fingerprint": context["project_context_fingerprint"],
-        "workflow_state_root_content_identity": context[
-            "workflow_state_root_content_identity"
-        ],
-    }
+        raise InvalidInput("qa-workflow WCAG evaluation operation is invalid")
+    directory = _wcag_evaluation_directory(args)
     if operation == "register-wcag-evaluation-plan":
         reject_unknown(
             args,
             {
-                "workflow_ref",
-                "project_context",
-                "project_context_ref",
+                "evaluation_directory",
                 "evaluation_initialization",
                 "evaluation_inputs",
                 "product_scope_ref",
@@ -102,46 +108,37 @@ def _wcag_state_operation(
                 "source_artifacts",
                 "canonical_criterion_plan",
             },
-            {"previous_evaluation_revision"},
         )
         result = artifact_graph.register_wcag_evaluation_plan(
-            root,
-            args["workflow_ref"],
+            directory,
             evaluation_initialization=args["evaluation_initialization"],
             evaluation_inputs=args["evaluation_inputs"],
             product_scope_ref=args["product_scope_ref"],
             scope_coverage=args["scope_coverage"],
             source_artifacts=args["source_artifacts"],
             canonical_criterion_plan=args["canonical_criterion_plan"],
-            previous_evaluation_revision=args.get("previous_evaluation_revision"),
-            **common_context,
         )
     elif operation == "read-wcag-evaluation-state":
         reject_unknown(
             args,
             {
-                "workflow_ref",
-                "project_context",
-                "project_context_ref",
+                "evaluation_directory",
+                "product_scope_ref",
                 "evaluation_ref",
                 "evaluation_revision",
             },
         )
         result = artifact_graph.read_wcag_evaluation_state(
-            root,
-            args["workflow_ref"],
+            directory,
             args["evaluation_ref"],
-            evaluation_revision=args["evaluation_revision"],
-            **common_context,
+            evaluation_revision=args.get("evaluation_revision"),
         )
     else:
         reject_unknown(
             args,
             {
-                "workflow_ref",
-                "project_context",
-                "project_context_ref",
-                "expected_provider_revision",
+                "evaluation_directory",
+                "product_scope_ref",
                 "evaluation_ref",
                 "evaluation_revision",
                 "canonical_criterion_plan",
@@ -149,12 +146,106 @@ def _wcag_state_operation(
                 "report_closure_inputs",
             },
         )
-        result = _execute_and_finalize_wcag_report(
-            root,
-            args,
-            metadata,
-            common_context,
+        saved = artifact_graph.read_wcag_evaluation_state(
+            directory,
+            args["evaluation_ref"],
+            evaluation_revision=args["evaluation_revision"],
         )
+        if saved.get("status") != "current":
+            result = {
+                "status": "blocked",
+                "reason": saved.get("reason", "wcag_evaluation_unavailable"),
+            }
+        else:
+            plan = saved["canonical_criterion_plan"]
+            closure_inputs = args.get("report_closure_inputs")
+            if not isinstance(closure_inputs, dict):
+                result = {
+                    "status": "blocked",
+                    "reason": "wcag_em_report_closure_inputs_invalid",
+                }
+            else:
+                try:
+                    summary = artifact_graph._wcag_report_result_summary(
+                        saved["evaluation"], args["sample_results"]
+                    )
+                    plan_check = artifact_graph.validate_wcag_plan_against_state(
+                        saved["evaluation"], plan
+                    )
+                except (KeyError, TypeError, ValueError):
+                    summary = None
+                    plan_check = {"status": "blocked"}
+                if summary is None or plan_check.get("status") != "current":
+                    result = {
+                        "status": "blocked",
+                        "reason": "wcag_report_inputs_not_current",
+                    }
+                else:
+                    source_refs = [
+                        row["artifact_ref"]
+                        for row in saved["evaluation"]["source_artifacts"]
+                    ]
+                    wcag_scripts = (
+                        SCRIPT_PATH.parents[3]
+                        / "skills"
+                        / "wcag-conformance-evaluation"
+                        / "scripts"
+                    )
+                    runtime_script = wcag_scripts / "wcag_runtime.py"
+                    child = _invoke_local_runtime(
+                        runtime_script,
+                        {
+                            "metadata": _runtime_metadata(
+                                "wcag-conformance-evaluation",
+                                "wcag-em-runtime-v1",
+                                input_mode="artifact",
+                                reference_refs=source_refs,
+                            ),
+                            "input": {
+                                "operation": "close-report",
+                                "arguments": {
+                                    **closure_inputs,
+                                    "canonical_criterion_plan": plan,
+                                    "sample_results": args["sample_results"],
+                                },
+                            },
+                        },
+                    )
+                    result_payload = (
+                        child.get("payload") if isinstance(child, dict) else None
+                    )
+                    closure_result = (
+                        result_payload.get("result")
+                        if isinstance(result_payload, dict)
+                        else None
+                    )
+                    if (
+                        child is None
+                        or child.get("skill") != "wcag-conformance-evaluation"
+                    ):
+                        result = {
+                            "status": "blocked",
+                            "reason": "owner_wcag_runtime_execution_failed",
+                        }
+                    elif (
+                        not isinstance(closure_result, dict)
+                        or closure_result.get("status") != "complete"
+                    ):
+                        result = {
+                            "status": "blocked",
+                            "reason": "wcag_em_report_closure_not_complete",
+                            "closure": closure_result,
+                        }
+                    else:
+                        result = artifact_graph.finalize_wcag_report(
+                            directory,
+                            evaluation_ref=args["evaluation_ref"],
+                            evaluation_revision=args["evaluation_revision"],
+                            canonical_criterion_plan=plan,
+                            sample_results=args["sample_results"],
+                            report_closure_inputs=closure_inputs,
+                            wcag_runtime_result=child,
+                        )
     status = result.get("status")
     result_status = (
         "ready"
@@ -174,7 +265,7 @@ def _wcag_state_operation(
         if result_status == "ready"
         else [
             {
-                "issue_type": "wcag_state_operation_not_closed",
+                "issue_type": "wcag_evaluation_operation_not_closed",
                 "blocking": True,
                 "operation": operation,
                 "reason": result.get("reason", status),
@@ -240,206 +331,6 @@ def _invoke_local_runtime(
     ):
         return None
     return result if isinstance(result, dict) else None
-
-
-def _execute_and_finalize_wcag_report(
-    workflow_root: str | Path,
-    args: dict[str, Any],
-    metadata: dict[str, Any],
-    common_context: dict[str, Any],
-) -> dict[str, Any]:
-    """Run WCAG closure through its CLI, CAS-store that result, then finalize from the reread."""
-    workflow_ref = args["workflow_ref"]
-    evaluation_ref = args["evaluation_ref"]
-    evaluation_revision = args["evaluation_revision"]
-    expected_provider_revision = args["expected_provider_revision"]
-    context_ref = args["project_context_ref"]
-    saved = artifact_graph.read_wcag_evaluation_state(
-        workflow_root,
-        workflow_ref,
-        evaluation_ref,
-        evaluation_revision=evaluation_revision,
-        **common_context,
-    )
-    if (
-        saved.get("status") != "current"
-        or saved.get("provider_revision") != expected_provider_revision
-    ):
-        return {
-            "status": "conflict",
-            "reason": "wcag_evaluation_state_changed_before_report_close",
-        }
-    if saved["evaluation"].get("report_status") != "open":
-        return {"status": "blocked", "reason": "wcag_report_not_open"}
-    plan = args["canonical_criterion_plan"]
-    plan_check = artifact_graph.validate_wcag_plan_against_state(
-        saved["evaluation"], plan
-    )
-    if plan_check.get("status") != "current":
-        return {
-            "status": plan_check.get("status", "blocked"),
-            "reason": plan_check.get("reason", "canonical_wcag_plan_invalid"),
-        }
-    try:
-        artifact_graph._wcag_report_result_summary(
-            saved["evaluation"], args["sample_results"]
-        )
-    except (KeyError, TypeError, ValueError):
-        return {
-            "status": "blocked",
-            "reason": "wcag_report_result_set_incomplete_or_stale",
-        }
-    closure_inputs = args.get("report_closure_inputs")
-    allowed_closure_inputs = {
-        "required_steps",
-        "step_outcomes",
-        "example_coverage",
-        "required_criterion_evaluation_refs",
-        "all_occurrence_requirements",
-        "accessible_output_closure",
-    }
-    if (
-        not isinstance(closure_inputs, dict)
-        or not {"required_steps", "step_outcomes", "example_coverage"}.issubset(
-            closure_inputs
-        )
-        or set(closure_inputs) - allowed_closure_inputs
-    ):
-        return {"status": "blocked", "reason": "wcag_em_report_closure_inputs_invalid"}
-
-    qa_read_request = {
-        "metadata": _runtime_metadata(
-            "qa-workflow",
-            GENERATOR_CONTRACT_VERSION,
-            input_mode="artifact",
-            reference_refs=[context_ref],
-        ),
-        "input": {
-            "operation": "read-wcag-evaluation-state",
-            "arguments": {
-                "workflow_ref": workflow_ref,
-                "project_context": args["project_context"],
-                "project_context_ref": context_ref,
-                "evaluation_ref": evaluation_ref,
-                "evaluation_revision": evaluation_revision,
-            },
-        },
-    }
-    read_runtime = _invoke_local_runtime(SCRIPT_PATH, qa_read_request)
-    if (
-        read_runtime is None
-        or read_runtime.get("skill") != "qa-workflow"
-        or read_runtime.get("runtime_unit_key") != "artifact:workflow_runtime:all"
-        or read_runtime.get("runtime_status") != "ok"
-        or read_runtime.get("result_status") != "ready"
-    ):
-        return {
-            "status": "blocked",
-            "reason": "current_saved_wcag_evaluation_runtime_required",
-        }
-    read_payload = read_runtime.get("payload")
-    saved_read = read_payload.get("result") if isinstance(read_payload, dict) else None
-    if (
-        not isinstance(saved_read, dict)
-        or saved_read.get("status") != "current"
-        or saved_read.get("workflow_ref") != workflow_ref
-        or saved_read.get("evaluation_ref") != evaluation_ref
-        or saved_read.get("evaluation_revision") != evaluation_revision
-        or saved_read.get("provider_revision") != expected_provider_revision
-        or saved_read.get("evaluation") != saved.get("evaluation")
-    ):
-        return {
-            "status": "conflict",
-            "reason": "current_saved_wcag_evaluation_runtime_mismatch",
-        }
-    try:
-        read_runtime_row = runtime_unit_row(read_runtime)
-    except (InvalidInput, KeyError, TypeError, ValueError):
-        return {
-            "status": "blocked",
-            "reason": "current_saved_wcag_evaluation_runtime_invalid",
-        }
-
-    wcag_scripts = (
-        SCRIPT_PATH.parents[3] / "skills" / "wcag-conformance-evaluation" / "scripts"
-    )
-    wcag_runtime_script = wcag_scripts / "wcag_runtime.py"
-    if not wcag_runtime_script.is_file():
-        return {"status": "blocked", "reason": "wcag_runtime_entrypoint_unavailable"}
-    wcag_metadata = _runtime_metadata(
-        "wcag-conformance-evaluation",
-        "wcag-em-runtime-v1",
-        input_mode="artifact",
-        reference_refs=[context_ref, evaluation_ref],
-        upstream_runtime_units=[
-            {
-                "skill": "qa-workflow",
-                "runtime_unit_key": "artifact:workflow_runtime:all",
-                "generation_fingerprint": read_runtime["generation_fingerprint"],
-                "result_fingerprint": read_runtime_row["result_fingerprint"],
-            }
-        ],
-    )
-    wcag_args = {
-        **closure_inputs,
-        "workflow_ref": workflow_ref,
-        "evaluation_ref": evaluation_ref,
-        "evaluation_revision": evaluation_revision,
-        "canonical_criterion_plan": plan,
-        "sample_results": args["sample_results"],
-        "saved_workflow_state_runtime_result": read_runtime,
-    }
-    wcag_runtime_result = _invoke_local_runtime(
-        wcag_runtime_script,
-        {
-            "metadata": wcag_metadata,
-            "input": {"operation": "close-report", "arguments": wcag_args},
-        },
-    )
-    if (
-        wcag_runtime_result is None
-        or wcag_runtime_result.get("skill") != "wcag-conformance-evaluation"
-        or wcag_runtime_result.get("runtime_unit_key") != "artifact:wcag_runtime:all"
-    ):
-        return {"status": "blocked", "reason": "owner_wcag_runtime_execution_failed"}
-    recorded = artifact_graph._record_wcag_report_runtime_execution(
-        workflow_root,
-        workflow_ref,
-        expected_provider_revision=expected_provider_revision,
-        evaluation_ref=evaluation_ref,
-        evaluation_revision=evaluation_revision,
-        canonical_criterion_plan=plan,
-        sample_results=args["sample_results"],
-        saved_workflow_state_runtime_result=read_runtime,
-        wcag_runtime_result=wcag_runtime_result,
-        **common_context,
-    )
-    if recorded.get("status") != "recorded":
-        return recorded
-    if wcag_runtime_result.get("result_status") != "unresolved":
-        payload = wcag_runtime_result.get("payload")
-        child_result = payload.get("result") if isinstance(payload, dict) else None
-        return {
-            "status": "blocked",
-            "reason": (
-                child_result.get("reason")
-                if isinstance(child_result, dict)
-                else "wcag_em_report_closure_not_complete"
-            ),
-            "runtime_execution_ref": recorded["runtime_execution_ref"],
-            "provider_revision": recorded["provider_revision"],
-        }
-    return artifact_graph.finalize_wcag_report(
-        workflow_root,
-        workflow_ref,
-        expected_provider_revision=recorded["provider_revision"],
-        evaluation_ref=evaluation_ref,
-        evaluation_revision=evaluation_revision,
-        canonical_criterion_plan=plan,
-        sample_results=args["sample_results"],
-        runtime_execution_ref=recorded["runtime_execution_ref"],
-        **common_context,
-    )
 
 
 def _scope_rows(value: Any) -> list[dict[str, Any]]:
@@ -533,6 +424,7 @@ def _verify_context_workflow_completion(
         row
         for row in requested_scopes
         if row.get("skill") in {"context-signal-audit", "context-rule-synthesis"}
+        and row.get("requirement") == "required"
     ]
     has_persisted_context_state_input = any(
         isinstance(scope.get("normalized_input"), dict)
@@ -672,7 +564,7 @@ def _verify_context_workflow_completion(
         keys = (
             ("batch_readbacks",)
             if scope.get("skill") == "context-signal-audit"
-            else ("provider_readbacks",)
+            else ("artifact_readbacks",)
         )
         values: list[Any] = []
         for key in keys:
@@ -685,7 +577,7 @@ def _verify_context_workflow_completion(
             if not isinstance(readback, dict):
                 issues.append(
                     {
-                        "issue_type": "context_workflow_provider_readback_invalid",
+                        "issue_type": "context_workflow_artifact_readback_invalid",
                         "blocking": True,
                         "target": scope.get("target"),
                     }
@@ -696,7 +588,7 @@ def _verify_context_workflow_completion(
             if not isinstance(ref, str) or not isinstance(revision, str):
                 issues.append(
                     {
-                        "issue_type": "context_workflow_provider_readback_invalid",
+                        "issue_type": "context_workflow_artifact_readback_invalid",
                         "blocking": True,
                         "target": scope.get("target"),
                     }
@@ -707,7 +599,7 @@ def _verify_context_workflow_completion(
             if previous is not None and previous != readback:
                 issues.append(
                     {
-                        "issue_type": "context_workflow_provider_readback_conflict",
+                        "issue_type": "context_workflow_artifact_readback_conflict",
                         "blocking": True,
                         "target": ref,
                         "revision": revision,
@@ -773,7 +665,7 @@ def _verify_context_workflow_completion(
             "requested_scopes": requested_scopes,
             "context_scopes": state_bound_context_scopes,
             "verified_owner_scopes": verified_owner_scopes,
-            "provider_readbacks": list(readbacks.values()),
+            "artifact_readbacks": list(readbacks.values()),
         }
     )
     if result.get("complete") is not True or result.get("status") != "complete":
@@ -797,15 +689,13 @@ def _verify_context_workflow_completion(
     return [], [
         {
             "workflow_ref": workflow_ref,
-            "state_revision": result["state_revision"],
             "verified_request_count": len(result["checked_requests"]),
             "verified_scope_count": len(result["mapped_scopes"]),
         }
     ]
 
 
-# 未確定の対象外の理由（approval_ref_missing か approval_unverifiable）を選ぶための判定。
-# 対象外の確定には使わない。承認参照の形式（placeholderでないか）だけを見る。
+# scope change ref / reason / impactのplaceholder判定にも使う。
 # 判定はNFKC・空白正規化・casefold後に行う。承認placeholderの語彙は
 # test-architecture-design の APPROVAL_PLACEHOLDERS と揃え、承認状態の語は参照ではないとして加える。
 _APPROVAL_REF_PLACEHOLDERS = frozenset(
@@ -844,7 +734,7 @@ _APPROVAL_REF_PLACEHOLDERS = frozenset(
 
 
 def _approval_ref_is_concrete(value: Any) -> bool:
-    """承認参照として採用できる文字列か。真正性は判定しない（形式と placeholder のみ）。"""
+    """参照・説明として具体的な文字列か。真正性は判定しない。"""
     if not isinstance(value, str):
         return False
     normalized = " ".join(unicodedata.normalize("NFKC", value).split()).casefold()
@@ -856,14 +746,16 @@ def _approval_ref_is_concrete(value: Any) -> bool:
 
 
 def _exclusion_confirmed(row: dict[str, Any]) -> bool:
-    """excluded_by_approval の対象外を確定できるかを返す。現在は常に False。
+    """明示された要求変更のscope外を確定する。
 
-    承認記録を実在の承認として照合する手段（承認provider・認証主体）が未定義のため、
-    形式の正しい approval_ref（APR-999、別scopeの参照を含む）も承認の真正性を確認したものとして
-    扱わない。対象外を確定しないscopeは必須のまま完了判定に残し、黙って除外しない。
-    照合手段が定義されたら、この関数の判定だけを差し替える。
+    このruntimeは利用者本人性や組織認可を検証しない。qa-workflowは、現在の
+    要求変更または担当ownerが確認した必要な正式判断だけをこのrecordへ反映し、
+    変更参照・理由・影響を保持する。旧approval_refだけの入力は現行判断とみなさない。
     """
-    return False
+    return all(
+        _approval_ref_is_concrete(row.get(field))
+        for field in ("scope_change_ref", "scope_change_reason", "impact_summary")
+    )
 
 
 def _requested_scope_rows(value: Any) -> list[dict[str, Any]]:
@@ -876,7 +768,14 @@ def _requested_scope_rows(value: Any) -> list[dict[str, Any]]:
         reject_unknown(
             row,
             {"skill", "target", "execution_range", "requirement"},
-            {"approval_ref"},
+            {
+                "approval_ref",
+                "scope_change_ref",
+                "scope_change_reason",
+                "impact_summary",
+                "original_requirement",
+                "scope_change_action",
+            },
         )
         skill = ensure_nonempty_string(row["skill"], f"requested_scopes[{index}].skill")
         if skill == "qa-workflow":
@@ -891,8 +790,31 @@ def _requested_scope_rows(value: Any) -> list[dict[str, Any]]:
         approval_ref = row.get("approval_ref")
         if approval_ref is not None and not isinstance(approval_ref, str):
             raise InvalidInput("requested scope approval_refが不正です")
-        if row["requirement"] == "required" and approval_ref is not None:
-            raise InvalidInput("required requested scopeはapproval_refを持てません")
+        original_requirement = row.get("original_requirement")
+        if original_requirement is not None and original_requirement != "required":
+            raise InvalidInput("requested scope original_requirementが不正です")
+        change_fields = ("scope_change_ref", "scope_change_reason", "impact_summary")
+        for field in change_fields:
+            if field in row and not isinstance(row[field], str):
+                raise InvalidInput(f"requested scope {field}が不正です")
+        has_change = any(field in row for field in change_fields)
+        action = row.get("scope_change_action")
+        if row["requirement"] == "required":
+            if approval_ref is not None:
+                raise InvalidInput("required requested scopeはapproval_refを持てません")
+            if has_change or action is not None or original_requirement is not None:
+                if (
+                    action not in {"added", "reinstated"}
+                    or not all(
+                        _approval_ref_is_concrete(row.get(field))
+                        for field in change_fields
+                    )
+                    or (action == "added" and original_requirement is not None)
+                    or (action == "reinstated" and original_requirement != "required")
+                ):
+                    raise InvalidInput("required scope change record is invalid")
+        elif action is not None:
+            raise InvalidInput("excluded scope change action is invalid")
         identity = (skill, str(row["target"]), str(row["execution_range"]))
         if identity in seen:
             raise InvalidInput("requested scopeが重複しています")
@@ -1071,31 +993,44 @@ def _build(input_value: dict[str, Any], metadata: dict[str, Any]) -> dict[str, A
         raise InvalidInput("workflow_ref must be a canonical UUID") from exc
     if str(parsed_workflow_ref) != workflow_ref:
         raise InvalidInput("workflow_ref must be a canonical UUID")
-    scopes = _scope_rows(input_value["workflow_scopes"])
+    all_scopes = _scope_rows(input_value["workflow_scopes"])
+    scopes = [row for row in all_scopes if row["skill"] in MACHINE_VALIDATED_SKILLS]
+    # このruntimeは機械検証が必要なownerだけを検証する。意味判断だけの
+    # scopeで空の機械実行を成功させず、呼出し元へroutingの誤りを返す。
     if not scopes:
         raise InvalidInput(
-            "本Plan対象scopeがないworkflowではworkflow_runtimeをdispatchできません"
+            "機械検証scopeがないworkflowではworkflow_runtimeをdispatchしません"
         )
-    # 要求集合は完了に必須の入力。未宣言・空は完了不可（自己申告で必須scopeを隠せない）。
+    # 要求集合は機械検証scopeの完了にだけ使う。意味判断scopeの完了は
+    # qa-workflowと担当Skillが元依頼・実成果物に照らして判断する。
     raw_requested = input_value.get("requested_scopes")
-    scope_set_declared = raw_requested is not None and raw_requested != []
-    requested = _requested_scope_rows(raw_requested) if scope_set_declared else []
+    all_requested = _requested_scope_rows(raw_requested) if raw_requested else []
+    requested = [
+        row for row in all_requested if row["skill"] in MACHINE_VALIDATED_SKILLS
+    ]
+    scope_set_declared = raw_requested is not None and bool(requested)
     approval_issues: list[dict[str, Any]] = []
     required_rows: list[dict[str, Any]] = []
     excluded_rows: list[dict[str, Any]] = []
     unverified_exclusions: list[dict[str, Any]] = []
     for row in requested:
         if row["requirement"] == "excluded_by_approval":
-            # 対象外は照合手段がある場合だけ確定する（現在は確定しない）。未確定の行は
-            # そのscopeを必須のまま残し、未確定の理由を issue と unverified_exclusions に出す。
+            # 実際の要求変更・owner判断の参照、理由、影響が記録された場合に限り除外する。
+            # legacy approval_refだけでは、現在のscope変更を確認したことにしない。
             if _exclusion_confirmed(row):
                 excluded_rows.append(row)
                 continue
-            reason = (
-                "approval_unverifiable"
-                if _approval_ref_is_concrete(row.get("approval_ref"))
-                else "approval_ref_missing"
-            )
+            if any(
+                key in row
+                for key in ("scope_change_ref", "scope_change_reason", "impact_summary")
+            ):
+                reason = "scope_change_incomplete"
+            else:
+                reason = (
+                    "approval_unverifiable"
+                    if _approval_ref_is_concrete(row.get("approval_ref"))
+                    else "scope_change_missing"
+                )
             unverified_exclusions.append(
                 {
                     "skill": row["skill"],
@@ -1119,7 +1054,6 @@ def _build(input_value: dict[str, Any], metadata: dict[str, Any]) -> dict[str, A
     # 承認された対象外のscopeは完了判定から外す。
     scopes = [row for row in scopes if _scope_identity(row) not in excluded_identities]
     present_identities = {_scope_identity(row) for row in scopes}
-    required_identities = {_scope_identity(row) for row in required_rows}
     missing_required = [
         {
             "skill": row["skill"],
@@ -1135,8 +1069,8 @@ def _build(input_value: dict[str, Any], metadata: dict[str, Any]) -> dict[str, A
             "target": row["target"],
             "execution_range": row["execution_range"],
         }
-        for row in scopes
-        if _scope_identity(row) not in required_identities
+        for row in all_scopes
+        if _scope_identity(row) not in {_scope_identity(item) for item in all_requested}
     ]
     runtime_rows = _runtime_rows(input_value["runtime_units"], "runtime_units")
     current_runtime_rows = _current_runtime_rows(input_value["current_runtime_units"])
@@ -1282,13 +1216,7 @@ def _build(input_value: dict[str, Any], metadata: dict[str, Any]) -> dict[str, A
         for value in sorted(set(actual_entity_keys) - set(expected_entity_keys))
     ]
     issues = [
-        {
-            "issue_type": "unsupported_skill_verifier"
-            if scope["reason"] == owner_verifiers.NOT_REGISTERED
-            else "owner_verification_failed",
-            "blocking": True,
-            **scope,
-        }
+        {"issue_type": "owner_verification_failed", "blocking": True, **scope}
         for scope in unverified_scopes
     ]
     issues.extend(context_completion_issues)
@@ -1387,6 +1315,15 @@ def _build(input_value: dict[str, Any], metadata: dict[str, Any]) -> dict[str, A
             "excluded_scopes": excluded_rows,
             "unverified_exclusions": unverified_exclusions,
             "unrequested_scopes": unrequested,
+            "semantic_scopes": [
+                {
+                    "skill": row["skill"],
+                    "target": row["target"],
+                    "execution_range": row["execution_range"],
+                }
+                for row in all_scopes
+                if row["skill"] not in MACHINE_VALIDATED_SKILLS
+            ],
             "unverified_scopes": unverified_scopes,
             "verified_owner_scopes": verified_owner_scopes,
             "context_workflow_completions": context_workflow_completions,

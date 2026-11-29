@@ -45,6 +45,8 @@ regression_validator = load_skill_validator("regression-testing")
 exploratory = load_skill_helper("exploratory-testing", "exploratory_runtime.py")
 knowledge = load_skill_helper("qa-knowledge", "knowledge_runtime.py")
 workflow = load_skill_helper("qa-workflow", "artifact_graph.py")
+sys.path.insert(0, str(REPO_ROOT / "skills" / "qa-workflow" / "scripts"))
+workflow_runtime = load_skill_helper("qa-workflow", "workflow_runtime.py")
 
 
 class RegressionRuntimeTests(unittest.TestCase):
@@ -1555,7 +1557,7 @@ class KnowledgeRuntimeTests(unittest.TestCase):
             "related_qa_refs": ["TC-1"],
         }
 
-    def test_entry_identity_is_stable_and_update_requires_native_cas(self):
+    def test_entry_identity_is_stable_and_update_requires_identity_continuity(self):
         identity = {
             "subject": "delay",
             "scope_refs": ["project:a"],
@@ -1575,30 +1577,14 @@ class KnowledgeRuntimeTests(unittest.TestCase):
             knowledge.canonical_entry_ref({**identity, "subject": "other"}),
         )
         entry = self.entry()
+        same_identity_update = {**entry, "content": "Updated current evidence."}
         self.assertEqual(
             knowledge.plan_update(
-                expected_entry_revision="r1",
-                native_atomic_conditional_write=False,
                 current_entry=entry,
-                updated_entry=entry,
+                updated_entry=same_identity_update,
             )["status"],
-            "blocked",
+            "same_entry_update_ready",
         )
-        self.assertEqual(
-            knowledge.plan_update(
-                expected_entry_revision="r1",
-                native_atomic_conditional_write=True,
-                current_entry=entry,
-                updated_entry=entry,
-            )["status"],
-            "conditional_write_required",
-        )
-        self.assertFalse(
-            knowledge.handle_update_conflict(
-                target_entry_revision_changed=True, different_entry_only_changed=False
-            )["auto_merge"]
-        )
-        old_entry = self.entry()
         new_entry = self.entry(
             {
                 "kind": "test_environment",
@@ -1607,74 +1593,69 @@ class KnowledgeRuntimeTests(unittest.TestCase):
             }
         )
         self.assertEqual(
-            knowledge.plan_replacement(
-                old_entry_ref=old_entry["entry_ref"],
-                new_entry_ref=new_entry["entry_ref"],
-                native_atomic_multi_entry_update=False,
-                old_entry=old_entry,
-                new_entry=new_entry,
-            )["reason"],
-            "replacement_requires_atomic_old_new_update",
+            knowledge.plan_update(
+                current_entry=entry,
+                updated_entry=new_entry,
+            )["status"],
+            "replacement_required",
         )
-
-    def test_same_entry_concurrent_updates_fail_closed_without_provider_cas(self):
-        entry = self.entry()
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            decisions = list(
-                executor.map(
-                    lambda _: knowledge.plan_update(
-                        expected_entry_revision="r1",
-                        native_atomic_conditional_write=False,
-                        current_entry=entry,
-                        updated_entry=entry,
-                    ),
-                    range(2),
-                )
-            )
         self.assertEqual(
-            [decision["status"] for decision in decisions], ["blocked", "blocked"]
+            knowledge.plan_replacement(
+                old_entry_ref=entry["entry_ref"],
+                new_entry_ref=new_entry["entry_ref"],
+                old_entry=entry,
+                new_entry=new_entry,
+            )["status"],
+            "replacement_steps_required",
         )
-        conflict = knowledge.handle_update_conflict(
-            target_entry_revision_changed=True, different_entry_only_changed=False
-        )
-        self.assertEqual(conflict["status"], "reread_and_semantic_reevaluation")
-        self.assertFalse(conflict["auto_merge"])
 
-    def test_same_semantic_identity_concurrent_create_uses_one_canonical_file(self):
+    def test_update_entry_uses_current_file_readback_without_revision_token(self):
         entry = self.entry()
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "knowledge"
-            with ThreadPoolExecutor(max_workers=8) as executor:
-                results = list(
-                    executor.map(
-                        lambda _: knowledge.create_entry(
-                            root,
-                            entry,
-                            complete_root_snapshot=True,
-                            atomic_create_if_absent_available=True,
-                            current_dependencies={"config:job": "r3"},
-                        ),
-                        range(8),
-                    )
-                )
-            self.assertEqual(
-                sum(result["status"] == "created" for result in results), 1
+            created = knowledge.create_entry(
+                root,
+                entry,
+                complete_root_snapshot=True,
+                current_dependencies={"config:job": "r3"},
             )
-            self.assertEqual(
-                {result["entry_ref"] for result in results}, {entry["entry_ref"]}
+            self.assertEqual(created["status"], "created")
+            updated = {**entry, "content": "Updated current evidence."}
+            result = knowledge.update_entry(
+                root,
+                updated,
+                current_dependencies={"config:job": "r3"},
             )
+            self.assertEqual(result["status"], "updated")
+            self.assertTrue(result["readback_verified"])
+            readback = knowledge.read_entry(root, entry["entry_ref"])
+            self.assertEqual(readback["status"], "current")
+            self.assertEqual(readback["entry"]["content"], "Updated current evidence.")
+            self.assertNotIn("entry_revision", readback["entry"])
+
+    def test_same_semantic_identity_create_reuses_one_canonical_file(self):
+        entry = self.entry()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "knowledge"
+            created = knowledge.create_entry(
+                root,
+                entry,
+                complete_root_snapshot=True,
+                current_dependencies={"config:job": "r3"},
+            )
+            existing = knowledge.create_entry(
+                root,
+                entry,
+                complete_root_snapshot=True,
+                current_dependencies={"config:job": "r3"},
+            )
+            self.assertEqual(created["status"], "created")
+            self.assertEqual(existing["status"], "existing_identity")
+            self.assertEqual(created["entry_ref"], existing["entry_ref"])
             self.assertEqual(len(list(root.glob("*.md"))), 1)
-            read = knowledge.read_entry(
-                root, entry["entry_ref"], expected_revision=results[0]["entry_revision"]
-            )
+            read = knowledge.read_entry(root, entry["entry_ref"])
             self.assertEqual(read["status"], "current")
-            self.assertFalse(read["historical_revision_available"])
-            self.assertEqual(
-                knowledge.read_entry(
-                    root, entry["entry_ref"], expected_revision="sha256:old"
-                )["reason"],
-                "historical_revision_unavailable",
-            )
+            self.assertEqual(read["entry"], entry)
 
     def test_read_entry_enforces_canonical_ref_path_and_body_identity(self):
         entry = self.entry()
@@ -1727,7 +1708,7 @@ class KnowledgeRuntimeTests(unittest.TestCase):
                 (read["status"], read["reason"]), ("blocked", "entry_identity_mismatch")
             )
 
-    def test_distinct_identities_do_not_contend_and_incomplete_storage_blocks(self):
+    def test_distinct_identities_use_separate_files_and_incomplete_scan_blocks(self):
         first = self.entry()
         second = self.entry(
             {
@@ -1738,19 +1719,15 @@ class KnowledgeRuntimeTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "knowledge"
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                results = list(
-                    executor.map(
-                        lambda entry: knowledge.create_entry(
-                            root,
-                            entry,
-                            complete_root_snapshot=True,
-                            atomic_create_if_absent_available=True,
-                            current_dependencies={"config:job": "r3"},
-                        ),
-                        [first, second],
-                    )
+            results = [
+                knowledge.create_entry(
+                    root,
+                    entry,
+                    complete_root_snapshot=True,
+                    current_dependencies={"config:job": "r3"},
                 )
+                for entry in (first, second)
+            ]
             self.assertEqual(
                 [item["status"] for item in results], ["created", "created"]
             )
@@ -1763,17 +1740,6 @@ class KnowledgeRuntimeTests(unittest.TestCase):
                     root,
                     first,
                     complete_root_snapshot=False,
-                    atomic_create_if_absent_available=True,
-                    current_dependencies={"config:job": "r3"},
-                )["status"],
-                "blocked",
-            )
-            self.assertEqual(
-                knowledge.create_entry(
-                    root,
-                    first,
-                    complete_root_snapshot=True,
-                    atomic_create_if_absent_available=False,
                     current_dependencies={"config:job": "r3"},
                 )["status"],
                 "blocked",
@@ -1784,7 +1750,6 @@ class KnowledgeRuntimeTests(unittest.TestCase):
                     root,
                     unverified,
                     complete_root_snapshot=True,
-                    atomic_create_if_absent_available=True,
                     current_dependencies={"config:job": "r3"},
                 )["status"],
                 "blocked",
@@ -1800,10 +1765,11 @@ class KnowledgeRuntimeTests(unittest.TestCase):
                 root,
                 entry,
                 complete_root_snapshot=True,
-                atomic_create_if_absent_available=True,
                 current_dependencies={"config:job": "r3"},
             )
-            current_entry = {**entry, "entry_revision": created["entry_revision"]}
+            current_entry = knowledge.lookup_input(
+                knowledge.read_entry(root, created["entry_ref"])
+            )
             found = knowledge.lookup(
                 [current_entry],
                 scope_refs={"project:checkout"},
@@ -1902,226 +1868,32 @@ class WorkflowArtifactGraphTests(unittest.TestCase):
                 "created",
             )
             self.assertEqual(len(list(root.glob("*.json"))), 2)
-            revision = next(
-                item["state_revision"]
-                for item in results
-                if item["status"] == "created"
-            )
             self.assertEqual(
-                workflow.read_workflow_state(root, ref, expected_revision=revision)[
-                    "status"
-                ],
-                "current",
-            )
-            self.assertEqual(
-                workflow.state_update_decision(revision, revision, False)["status"],
-                "blocked",
-            )
-            self.assertEqual(
-                workflow.state_update_decision(revision, "new", True)["status"],
-                "conflict",
-            )
-            self.assertEqual(
-                workflow.verify_historical_revision(revision, False)["status"],
-                "blocked",
+                workflow.read_workflow_state(root, ref)["status"], "current"
             )
 
-    def test_same_workflow_concurrent_resume_blocks_state_updates_without_provider_cas(
-        self,
-    ):
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            decisions = list(
-                executor.map(
-                    lambda _: workflow.state_update_decision("r1", "r1", False),
-                    range(2),
-                )
-            )
-        self.assertEqual(
-            [decision["status"] for decision in decisions], ["blocked", "blocked"]
-        )
-        ready_for_provider = workflow.state_update_decision("r1", "r1", True)
-        self.assertEqual(ready_for_provider["status"], "conditional_write_required")
-
-    def test_pre_start_claim_and_resource_reservation_serialize_mutable_work(self):
-        workflow_ref = workflow.new_workflow_ref()
+    def test_workflow_state_updates_use_the_existing_json_envelope(self):
+        ref = workflow.new_workflow_ref()
         with tempfile.TemporaryDirectory() as temp:
-            workflow_state_root = Path(temp) / "states"
-            with ThreadPoolExecutor(max_workers=8) as executor:
-                claims = list(
-                    executor.map(
-                        lambda _: workflow.claim_mutable_operation(
-                            workflow_state_root,
-                            workflow_ref,
-                            "browser:save-order",
-                            operation_details={
-                                "owner_skill": "e2e-test-execution",
-                                "scope_ref": "scope:order",
-                                "operation_type": "browser_mutation",
-                                "target_ref": "order:save",
-                                "source_revisions": [
-                                    {"ref": "product", "revision": "v1"}
-                                ],
-                                "artifact_revisions": [],
-                                "expected_revision": None,
-                                "approval_ref": None,
-                                "permission_scope": None,
-                                "resume_owner": "e2e-test-execution",
-                            },
-                        ),
-                        range(8),
-                    )
-                )
+            root = Path(temp) / "states"
+            created = workflow.create_workflow_state(
+                root, ref, {"requested_scopes": [{"skill": "test-analysis"}]}
+            )
+            self.assertEqual(created["status"], "created")
+            updated = workflow.write_workflow_state(
+                root,
+                ref,
+                {
+                    "requested_scopes": [{"skill": "test-analysis"}],
+                    "completed_scopes": ["test-analysis"],
+                },
+            )
+            self.assertEqual(updated["status"], "written")
             self.assertEqual(
-                sum(item["status"] == "claim_acquired" for item in claims), 1
+                workflow.read_workflow_state(root, ref)["state"]["completed_scopes"],
+                ["test-analysis"],
             )
-            winner = next(item for item in claims if item["status"] == "claim_acquired")
-            self.assertTrue(winner["may_start"])
-            expected_claim_path = (
-                workflow_state_root
-                / "claims"
-                / f"{workflow.content_identity({'workflow_ref': workflow_ref, 'operation_ref': 'browser:save-order'})}.json"
-            )
-            self.assertEqual(Path(winner["path"]), expected_claim_path)
-            self.assertTrue(expected_claim_path.is_file())
-            self.assertEqual(
-                workflow.recover_claim(
-                    owner_source_state=None,
-                    cleanup_confirmed=False,
-                    expected_claim_revision=winner["claim_revision"],
-                    native_atomic_conditional_release=True,
-                )["status"],
-                "blocked",
-            )
-            self.assertEqual(
-                workflow.recover_claim(
-                    owner_source_state="not_started",
-                    cleanup_confirmed=True,
-                    expected_claim_revision=winner["claim_revision"],
-                    native_atomic_conditional_release=False,
-                )["status"],
-                "blocked",
-            )
-            self.assertEqual(
-                workflow.recover_claim(
-                    owner_source_state="not_started",
-                    cleanup_confirmed=True,
-                    expected_claim_revision=winner["claim_revision"],
-                    native_atomic_conditional_release=True,
-                )["status"],
-                "blocked",
-            )
-
-            reservation_root = Path(temp) / "reservations"
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                reservations = list(
-                    executor.map(
-                        lambda owner: workflow.reserve_shared_resource(
-                            reservation_root,
-                            "resource:shared-user-1",
-                            owner,
-                            native_atomic_conditional_release=True,
-                        ),
-                        [workflow_ref, workflow.new_workflow_ref()],
-                    )
-                )
-            self.assertEqual(
-                [r["status"] for r in reservations], ["blocked", "blocked"]
-            )
-            self.assertTrue(
-                all(
-                    r["reason"] == "reservation_provider_not_selected"
-                    for r in reservations
-                )
-            )
-            self.assertFalse(reservation_root.exists())
-            self.assertEqual(
-                workflow.release_shared_resource(
-                    current_workflow_ref=workflow_ref,
-                    expected_workflow_ref=workflow_ref,
-                    expected_reservation_revision="provider:r1",
-                    current_reservation_revision="provider:r1",
-                    native_atomic_conditional_release=True,
-                    owner_state_verified=True,
-                    owner_execution_state="complete",
-                    cleanup_confirmed=True,
-                )["reason"],
-                "reservation_release_provider_not_connected",
-            )
-            self.assertEqual(
-                workflow.reserve_shared_resource(
-                    reservation_root,
-                    "resource:isolation",
-                    workflow_ref,
-                    native_atomic_conditional_release=False,
-                    isolated=True,
-                )["status"],
-                "not_required",
-            )
-            external = workflow.reserve_shared_resource(
-                reservation_root,
-                "resource:external",
-                workflow_ref,
-                native_atomic_conditional_release=False,
-                external_reservation="external:reservation-1",
-                external_reservation_acquired=True,
-                external_reservation_revision="provider:revision-1",
-            )
-            self.assertEqual(external["status"], "blocked")
-            self.assertEqual(
-                external["reason"], "external_reservation_readback_required"
-            )
-            self.assertEqual(external["provider"], "unverified_external_reservation")
-
-            unsafe_resource = "resource:local-without-release"
-            unsafe_target = (
-                reservation_root
-                / f"{workflow.content_identity({'resource_ref': unsafe_resource})}.json"
-            )
-            unsafe_local = workflow.reserve_shared_resource(
-                reservation_root,
-                unsafe_resource,
-                workflow_ref,
-                native_atomic_conditional_release=False,
-            )
-            self.assertEqual(
-                (unsafe_local["status"], unsafe_local["reason"]),
-                ("blocked", "atomic_conditional_release_unavailable"),
-            )
-            self.assertFalse(unsafe_target.exists())
-            safe_local = workflow.reserve_shared_resource(
-                reservation_root,
-                "resource:local-with-release",
-                workflow_ref,
-                native_atomic_conditional_release=True,
-            )
-            self.assertEqual(safe_local["status"], "blocked")
-            self.assertEqual(safe_local["reason"], "reservation_provider_not_selected")
-
-    def test_partial_update_requires_owner_scope_dependency_and_cas_proof(self):
-        base = {
-            "owner_boundary_defined": True,
-            "same_target_identity": True,
-            "update_scopes_disjoint": True,
-            "upstream_dependencies_unchanged": True,
-            "native_atomic_conditional_write": True,
-            "expected_revision": "r1",
-        }
-        self.assertEqual(
-            workflow.partial_update_decision(**base)["status"],
-            "conditional_write_required",
-        )
-        self.assertEqual(
-            workflow.partial_update_decision(**{**base, "same_target_identity": False})[
-                "status"
-            ],
-            "blocked",
-        )
-        self.assertEqual(
-            workflow.partial_update_decision(
-                **{**base, "native_atomic_conditional_write": False}
-            )["status"],
-            "blocked",
-        )
+            self.assertEqual(len(list(root.glob("*.json"))), 1)
 
     def test_provider_helper_failure_is_blocked_not_misreported_as_conflict(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -2131,77 +1903,22 @@ class WorkflowArtifactGraphTests(unittest.TestCase):
             self.assertEqual(result["status"], "blocked")
             self.assertFalse(result["atomic"])
 
-    def test_qa_workflow_contract_requires_artifact_graph_helper_at_checkpoints(self):
+    def test_qa_workflow_contract_describes_direct_artifact_and_currentness_checks(
+        self,
+    ):
         skill = (REPO_ROOT / "skills" / "qa-workflow" / "SKILL.md").read_text(
             encoding="utf-8"
         )
         guidance = (
             REPO_ROOT / "skills" / "qa-workflow" / "references" / "guidance.md"
         ).read_text(encoding="utf-8")
-        workflow_template = (
-            REPO_ROOT
-            / "skills"
-            / "qa-workflow"
-            / "assets"
-            / "workflow-state-template.md"
-        ).read_text(encoding="utf-8")
-        project_template = (
-            REPO_ROOT
-            / "skills"
-            / "qa-workflow"
-            / "assets"
-            / "project-context-template.md"
-        ).read_text(encoding="utf-8")
-
-        resources = skill.split("## リソース", 1)[1].split("\n## ", 1)[0]
-        self.assertIn("scripts/artifact_graph.py", resources)
-        helper_contract = skill.split("## 継続管理workflowの決定論的処理", 1)[1].split(
-            "\n## ", 1
-        )[0]
-        for operation in (
-            "stable key",
-            "used-field currentness",
-            "canonical path",
-            "fixed-root scan",
-            "CAS capability gate",
-            "pre-start claim",
-            "shared resource reservation",
-        ):
-            with self.subTest(operation=operation):
-                self.assertIn(operation, helper_contract)
-        self.assertRegex(helper_contract, r"incomplete.{0,30}unresolved.{0,30}blocked")
-        self.assertIn("LLM fallback", helper_contract)
-
-        checkpoint_contract = guidance.split(
-            "## 継続管理workflowのproduction helper checkpoint", 1
-        )[1].split("\n## ", 1)[0]
-        for checkpoint in (
-            "### workflow開始 / resume",
-            "### mutable operation開始直前",
-            "### shared resource使用前",
-            "### current完了直前 / current成果物再利用直前",
-        ):
-            with self.subTest(checkpoint=checkpoint):
-                self.assertIn(checkpoint, checkpoint_contract)
-        for operation in (
-            "parse_project_context",
-            "validate_required_context_fields",
-            "canonical_state_path",
-            "create_workflow_state",
-            "compare_used_context",
-            "claim_mutable_operation(workflow_state_root",
-            "reserve_shared_resource",
-            "scan_fixed_root",
-            "state_update_decision",
-        ):
-            with self.subTest(operation=operation):
-                self.assertIn(operation, checkpoint_contract)
-        self.assertIn("qa.workflow_state_root/claims/", workflow_template)
-        self.assertIn("qa.reservation_root", workflow_template)
-        self.assertNotIn("qa.claim_root", project_template)
+        self.assertIn("scripts/artifact_graph.py", skill)
+        self.assertIn("通常JSON", guidance)
+        self.assertIn("requested_scopes", guidance)
+        self.assertIn("結果不明", guidance)
 
 
-class SQLiteWcagWorkflowStateTests(unittest.TestCase):
+class WcagEvaluationArtifactTests(unittest.TestCase):
     def setUp(self):
         self.wcag_scripts = (
             REPO_ROOT / "skills" / "wcag-conformance-evaluation" / "scripts"
@@ -2212,12 +1929,7 @@ class SQLiteWcagWorkflowStateTests(unittest.TestCase):
 
         self.structure = wcag_em_structure
         self.criterion_plan = wcag_criterion_plan
-        self.context = {
-            "project_context_ref": "PROJECT-CONTEXT-001",
-            "project_context_revision": "c" * 64,
-            "project_context_fingerprint": "sha256:" + "d" * 64,
-            "workflow_state_root_content_identity": "e" * 64,
-        }
+        self.runtime_script = self.wcag_scripts / "wcag_runtime.py"
 
     def evaluation(self, *, revision="rev-7", level="AA"):
         inputs = {
@@ -2320,317 +2032,234 @@ class SQLiteWcagWorkflowStateTests(unittest.TestCase):
         ]
         return inputs, initialization, scope, sources, plan
 
-    def register(
-        self,
-        root: Path,
-        workflow_ref: str,
-        *,
-        revision="rev-7",
-        level="AA",
-        context=None,
-        previous_revision=None,
-        sources_override=None,
-        plan_override=None,
-    ):
+    def register(self, directory: Path, *, revision="rev-7", level="AA"):
         inputs, initialization, scope, sources, plan = self.evaluation(
             revision=revision, level=level
         )
-        return workflow.register_wcag_evaluation_plan(
-            root,
-            workflow_ref,
+        result = workflow.register_wcag_evaluation_plan(
+            directory,
             evaluation_initialization=initialization,
             evaluation_inputs=inputs,
             product_scope_ref="PRODUCT-SCOPE-001",
             scope_coverage=scope,
-            source_artifacts=sources_override or sources,
-            canonical_criterion_plan=plan_override or plan,
-            previous_evaluation_revision=previous_revision,
-            **(context or self.context),
-        ), (inputs, initialization, scope, sources, plan)
+            source_artifacts=sources,
+            canonical_criterion_plan=plan,
+        )
+        return result, (inputs, initialization, scope, sources, plan)
 
-    def test_sqlite_provider_uses_atomic_revision_compare_and_reread(self):
-        import threading
-
-        workflow_ref = workflow.new_workflow_ref()
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp) / "states"
-            created = workflow.create_sqlite_workflow_state(
-                root, workflow_ref, {"overall_state": "実行中"}
-            )
-            self.assertEqual(created["status"], "created")
-            self.assertEqual(created["state_revision"], "sqlite:1")
-            barrier = threading.Barrier(2)
-
-            def update(value):
-                barrier.wait()
-                return workflow.conditional_write_sqlite_workflow_state(
-                    root,
-                    workflow_ref,
-                    created["state_revision"],
-                    {"overall_state": value},
-                )
-
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                outcomes = list(executor.map(update, ("完了", "部分完了")))
-            self.assertEqual(sum(row["status"] == "written" for row in outcomes), 1)
-            self.assertEqual(sum(row["status"] == "conflict" for row in outcomes), 1)
-            reread = workflow.read_sqlite_workflow_state(root, workflow_ref)
-            self.assertEqual(reread["status"], "current")
-            self.assertEqual(reread["state_revision"], "sqlite:2")
-            self.assertIn(reread["state"]["overall_state"], {"完了", "部分完了"})
-
-    def test_wcag_canonical_plan_is_immutable_per_revision_and_context(self):
-        workflow_ref = workflow.new_workflow_ref()
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp) / "states"
-            registered, data = self.register(root, workflow_ref)
-            self.assertEqual(registered["status"], "registered")
-            inputs, initialization, scope, sources, plan = data
-            # A lower level at the same evaluation revision is internally valid but conflicts with the saved plan.
-            (
-                narrowed_inputs,
-                narrowed_init,
-                narrowed_scope,
-                narrowed_sources,
-                narrowed_plan,
-            ) = self.evaluation(level="A")
-            narrowed = workflow.register_wcag_evaluation_plan(
-                root,
-                workflow_ref,
-                evaluation_initialization=narrowed_init,
-                evaluation_inputs=narrowed_inputs,
-                product_scope_ref="PRODUCT-SCOPE-001",
-                scope_coverage=narrowed_scope,
-                source_artifacts=narrowed_sources,
-                canonical_criterion_plan=narrowed_plan,
-                **self.context,
-            )
-            self.assertEqual(narrowed["status"], "conflict")
-
-            # A changed selected-sample set cannot be re-registered under the same revision.
-            one_sample_plan = self.criterion_plan.materialize_plan(
-                wcag_version="2.2",
-                level="AA",
-                samples=plan["plan_basis"]["samples"][:1],
-                variations=plan["plan_basis"]["variations"][:2],
-                process_memberships={"SAMPLE-001": "PROCESS-001"},
-                evaluation_ref="WCAG-EVAL-001",
-                evaluation_revision="rev-7",
-            )
-            shrunk = workflow.register_wcag_evaluation_plan(
-                root,
-                workflow_ref,
-                evaluation_initialization=initialization,
-                evaluation_inputs=inputs,
-                product_scope_ref="PRODUCT-SCOPE-001",
-                scope_coverage=scope,
-                source_artifacts=sources,
-                canonical_criterion_plan=one_sample_plan,
-                **self.context,
-            )
-            self.assertEqual(shrunk["status"], "conflict")
-
-            variation_shrunk_plan = self.criterion_plan.materialize_plan(
-                wcag_version="2.2",
-                level="AA",
-                samples=plan["plan_basis"]["samples"],
-                variations=[
-                    row
-                    for row in plan["plan_basis"]["variations"]
-                    if row["variation_ref"] != "VAR-002"
-                ],
-                process_memberships={"SAMPLE-001": "PROCESS-001"},
-                evaluation_ref="WCAG-EVAL-001",
-                evaluation_revision="rev-7",
-            )
-            variation_shrunk = workflow.register_wcag_evaluation_plan(
-                root,
-                workflow_ref,
-                evaluation_initialization=initialization,
-                evaluation_inputs=inputs,
-                product_scope_ref="PRODUCT-SCOPE-001",
-                scope_coverage=scope,
-                source_artifacts=sources,
-                canonical_criterion_plan=variation_shrunk_plan,
-                **self.context,
-            )
-            self.assertEqual(variation_shrunk["status"], "conflict")
-
-            membership_changed_plan = self.criterion_plan.materialize_plan(
-                wcag_version="2.2",
-                level="AA",
-                samples=plan["plan_basis"]["samples"],
-                variations=plan["plan_basis"]["variations"],
-                process_memberships={"SAMPLE-002": "PROCESS-001"},
-                evaluation_ref="WCAG-EVAL-001",
-                evaluation_revision="rev-7",
-            )
-            membership_changed = workflow.register_wcag_evaluation_plan(
-                root,
-                workflow_ref,
-                evaluation_initialization=initialization,
-                evaluation_inputs=inputs,
-                product_scope_ref="PRODUCT-SCOPE-001",
-                scope_coverage=scope,
-                source_artifacts=sources,
-                canonical_criterion_plan=membership_changed_plan,
-                **self.context,
-            )
-            self.assertEqual(membership_changed["status"], "conflict")
-
-            other_workflow = workflow.read_wcag_evaluation_state(
-                root,
-                workflow.new_workflow_ref(),
-                "WCAG-EVAL-001",
-                evaluation_revision="rev-7",
-                **self.context,
-            )
-            self.assertEqual(other_workflow["status"], "blocked")
-
-            changed_context = {
-                **self.context,
-                "workflow_state_root_content_identity": "f" * 64,
+    def sample_results(self, plan):
+        return [
+            {
+                "sample_result_ref": f"WCAG-RES-{index:03d}",
+                "criterion_evaluation_ref": row["criterion_evaluation_ref"],
+                "evaluation_ref": "WCAG-EVAL-001",
+                "evaluation_revision": plan["evaluation_revision"],
+                "sample_ref": row["sample_ref"],
+                "variation_ref": row["variation_ref"],
+                "sample_kind": next(
+                    sample["sample_kind"]
+                    for sample in plan["plan_basis"]["samples"]
+                    if sample["sample_ref"] == row["sample_ref"]
+                ),
+                "process_ref": row["process_ref"],
+                "requirement_ref": row["criterion_ref"],
+                "result": "satisfied",
+                "freshness_status": "current",
             }
-            conflict = workflow.read_wcag_evaluation_state(
-                root,
-                workflow_ref,
-                "WCAG-EVAL-001",
-                evaluation_revision="rev-7",
-                **changed_context,
-            )
-            self.assertEqual(conflict["status"], "conflict")
+            for index, row in enumerate(plan["criteria"], 1)
+        ]
 
-            # A proper revision transition records the prior evaluation revision and can change the level.
-            next_inputs, next_init, next_scope, next_sources, next_plan = (
-                self.evaluation(revision="rev-8", level="A")
-            )
-            revision_update = workflow.register_wcag_evaluation_plan(
-                root,
-                workflow_ref,
-                evaluation_initialization=next_init,
-                evaluation_inputs=next_inputs,
-                product_scope_ref="PRODUCT-SCOPE-001",
-                scope_coverage=next_scope,
-                source_artifacts=next_sources,
-                canonical_criterion_plan=next_plan,
-                previous_evaluation_revision="rev-7",
-                **self.context,
-            )
-            self.assertEqual(revision_update["status"], "registered")
-            self.assertEqual(
-                workflow.read_wcag_evaluation_state(
-                    root,
-                    workflow_ref,
-                    "WCAG-EVAL-001",
-                    evaluation_revision="rev-7",
-                    **self.context,
-                )["status"],
-                "conflict",
-            )
+    def closure_inputs(self):
+        return {
+            "required_steps": list(self.structure.REPORT_STEPS),
+            "step_outcomes": {step: "complete" for step in self.structure.REPORT_STEPS},
+            "example_coverage": {},
+            "accessible_output_closure": {
+                key: True for key in self.structure.ACCESSIBLE_OUTPUT_CHECKS
+            },
+        }
 
-    def test_wcag_report_requires_persisted_owner_runtime_result(self):
-        workflow_ref = workflow.new_workflow_ref()
+    def invoke_close_report(self, sources, plan, results, closure_inputs):
+        metadata = workflow_runtime._runtime_metadata(
+            "wcag-conformance-evaluation",
+            "wcag-em-runtime-v1",
+            input_mode="artifact",
+            reference_refs=[row["artifact_ref"] for row in sources],
+        )
+        return workflow_runtime._invoke_local_runtime(
+            self.runtime_script,
+            {
+                "metadata": metadata,
+                "input": {
+                    "operation": "close-report",
+                    "arguments": {
+                        **closure_inputs,
+                        "canonical_criterion_plan": plan,
+                        "sample_results": results,
+                    },
+                },
+            },
+        )
+
+    def test_registration_saves_plan_and_source_scope_as_plain_json_without_context(
+        self,
+    ):
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp) / "states"
-            registered, data = self.register(root, workflow_ref)
-            self.assertEqual(registered["status"], "registered")
-            _inputs, _initialization, _scope, _sources, plan = data
+            root = Path(temp) / "usability" / "product" / "evaluation"
+            registered, (_, _, _, sources, plan) = self.register(root)
+            self.assertEqual(registered["status"], "registered", registered)
+            self.assertTrue((root / "evaluation.json").is_file())
+            self.assertTrue((root / "canonical-plan.json").is_file())
             current = workflow.read_wcag_evaluation_state(
-                root,
-                workflow_ref,
-                "WCAG-EVAL-001",
-                evaluation_revision="rev-7",
-                **self.context,
+                root, "WCAG-EVAL-001", evaluation_revision="rev-7"
             )
             self.assertEqual(current["status"], "current")
-            missing = workflow.finalize_wcag_report(
-                root,
-                workflow_ref,
-                expected_provider_revision=current["provider_revision"],
-                evaluation_ref="WCAG-EVAL-001",
-                evaluation_revision="rev-7",
-                canonical_criterion_plan=plan,
-                sample_results=[],
-                runtime_execution_ref="WCAG-RUN-missing",
-                **self.context,
+            self.assertEqual(current["canonical_criterion_plan"], plan)
+            self.assertEqual(
+                current["evaluation"]["source_artifacts"],
+                sorted(
+                    sources,
+                    key=lambda row: (
+                        row["artifact_ref"],
+                        row["artifact_revision"],
+                        row["purpose"],
+                    ),
+                ),
             )
-            self.assertEqual(missing["status"], "blocked")
+            other = workflow.read_wcag_evaluation_state(
+                Path(temp) / "other", "WCAG-EVAL-001"
+            )
+            self.assertEqual(other["status"], "blocked")
+            wrong_revision = workflow.read_wcag_evaluation_state(
+                root, "WCAG-EVAL-001", evaluation_revision="rev-8"
+            )
+            self.assertEqual(wrong_revision["status"], "conflict")
 
-            rows = []
-            for index, criterion in enumerate(plan["criteria"], 1):
-                rows.append(
-                    {
-                        "sample_result_ref": f"WCAG-RES-{index:03d}",
-                        "criterion_evaluation_ref": criterion[
-                            "criterion_evaluation_ref"
-                        ],
-                        "evaluation_ref": "WCAG-EVAL-001",
-                        "evaluation_revision": "rev-7",
-                        "sample_ref": criterion["sample_ref"],
-                        "variation_ref": criterion["variation_ref"],
-                        "sample_kind": next(
-                            sample["sample_kind"]
-                            for sample in plan["plan_basis"]["samples"]
-                            if sample["sample_ref"] == criterion["sample_ref"]
-                        ),
-                        "process_ref": criterion["process_ref"],
-                        "requirement_ref": criterion["criterion_ref"],
-                        "result": "satisfied",
-                        "freshness_status": "current",
-                    }
-                )
-            unverified = workflow.finalize_wcag_report(
+            _, _, _, _, narrowed_plan = self.evaluation(level="A")
+            narrowed = workflow.register_wcag_evaluation_plan(
                 root,
-                workflow_ref,
-                expected_provider_revision=current["provider_revision"],
+                evaluation_initialization=self.evaluation(level="A")[1],
+                evaluation_inputs=self.evaluation(level="A")[0],
+                product_scope_ref="PRODUCT-SCOPE-001",
+                scope_coverage=self.evaluation(level="A")[2],
+                source_artifacts=self.evaluation(level="A")[3],
+                canonical_criterion_plan=narrowed_plan,
+            )
+            self.assertEqual(narrowed["status"], "conflict")
+            self.assertEqual(
+                workflow.read_wcag_evaluation_state(root, "WCAG-EVAL-001")[
+                    "canonical_criterion_plan"
+                ],
+                plan,
+            )
+
+    def test_closure_saves_current_results_runtime_and_markdown_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "usability" / "product" / "evaluation"
+            registered, (_, _, _, sources, plan) = self.register(root)
+            self.assertEqual(registered["status"], "registered")
+            rows = self.sample_results(plan)
+            closure_inputs = self.closure_inputs()
+            runtime_result = self.invoke_close_report(
+                sources, plan, rows, closure_inputs
+            )
+            self.assertIsNotNone(runtime_result)
+            self.assertEqual(runtime_result["result_status"], "ready", runtime_result)
+            finalized = workflow.finalize_wcag_report(
+                root,
                 evaluation_ref="WCAG-EVAL-001",
                 evaluation_revision="rev-7",
                 canonical_criterion_plan=plan,
                 sample_results=rows,
-                runtime_execution_ref="WCAG-RUN-not-recorded",
-                **self.context,
+                report_closure_inputs=closure_inputs,
+                wcag_runtime_result=runtime_result,
             )
-            self.assertEqual(unverified["status"], "blocked")
+            self.assertEqual(finalized["status"], "complete", finalized)
+            for name in (
+                "results.json",
+                "runtime-result.json",
+                "report-closure.json",
+                "report.md",
+            ):
+                self.assertTrue((root / name).is_file(), name)
+            self.assertTrue(
+                (root / "report.md")
+                .read_text(encoding="utf-8")
+                .startswith("# WCAG適合性評価報告")
+            )
+            current = workflow.read_wcag_evaluation_state(
+                root, "WCAG-EVAL-001", evaluation_revision="rev-7"
+            )
+            self.assertEqual(current["evaluation"]["report_status"], "complete")
             self.assertEqual(
-                unverified["reason"], "current_wcag_runtime_execution_required"
+                current["evaluation"]["report_result_refs"],
+                [row["sample_result_ref"] for row in rows],
             )
-            persisted = workflow.read_wcag_evaluation_state(
+            repeated = workflow.finalize_wcag_report(
                 root,
-                workflow_ref,
-                "WCAG-EVAL-001",
-                evaluation_revision="rev-7",
-                **self.context,
-            )
-            self.assertEqual(persisted["evaluation"]["report_status"], "open")
-            self.assertEqual(persisted["evaluation"]["report_runtime_executions"], [])
-            stale = [dict(row, evaluation_revision="rev-6") for row in rows]
-            rejected = workflow.finalize_wcag_report(
-                root,
-                workflow_ref,
-                expected_provider_revision=persisted["provider_revision"],
                 evaluation_ref="WCAG-EVAL-001",
                 evaluation_revision="rev-7",
                 canonical_criterion_plan=plan,
-                sample_results=stale,
-                runtime_execution_ref="WCAG-RUN-not-recorded",
-                **self.context,
+                sample_results=rows,
+                report_closure_inputs=closure_inputs,
+                wcag_runtime_result=runtime_result,
             )
-            self.assertNotEqual(rejected["status"], "complete")
+            self.assertTrue(repeated["idempotent"])
+            different_runtime = dict(
+                runtime_result, generation_fingerprint="sha256:" + "0" * 64
+            )
+            immutable = workflow.finalize_wcag_report(
+                root,
+                evaluation_ref="WCAG-EVAL-001",
+                evaluation_revision="rev-7",
+                canonical_criterion_plan=plan,
+                sample_results=rows,
+                report_closure_inputs=closure_inputs,
+                wcag_runtime_result=different_runtime,
+            )
+            self.assertEqual(immutable["status"], "conflict")
 
-    def test_wcag_sqlite_provider_blocks_corrupt_database_and_git_worktree_path(self):
+    def test_incomplete_or_mismatched_closure_does_not_close_or_replace_report(self):
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp) / "states"
-            database = root / "workflow-state.sqlite3"
-            root.mkdir()
-            database.write_bytes(b"not a sqlite database")
-            result = workflow.read_sqlite_workflow_state(
-                root, workflow.new_workflow_ref()
+            root = Path(temp) / "usability" / "product" / "evaluation"
+            registered, (_, _, _, sources, plan) = self.register(root)
+            self.assertEqual(registered["status"], "registered")
+            rows = self.sample_results(plan)
+            incomplete = {**self.closure_inputs(), "step_outcomes": {}}
+            runtime_result = self.invoke_close_report(sources, plan, rows, incomplete)
+            self.assertIsNotNone(runtime_result)
+            self.assertEqual(runtime_result["result_status"], "blocked")
+            blocked = workflow.finalize_wcag_report(
+                root,
+                evaluation_ref="WCAG-EVAL-001",
+                evaluation_revision="rev-7",
+                canonical_criterion_plan=plan,
+                sample_results=rows,
+                report_closure_inputs=incomplete,
+                wcag_runtime_result=runtime_result,
             )
-            self.assertEqual(result["status"], "blocked")
-        result = workflow.create_sqlite_workflow_state(
-            REPO_ROOT / "output", workflow.new_workflow_ref(), {}
-        )
-        self.assertEqual(result["status"], "blocked")
+            self.assertEqual(blocked["status"], "blocked")
+            self.assertEqual(
+                workflow.read_wcag_evaluation_state(root, "WCAG-EVAL-001")[
+                    "evaluation"
+                ]["report_status"],
+                "open",
+            )
+            self.assertFalse((root / "report-closure.json").exists())
+            wrong_revision_results = [
+                dict(row, evaluation_revision="rev-6") for row in rows
+            ]
+            wrong = workflow.finalize_wcag_report(
+                root,
+                evaluation_ref="WCAG-EVAL-001",
+                evaluation_revision="rev-7",
+                canonical_criterion_plan=plan,
+                sample_results=wrong_revision_results,
+                report_closure_inputs=self.closure_inputs(),
+                wcag_runtime_result=runtime_result,
+            )
+            self.assertEqual(wrong["status"], "blocked")
+            self.assertFalse((root / "report.md").exists())
 
 
 class StandaloneSkillPortabilityTests(unittest.TestCase):

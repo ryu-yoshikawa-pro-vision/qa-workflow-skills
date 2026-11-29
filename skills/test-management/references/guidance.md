@@ -19,7 +19,7 @@
 2. 対象scope・build／環境・期間、suite・順序・担当、見積工数・resource、開始／終了基準を記録します。見積と実績は別項目です。
 3. plan versionの変更ごとに旧版参照・diff・影響scope・失効する承認を残します。承認refは対象plan artifact ref・revision・scopeと一致しなければなりません。
 4. 承認主体は信頼できる認証元の証拠で確認します。LLMの`approved`や利用者が書いた自由文だけで承認済みにしません。
-5. 承認provider／native CAS／履歴／readbackが未接続なら計画を正式保存しません。草案作成は続行し、永続化だけをblockedにします。
+5. 計画成果物は指定された許可rootへ通常Markdown/JSONで保存し、実保存内容を確認します。通常保存に専用provider、CAS、全revision履歴、保存承認は要求しません。内容承認、正式なscope変更、組織決裁、外部操作許可は対象と権限者を分けて確認します。
 
 ## source inventoryと母集団
 

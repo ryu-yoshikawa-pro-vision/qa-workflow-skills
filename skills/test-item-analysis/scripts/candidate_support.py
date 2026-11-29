@@ -97,16 +97,8 @@ def fingerprint(value: Any) -> str:
     return hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
-STORAGE_CONTENT_ENCODING = "canonical-json-utf8"
-
-
-def storage_content_sha256(artifact: dict[str, Any]) -> str:
-    """SHA-256 of the complete artifact (including content_fingerprint) as stored.
-
-    This is the hash a provider reports for content saved as the canonical UTF-8
-    JSON bytes of the whole candidate artifact. It is distinct from the candidate
-    ``content_fingerprint`` (which excludes that field) and from provider revisions.
-    """
+def artifact_content_sha256(artifact: dict[str, Any]) -> str:
+    """Hash the canonical serialized artifact for local save verification."""
     return hashlib.sha256(canonical_bytes(artifact)).hexdigest()
 
 
@@ -1207,89 +1199,6 @@ def derive_currentness(
         elif source_key(current) != source_key(ref):
             return "stale"
     return "unknown" if unknown else "current"
-
-
-def _claim_text(value: Any, name: str) -> str:
-    result = text(value, name)
-    if len(result) > 512 or any(
-        ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF
-        for char in result
-    ):
-        raise ContractError(
-            "operation_claim_field_invalid", f"{name} exceeds A's ref contract"
-        )
-    return result
-
-
-def operation_claim_ref(owner: str, scope: str, artifact_ref: str) -> str:
-    from urllib.parse import quote
-
-    parts = [
-        quote(_claim_text(value, "operation_claim_ref"), safe="")
-        for value in (owner, scope, artifact_ref)
-    ]
-    result = "qa-artifact:/" + "/".join(parts)
-    if len(result) > 512:
-        raise ContractError(
-            "operation_claim_ref_too_long",
-            "operation claim ref exceeds A's 512 character limit",
-        )
-    return result
-
-
-def operation_claim_details(
-    *,
-    owner: str,
-    scope: str,
-    artifact_ref: str,
-    source_refs_value: list[dict[str, str]],
-    expected_revision: str | None,
-    approval_ref: str | None,
-    permission_scope: str,
-) -> dict[str, Any]:
-    if len(source_refs_value) > 256:
-        raise ContractError(
-            "operation_claim_sources_exceeded",
-            "A accepts at most 256 source revisions",
-        )
-    target_ref = operation_claim_ref(owner, scope, artifact_ref)
-    source_revisions = [
-        {
-            "ref": operation_claim_ref(row["owner"], row["scope"], row["artifact_ref"]),
-            "revision": _claim_text(row["revision"], "source_revision"),
-        }
-        for row in source_refs_value
-    ]
-    return {
-        "owner_skill": _claim_text(owner, "owner_skill"),
-        "scope_ref": _claim_text(scope, "scope_ref"),
-        "operation_type": _claim_text(
-            "owner_artifact_create_or_update", "operation_type"
-        ),
-        "target_ref": target_ref,
-        "source_revisions": sorted(source_revisions, key=lambda row: row["ref"]),
-        "artifact_revisions": (
-            [{"ref": target_ref, "revision": expected_revision}]
-            if expected_revision is not None
-            else []
-        ),
-        "expected_revision": (
-            _claim_text(expected_revision, "expected_revision")
-            if expected_revision is not None
-            else None
-        ),
-        "approval_ref": (
-            _claim_text(approval_ref, "approval_ref")
-            if approval_ref is not None
-            else None
-        ),
-        "permission_scope": (
-            _claim_text(permission_scope, "permission_scope")
-            if permission_scope is not None
-            else None
-        ),
-        "resume_owner": _claim_text(owner, "resume_owner"),
-    }
 
 
 def make_result(

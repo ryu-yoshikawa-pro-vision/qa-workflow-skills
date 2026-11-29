@@ -1125,11 +1125,7 @@ class RequestedScopeContractTests(unittest.TestCase):
         )
         self.assertEqual(result["payload"]["missing_requested_scopes"], [])
 
-    def test_approved_exclusion_is_not_confirmed_and_keeps_scope_required(self) -> None:
-        # 旧期待値: 形式上の承認参照があれば対象外として除外し、完了する。
-        # 新期待値: 承認の照合手段が無いため対象外は確定しない（excluded_scopes は空）。
-        #   scope は必須のまま残り、完了しない。理由は利用者要求 4.4（照合手段がない場合は
-        #   対象外を確定しない）。
+    def test_explicit_scope_change_excludes_only_the_changed_scope(self) -> None:
         request = self._base()
         self._set_requested(
             request,
@@ -1140,40 +1136,47 @@ class RequestedScopeContractTests(unittest.TestCase):
                     "target": None,
                     "execution_range": None,
                     "requirement": "excluded_by_approval",
-                    "approval_ref": "APPROVAL-001",
+                    "scope_change_ref": "request-change://exclude-test-management",
+                    "scope_change_reason": "The requester narrowed this run to design validation.",
+                    "impact_summary": "No test-management plan will be validated in this run.",
                 },
             ],
         )
         result = run(request)
         payload = result["payload"]
         self.assertEqual(result["runtime_status"], "ok", result)
-        self.assertFalse(payload["can_complete"], result)
-        self.assertEqual(payload["excluded_scopes"], [], result)
+        self.assertTrue(payload["can_complete"], result)
+        self.assertEqual(len(payload["excluded_scopes"]), 1, result)
         self.assertEqual(
-            payload["unverified_exclusions"],
-            [
-                {
-                    "skill": "test-management",
-                    "target": None,
-                    "execution_range": None,
-                    "reason": "approval_unverifiable",
-                }
-            ],
-            result,
+            payload["excluded_scopes"][0]["scope_change_ref"],
+            "request-change://exclude-test-management",
         )
-        self.assertEqual(
-            payload["missing_requested_scopes"],
-            [{"skill": "test-management", "target": None, "execution_range": None}],
-            result,
-        )
-        self.assertIn(
-            "approval_unverifiable", {i["issue_type"] for i in result["issues"]}
-        )
+        self.assertEqual(payload["unverified_exclusions"], [], result)
+        self.assertEqual(payload["missing_requested_scopes"], [], result)
 
-    def test_approval_exclusion_without_reference_blocks_completion(self) -> None:
-        for label, approval in (
-            ("missing", None),
-            ("blank", "  "),
+    def test_scope_exclusion_without_change_record_blocks_completion(self) -> None:
+        for label, change_record in (
+            ("missing", {}),
+            (
+                "blank_ref",
+                {
+                    "scope_change_ref": "  ",
+                    "scope_change_reason": "change",
+                    "impact_summary": "impact",
+                },
+            ),
+            (
+                "missing_impact",
+                {"scope_change_ref": "change://1", "scope_change_reason": "change"},
+            ),
+            (
+                "placeholder_reason",
+                {
+                    "scope_change_ref": "change://1",
+                    "scope_change_reason": "unknown",
+                    "impact_summary": "impact",
+                },
+            ),
         ):
             with self.subTest(label=label):
                 request = self._base()
@@ -1183,15 +1186,16 @@ class RequestedScopeContractTests(unittest.TestCase):
                     "execution_range": None,
                     "requirement": "excluded_by_approval",
                 }
-                if approval is not None:
-                    row["approval_ref"] = approval
+                row.update(change_record)
                 self._set_requested(
                     request, [required_scope("test-condition-design"), row]
                 )
                 result = run(request)
                 self.assertFalse(result["payload"]["can_complete"], result)
                 self.assertIn(
-                    "approval_ref_missing",
+                    "scope_change_missing"
+                    if not change_record
+                    else "scope_change_incomplete",
                     {issue["issue_type"] for issue in result["issues"]},
                 )
 
@@ -1306,9 +1310,7 @@ class RequestedScopeContractTests(unittest.TestCase):
         return request
 
     def test_placeholder_approval_ref_never_excludes_scope(self) -> None:
-        # 期待結果: 承認参照がplaceholder（未設定・unknown・N/A・dummy・状態語など）なら、
-        #   対象外は確定せず、scopeは workflow_scopes から除かれず未検証のまま残る。
-        #   他scopeが検証済みでも完了しない。
+        # 旧approval_refのplaceholderだけでは現在のscope変更を記録したことにしない。
         for approval in self.PLACEHOLDER_APPROVAL_REFS:
             with self.subTest(approval=approval):
                 result = run(self._exclusion_request({"approval_ref": approval}))
@@ -1323,7 +1325,7 @@ class RequestedScopeContractTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     payload["unverified_exclusions"][0]["reason"],
-                    "approval_ref_missing",
+                    "scope_change_missing",
                     result,
                 )
                 self.assertEqual(
@@ -1332,7 +1334,7 @@ class RequestedScopeContractTests(unittest.TestCase):
                     result,
                 )
                 self.assertIn(
-                    "approval_ref_missing",
+                    "scope_change_missing",
                     {issue["issue_type"] for issue in result["issues"]},
                 )
 
@@ -1393,8 +1395,9 @@ class RequestedScopeContractTests(unittest.TestCase):
             {issue["issue_type"] for issue in result["issues"]},
         )
 
-    def test_non_requested_scope_is_recorded_but_not_required(self) -> None:
-        # 未要求scopeは記録されるが必須扱いしない。ただし既存の未検証ルールは従う。
+    def test_non_requested_semantic_scope_is_recorded_but_not_machine_required(
+        self,
+    ) -> None:
         request = self._base()
         request["input"]["workflow_scopes"].append(
             {
@@ -1413,9 +1416,10 @@ class RequestedScopeContractTests(unittest.TestCase):
             ["defect-management"],
         )
         self.assertEqual(result["payload"]["missing_requested_scopes"], [])
-        self.assertFalse(result["payload"]["can_complete"])
+        self.assertTrue(result["payload"]["can_complete"])
+        self.assertEqual(result["payload"]["unverified_scopes"], [])
         self.assertEqual(
-            [row["skill"] for row in result["payload"]["unverified_scopes"]],
+            [row["skill"] for row in result["payload"]["semantic_scopes"]],
             ["defect-management"],
         )
 

@@ -59,6 +59,8 @@ def unregistered_scope(skill: str = UNREGISTERED_SKILL) -> dict:
 
 class OwnerVerifierGateTests(unittest.TestCase):
     def test_unregistered_scope_with_no_units_or_entities_cannot_complete(self) -> None:
+        # meaning-only scope has no generic verifier; the caller must not dispatch a
+        # machine-only workflow runtime with an empty machine scope set.
         request = WorkflowRuntimeTests()._request()
         request["input"].update(
             workflow_ref=WORKFLOW_REF,
@@ -68,15 +70,10 @@ class OwnerVerifierGateTests(unittest.TestCase):
             current_entities=[],
         )
         result = run(request)
-        self.assertEqual(result["runtime_status"], "ok", result)
-        self.assertFalse(result["payload"]["can_complete"])
-        self.assertEqual(result["payload"]["expected_runtime_units"], [])
-        self.assertEqual(
-            result["payload"]["unverified_scopes"][0]["skill"], UNREGISTERED_SKILL
-        )
+        self.assertEqual(result["runtime_status"], "invalid_input", result)
         self.assertIn(
-            "unsupported_skill_verifier",
-            {issue["issue_type"] for issue in result["issues"]},
+            "機械検証scopeがないworkflow",
+            result["issues"][0]["message"],
         )
 
     def test_supported_scope_stays_current_when_another_scope_is_unregistered(
@@ -88,7 +85,11 @@ class OwnerVerifierGateTests(unittest.TestCase):
         request["input"]["workflow_scopes"].append(unregistered_scope())
         result = run(request)
         self.assertEqual(result["runtime_status"], "ok", result)
-        self.assertFalse(result["payload"]["can_complete"])
+        self.assertTrue(result["payload"]["can_complete"], result)
+        self.assertEqual(
+            [row["skill"] for row in result["payload"]["semantic_scopes"]],
+            [UNREGISTERED_SKILL],
+        )
         self.assertEqual(
             baseline["payload"]["runtime_units"],
             result["payload"]["runtime_units"],
@@ -113,7 +114,7 @@ class OwnerVerifierGateTests(unittest.TestCase):
         request["input"]["workflow_scopes"].append(unsupported)
         result = run(request)
         self.assertEqual(result["runtime_status"], "ok", result)
-        self.assertFalse(result["payload"]["can_complete"])
+        self.assertTrue(result["payload"]["can_complete"], result)
         self.assertEqual(
             result["payload"]["runtime_units"], baseline["payload"]["runtime_units"]
         )
@@ -121,10 +122,9 @@ class OwnerVerifierGateTests(unittest.TestCase):
             result["payload"]["entity_freshness"],
             baseline["payload"]["entity_freshness"],
         )
-        self.assertEqual(len(result["payload"]["unverified_scopes"]), 1)
         self.assertEqual(
-            {issue["issue_type"] for issue in result["issues"]},
-            {"unsupported_skill_verifier"},
+            [row["skill"] for row in result["payload"]["semantic_scopes"]],
+            [UNREGISTERED_SKILL],
         )
 
     def test_unregistered_model_does_not_enter_materialize_completion(self) -> None:
@@ -134,11 +134,15 @@ class OwnerVerifierGateTests(unittest.TestCase):
             "models": [{"model_key": "unknown-only", "model_type": "ep"}]
         }
         request["input"]["workflow_scopes"].append(unsupported)
+        baseline = run(WorkflowRuntimeTests()._request())
         result = run(request)
         self.assertEqual(result["runtime_status"], "ok", result)
+        self.assertTrue(result["payload"]["can_complete"], result)
         self.assertEqual(
-            {issue["issue_type"] for issue in result["issues"]},
-            {"unsupported_skill_verifier"},
+            result["payload"]["runtime_units"], baseline["payload"]["runtime_units"]
+        )
+        self.assertEqual(
+            result["payload"]["semantic_scopes"][0]["skill"], UNREGISTERED_SKILL
         )
 
     def test_unregistered_skill_has_no_runtime_v2_root(self) -> None:
@@ -174,10 +178,12 @@ class OwnerVerifierGateTests(unittest.TestCase):
             },
         )
 
-    def test_every_routed_skill_without_owner_verifier_blocks_completion(
+    def test_unregistered_semantic_skills_are_not_sent_to_generic_runtime(
         self,
     ) -> None:
-        unregistered = sorted(CANONICAL_SKILLS - runtime_v2_skill_roots())
+        unregistered = sorted(
+            CANONICAL_SKILLS - runtime_v2_skill_roots() - set(owner_verifiers.VERIFIERS)
+        )
         self.assertIn(UNREGISTERED_SKILL, unregistered)
         for skill in unregistered:
             with self.subTest(skill=skill):
@@ -190,13 +196,7 @@ class OwnerVerifierGateTests(unittest.TestCase):
                     current_entities=[],
                 )
                 result = run(request)
-                self.assertEqual(result["runtime_status"], "ok", result)
-                self.assertFalse(result["payload"]["can_complete"])
-                self.assertEqual(result["result_status"], "unresolved")
-                self.assertEqual(
-                    [row["skill"] for row in result["payload"]["unverified_scopes"]],
-                    [skill],
-                )
+                self.assertEqual(result["runtime_status"], "invalid_input", result)
 
     # --- 工程要求集合（requested_scopes）と owner 検証の組合せ ---------------
     def _owner_request(self, scopes: list[dict], requested: list[dict]) -> dict:
@@ -332,13 +332,13 @@ class OwnerVerifierGateTests(unittest.TestCase):
             ],
         )
         result = run(request)
-        self.assertFalse(result["payload"]["can_complete"], result)
+        self.assertTrue(result["payload"]["can_complete"], result)
         self.assertEqual(
             [row["skill"] for row in result["payload"]["verified_owner_scopes"]],
             ["test-reporting"],
         )
         self.assertEqual(
-            [row["skill"] for row in result["payload"]["unverified_scopes"]],
+            [row["skill"] for row in result["payload"]["semantic_scopes"]],
             [UNREGISTERED_SKILL],
         )
         self.assertEqual(result["payload"]["missing_requested_scopes"], [])

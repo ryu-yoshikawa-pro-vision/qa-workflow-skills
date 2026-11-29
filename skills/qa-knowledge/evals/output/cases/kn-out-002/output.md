@@ -48,9 +48,10 @@
   },
   "currentness_status": "current",
   "storage": {
-    "atomic_create_if_absent": true,
     "complete_root_snapshot": true,
-    "returned_entry_revision": "sha256:known-provider-token"
+    "current_file_write_confirmed": true,
+    "readback_matches": true,
+    "entry_revision": "sha256:known-current-file-hash"
   }
 }
 ```

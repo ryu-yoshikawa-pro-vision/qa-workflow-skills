@@ -48,7 +48,9 @@ def check_snapshot(
     """Check all edited paths, including shared config/lockfiles, before publish.
 
     Caller must read each path from a trusted worktree, rejecting symlinks and
-    ensuring no intervening modifications, then publish with native CAS.
+    ensuring no intervening modifications. This check is not a lock or an atomic
+    update; the destination owner's authorized publish contract must commit and
+    read back the change.
     """
     if not isinstance(expected_head, str) or not expected_head:
         raise SnapshotError("missing_expected_head")

@@ -1,0 +1,10 @@
+[
+  {
+    "query": "医療データ連携のQA開始前に、保護する対象、検証禁止の環境、利用許可と関係者の条件を整理してください。",
+    "should_trigger": true
+  },
+  {
+    "query": "登録画面のvalidationが成功したとみなす個別の期待結果を作成してください。",
+    "should_trigger": false
+  }
+]

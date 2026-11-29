@@ -1,3 +1,3 @@
 # Reference
 
-両者が別refを作ることを許しません。native atomic create-if-absentなしではcreateをblockします。もし同一canonical targetが既に存在する場合は再読込してidentityを再評価し、別entry更新だけの変更はこのentryを自動staleにしません。
+同一identityの別refを作りません。既存canonical entryを現在内容から再読込し、identity・source・currentnessを照合します。内容が変わっていなければ再利用し、更新が必要なら1つのwriterで同じentry refを通常更新します。並行writerの必要な共有契約を推定せず、別出力先で作業した変更は現在正本を確認してから統合します。

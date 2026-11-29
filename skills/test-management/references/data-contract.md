@@ -2,7 +2,7 @@
 
 ## Identity・version
 
-ownerは`test-management`です。保存先発行の`artifact_ref`、不透明な`revision`、scope、計画上の対象build／環境／期間を保持します。`PLAN-001`、`ACT-001`、`CA-001`等のIDはartifact系列内だけで安定し、global ID counterを使いません。各改版は旧ref／revisionと差分を参照します。
+ownerは`test-management`です。正本を特定する`artifact_ref`、意味上の`revision`、scope、計画上の対象build／環境／期間を保持します。`PLAN-001`、`ACT-001`、`CA-001`等のIDはartifact系列内だけで安定し、global ID counterを使いません。各改版は旧ref／revisionと意味上の差分を参照します。provider revisionは作りません。
 
 ## 計画・source inventory
 
@@ -29,13 +29,13 @@ Project riskとProduct Riskは別ID・別owner・別評価です。project risk 
 
 ## Approval・保存・履歴
 
-計画の承認は認証されたauthorityが対象scope・artifact ref・revisionを承認した記録と一致する必要があります。承認主体・roleと承認証拠refには有効な値を記録し、空欄、`-`、`unknown`、`未取得`、`未設定`、`未確定`、`未確認`、`取得不能`、`N/A`、`失効`、`未承認`、`不要`等のplaceholderを証拠として扱いません。revision変更時は旧承認が失効します。静的validatorは形式の一致だけを検証し、承認元の真正性を証明しません。
+計画の承認は実際の判断を対象scope・artifact ref・意味上のrevisionへ結び付けます。承認主体・roleと承認証拠refには有効な値を記録し、空欄、`-`、`unknown`、`未取得`、`未設定`、`未確定`、`未確認`、`取得不能`、`N/A`、`失効`、`未承認`、`不要`等のplaceholderを証拠として扱いません。承認対象の意味が変われば影響範囲を再判断します。静的validatorは形式の一致だけを検証し、承認元の真正性を証明しません。
 
-実保存先が未選定・未認証なら書込みをblockedにします。Aのworkflow claim、fixture、Markdown出力だけをnative CAS・revision履歴・保存後readbackとみなしません。保存後に応答が失われた場合はsource ownerが実保存状態を照合してから再開します。
+人間向け計画だけなら通常Markdownを正本にします。機械処理が必要な場合は既存JSON packetを使い、指定rootへの通常filesystem保存後に対象identityと本文hashを読み戻して確認します。通常保存にprovider revision・CAS・保存承認を要求しません。保存後の状態が不明ならcurrent fileを読み直してから再開します。承認・操作認可は保存操作と分けます。
 
 ## JSON正本packet（保存・検証）
 
-保存する正本は canonical JSON（キー順ソート、区切り`,`/`:`、UTF-8、非ASCIIそのまま）のpacketです。Markdown（`assets/output-template.md`）はこのpacketから描画する表示用であり、Markdownを正本や完了証拠にしません。`scripts/management_runtime.py`は次の5つの`operation`を持ち、入力はJSON stdin、結果はJSON stdoutです。stdlibだけを使い、ファイルの読み書き、外部通信、他Skillのimportを行いません。例は`assets/plan-packet.example.json`を参照します。
+JSONを正本にする場合は、キー順ソート、区切り`,`/`:`、UTF-8、非ASCIIそのままのcanonical packetを使います。人間向け計画のみならMarkdown（`assets/output-template.md`）を正本にできます。`scripts/management_runtime.py`はJSON stdin/stdoutで5つの`operation`を提供し、stdlibだけを使います。ファイルの読み書き、外部通信、他Skillのimportは行いません。例は`assets/plan-packet.example.json`を参照します。
 
 ### packetの項目と Markdown表の対応
 
@@ -66,13 +66,13 @@ Project riskとProduct Riskは別ID・別owner・別評価です。project risk 
 
 ### 検証operation
 
-| operation           | 入力                                                                                                                                        | 出力の主キー                                                                                                                              |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `validate`          | `{"operation","artifact"}`                                                                                                                  | `valid`、`status`（valid／invalid）、`counts`、`issues`                                                                                   |
-| `validate_readback` | `{"operation","candidate_artifact","readback","expected_revision"}`。readbackは`owner`、`scope`、`artifact_ref`、`revision`、`content_hash` | `valid`、`status`（readback_matches／blocked）、`storage_content_sha256`、`provider_authenticity`                                         |
-| `impact`            | `{"operation","artifact","current_source_refs"}`。refは`owner`、`scope`、`artifact_ref`、`revision`、`content_hash`                         | `status`（current／incomplete）、`stale_source_ids`、`unknown_source_ids`、`impacted_population_ids`、`impacted_plan_ids`、`unaffected_*` |
-| `build_snapshot`    | `{"operation","artifact"}`                                                                                                                  | `counts`（再計算値）、`matches_stored`、`mismatched_count_keys`                                                                           |
-| `completion_check`  | `{"operation","artifact"}`                                                                                                                  | `status`（complete／incomplete／blocked）、`complete`、`open`（未完了の理由コードとID）、`approval_authenticity`                          |
+| operation           | 入力                                                                                                                | 出力の主キー                                                                                                                              |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `validate`          | `{"operation","artifact"}`                                                                                          | `valid`、`status`（valid／invalid）、`counts`、`issues`                                                                                   |
+| `validate_readback` | `{"operation","candidate_artifact","readback"}`。readbackは`owner`、`scope`、`artifact_ref`、`content_hash`         | `valid`、`status`（readback_matches／blocked）、`storage_content_sha256`、`readback_authenticity`                                         |
+| `impact`            | `{"operation","artifact","current_source_refs"}`。refは`owner`、`scope`、`artifact_ref`、`revision`、`content_hash` | `status`（current／incomplete）、`stale_source_ids`、`unknown_source_ids`、`impacted_population_ids`、`impacted_plan_ids`、`unaffected_*` |
+| `build_snapshot`    | `{"operation","artifact"}`                                                                                          | `counts`（再計算値）、`matches_stored`、`mismatched_count_keys`                                                                           |
+| `completion_check`  | `{"operation","artifact"}`                                                                                          | `status`（complete／incomplete／blocked）、`complete`、`open`（未完了の理由コードとID）、`approval_authenticity`                          |
 
 いずれも構造・必須項目・状態規則の違反、未知キー、重複key、NUL、NaN、8 MiB超の入力は`status: blocked`、`valid: false`で閉じます。
 
@@ -90,7 +90,7 @@ Project riskとProduct Riskは別ID・別owner・別評価です。project risk 
 
 ### 検証境界
 
-- `validate_readback`の`content_hash`は保存本文のcanonical bytesのSHA-256を照合するだけで、保存先のprovider・CAS・読戻しの真正性は`provider_authenticity: not_established_by_this_validator`です。
+- `validate_readback`の`content_hash`は保存本文のcanonical bytesのSHA-256を照合します。provider revision・CAS・保存承認は要求せず、validator単独ではreadback取得元や真正性を確立しません（`readback_authenticity: not_established_by_this_validator`）。packet内`revision`は意味上の計画版であり、source revisionのcurrentnessにも使われます。
 - `impact`の`current_source_refs`は呼出し側の供給した証拠で、source ownerのraw結果や現在版そのものを読み直しません。供給が無い、空、形式不正、同一sourceの競合revisionは`unknown`（fail-closed）になります。
 - 承認の認証主体は検証しません。承認済みの`approval_authenticity`は`not_established_by_this_validator`です。承認主体・役割・証拠refが実値であることだけを形式として確認します。
 - source ownerの取得手段、承認の認証方式、保存先kindは本Skillでは未選定です。これらが定まるまで、完了の証拠は呼出し側の提供する証拠の束縛と整合性に限られます。

@@ -10,18 +10,11 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
-from contextlib import ExitStack, contextmanager
-from pathlib import Path
+import tempfile
+import unicodedata
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
-
-PROJECT_CONTEXT_SCRIPT = (
-    Path(__file__).resolve().parents[2] / "project-context" / "scripts"
-)
-sys.path.insert(0, str(PROJECT_CONTEXT_SCRIPT))
-from artifact_store import LocalArtifactStore, StoreError  # noqa: E402
-from git_artifact_store import GitArtifactStore  # noqa: E402
 
 MAX_INPUT = 16 * 1024 * 1024
 ID = re.compile(r"^(SRC|CAND|FEAT|DIF)-[0-9]{3,}$")
@@ -1014,235 +1007,128 @@ def _verify_git_evidence(
             raise ContractError("git_coverage_not_verified:" + ",".join(sorted(extra)))
 
 
-def _authorize_reclassifications(
-    store: LocalArtifactStore | GitArtifactStore,
-    request: dict[str, Any],
-    expected_revision: str | None,
-) -> None:
-    """Check each new classification override with the trusted approval owner."""
-    prior = request.get("previous_snapshot")
-    if prior is None:
-        if any(_superseded_ids(row) for row in request["snapshot"]["changes"]):
-            raise ContractError("change_supersession_without_predecessor")
-        return
-    old = _rows(prior.get("changes"), "previous_changes", "DIF")
-    snapshot = request["snapshot"]
-    for row in snapshot["changes"]:
-        if row["id"] in old or not _superseded_ids(row):
-            continue
-        for parent in _superseded_ids(row):
-            replaced = old[parent]
-            decision = {
-                "operation": "reclassify",
-                "kind": "feature-inventory",
-                "project_ref": snapshot["project_ref"],
-                "artifact_ref": snapshot["artifact_ref"],
-                "expected_revision": expected_revision,
-                "operation_id": snapshot["operation_id"],
-                "change_id": row["id"],
-                "supersedes_id": parent,
-                "old_classification": replaced["classification"],
-                "classification": row["classification"],
-                "source_id": row["source_id"],
-                "source_ref": next(
-                    source["ref"]
-                    for source in snapshot["sources"]
-                    if source["id"] == row["source_id"]
-                ),
-                "source_scope": next(
-                    source["scope"]
-                    for source in snapshot["sources"]
-                    if source["id"] == row["source_id"]
-                ),
-                "source_revision": row["after_revision"],
-                "before_revision": row["before_revision"],
-                "locator": row["locator"],
-                "old_feature_ids": list(replaced["feature_ids"]),
-                "feature_ids": list(row["feature_ids"]),
-                "old_evidence_ref": replaced["evidence_ref"],
-                "evidence_ref": row["evidence_ref"],
-                "approval_ref": row["approval_ref"],
-                "approval_revision": row["approval_revision"],
-                "reason": row["reason"],
-            }
-            try:
-                verified = store.authorize(decision)
-            except Exception as exc:
-                raise ContractError("change_approval_provider_unavailable") from exc
-            if verified is not True:
-                raise ContractError(
-                    f"change_reclassification_approval_unverified:{row['id']}"
-                )
-
-
-def _git_ref_output(root: Path, *args: str, optional: bool = False) -> str | None:
+def _artifact_path(root: str | Path, artifact_ref: str) -> Path:
+    if not isinstance(artifact_ref, str) or not artifact_ref.strip():
+        raise ContractError("artifact_ref_invalid")
+    if unicodedata.normalize("NFC", artifact_ref) != artifact_ref:
+        raise ContractError("artifact_ref_not_nfc")
+    relative = PurePosixPath(artifact_ref)
+    if (
+        relative.is_absolute()
+        or PureWindowsPath(artifact_ref).drive
+        or PureWindowsPath(artifact_ref).is_absolute()
+        or "\\" in artifact_ref
+        or any(part in {"", ".", ".."} for part in artifact_ref.split("/"))
+    ):
+        raise ContractError("artifact_ref_unsafe")
     try:
-        command = subprocess.run(
-            ["git", "-C", str(root), *args],
-            capture_output=True,
-            check=False,
-            timeout=15,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ContractError("git_source_ref_unavailable") from exc
-    if command.returncode != 0:
-        if optional and command.returncode == 1:
-            return None
-        raise ContractError("git_source_ref_unavailable")
+        base = Path(root).expanduser().resolve(strict=True)
+    except (OSError, TypeError, ValueError) as exc:
+        raise ContractError("artifact_root_unavailable") from exc
+    if not base.is_dir():
+        raise ContractError("artifact_root_invalid")
+    target = base.joinpath(*relative.parts)
+    current = base
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ContractError("artifact_ref_symlink")
+    resolved = target.resolve(strict=False)
+    if not resolved.is_relative_to(base):
+        raise ContractError("artifact_ref_outside_root")
+    return resolved
+
+
+def _canonical_snapshot(snapshot: dict[str, Any]) -> str:
+    return json.dumps(
+        snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+
+
+def _read_snapshot(path: Path) -> tuple[dict[str, Any], str]:
     try:
-        return command.stdout.decode("utf-8").strip()
-    except UnicodeDecodeError as exc:
-        raise ContractError("git_source_ref_invalid") from exc
-
-
-@contextmanager
-def _hold_git_source_refs(
-    inputs: list[dict[str, Any]] | None,
-):
-    """Hold Git's HEAD and checked-out branch ref locks across verification/write.
-
-    Normal Git checkout, commit and update-ref honor these lockfiles. A source
-    whose ref locks cannot be acquired fails closed, rather than racing CAS on
-    an unrelated artifact store.
-    """
-    roots: dict[str, str] = {}
-    for entry in inputs or []:
-        if not isinstance(entry, dict):
-            raise ContractError("git_evidence_schema_invalid")
-        try:
-            root = Path(entry["repository_root"]).resolve(strict=True)
-            allowed = Path(entry["authorized_root"]).resolve(strict=True)
-        except (KeyError, OSError, TypeError, ValueError) as exc:
-            raise ContractError("git_source_root_invalid") from exc
-        if root != allowed or not root.is_dir():
-            raise ContractError("git_source_root_invalid")
-        expected = entry.get("head_sha")
-        if not isinstance(expected, str) or not COMMIT.fullmatch(expected):
-            raise ContractError("git_evidence_source_revision_mismatch")
-        if str(root) in roots and roots[str(root)] != expected:
-            raise ContractError("git_source_root_revision_conflict")
-        roots[str(root)] = expected
-    with ExitStack() as stack:
-        for location, expected in sorted(roots.items()):
-            root = Path(location)
-            paths = [_git_ref_output(root, "rev-parse", "--git-path", "HEAD")]
-            branch = _git_ref_output(root, "symbolic-ref", "-q", "HEAD", optional=True)
-            if branch is not None:
-                paths.append(_git_ref_output(root, "rev-parse", "--git-path", branch))
-            for raw in sorted(set(paths)):
-                if not raw:
-                    raise ContractError("git_source_ref_unavailable")
-                target = Path(raw)
-                if not target.is_absolute():
-                    target = root / target
-                target = target.resolve(strict=False)
-                if not any(
-                    target.is_relative_to(Path(allowed_root)) for allowed_root in roots
-                ):
-                    raise ContractError("git_source_ref_outside_authorized_root")
-                lock = Path(str(target) + ".lock")
-                try:
-                    lock.parent.mkdir(parents=True, exist_ok=True)
-                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                    if hasattr(os, "O_NOFOLLOW"):
-                        flags |= os.O_NOFOLLOW
-                    fd = os.open(lock, flags, 0o600)
-                    os.close(fd)
-                except OSError as exc:
-                    raise ContractError("git_source_ref_lock_unavailable") from exc
-                stack.callback(lock.unlink, missing_ok=True)
-            if _git_ref_output(root, "rev-parse", "--verify", "HEAD") != expected:
-                raise ContractError("git_head_changed")
-        yield
-        for location, expected in roots.items():
-            if (
-                _git_ref_output(Path(location), "rev-parse", "--verify", "HEAD")
-                != expected
-            ):
-                raise ContractError("git_head_changed_during_persistence")
+        content = path.read_text(encoding="utf-8")
+        value = json.loads(content, object_pairs_hook=_pairs)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ContractError) as exc:
+        raise ContractError("saved_snapshot_unreadable") from exc
+    if not isinstance(value, dict):
+        raise ContractError("saved_snapshot_invalid")
+    return value, hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 def persist_snapshot(
-    store: LocalArtifactStore | GitArtifactStore,
     request: dict[str, Any],
     *,
-    expected_revision: str | None,
-    approval_ref: str,
-    approval_revision: str,
-    change_reason: str,
+    root: str | Path,
+    artifact_ref: str,
     git_inventory_requests: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Persist a validated inventory using actual saved and Git source revisions."""
+    """Validate and save the feature inventory as its ordinary JSON source of truth."""
     try:
         report = handle(request)
         if report["status"] not in {"complete", "incomplete"}:
             return report
         snapshot = request["snapshot"]
-        project_ref = snapshot["project_ref"]
-        artifact_ref = snapshot["artifact_ref"]
-        if expected_revision is not None:
-            previous = store.read_revision(
-                "feature-inventory", project_ref, artifact_ref, expected_revision
-            )
-            if previous is None:
-                raise ContractError("previous_snapshot_missing")
-            if json.loads(previous["content"]) != request["previous_snapshot"]:
+        target = _artifact_path(root, artifact_ref)
+        if target.exists():
+            current, _ = _read_snapshot(target)
+            previous = request.get("previous_snapshot")
+            if previous is None or current != previous:
                 raise ContractError("previous_snapshot_not_current")
-        elif request["previous_snapshot"] is not None:
-            raise ContractError("previous_snapshot_without_expected_revision")
-        with _hold_git_source_refs(git_inventory_requests):
-            _verify_git_evidence(request, report, git_inventory_requests)
-            _authorize_reclassifications(store, request, expected_revision)
-            content = json.dumps(
-                snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-            )
-            written = store.write(
-                kind="feature-inventory",
-                project_ref=project_ref,
-                artifact_ref=artifact_ref,
-                content=content,
-                expected_revision=expected_revision,
-                operation_id=snapshot["operation_id"],
-                source_ref=project_ref,
-                source_revision=snapshot["source_revision"],
-                approval_ref=approval_ref,
-                approval_revision=approval_revision,
-                change_reason=change_reason,
-            )
-        written["analysis_status"] = report["status"]
-        written["snapshot_sha256"] = report["handoff"]["snapshot_sha256"]
-        return written
-    except (ContractError, StoreError, KeyError, TypeError, ValueError) as exc:
+        elif request.get("previous_snapshot") is not None:
+            raise ContractError("previous_snapshot_missing")
+
+        _verify_git_evidence(request, report, git_inventory_requests)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        content = _canonical_snapshot(snapshot)
+        temporary: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="\n",
+                dir=target.parent,
+                prefix=f".{target.name}.",
+                delete=False,
+            ) as stream:
+                temporary = stream.name
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, target)
+            temporary = None
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+        saved, digest = _read_snapshot(target)
+        if saved != snapshot:
+            raise ContractError("saved_snapshot_readback_mismatch")
+        return {
+            "status": "stored",
+            "artifact_ref": artifact_ref,
+            "revision": snapshot["artifact_revision"],
+            "sha256": digest,
+            "analysis_status": report["status"],
+            "snapshot_sha256": report["handoff"]["snapshot_sha256"],
+        }
+    except (ContractError, KeyError, OSError, TypeError, ValueError) as exc:
         return {"status": "blocked", "reasons": [str(exc)], "metrics": None}
 
 
 def candidate_handoff(
-    store: LocalArtifactStore | GitArtifactStore,
     *,
-    project_ref: str,
+    root: str | Path,
     artifact_ref: str,
-    storage_revision: str,
     previous_snapshot: dict[str, Any] | None,
     observed_head_revision: str,
 ) -> dict[str, Any]:
-    """Build the test-item / test-condition analysis input from a saved snapshot.
-
-    The snapshot is read back from the store and re-analysed; nothing is taken
-    from the caller's copy. The logical artifact revision and the storage
-    revision stay separate so D never confuses one with the other.
-    """
+    """Read the saved JSON inventory and build a source-bound downstream handoff."""
     try:
-        record = store.read_revision(
-            "feature-inventory", project_ref, artifact_ref, storage_revision
-        )
-        if record is None:
-            raise ContractError("snapshot_not_found")
-        content = record["content"]
-        if hashlib.sha256(content.encode("utf-8")).hexdigest() != record["sha256"]:
-            raise ContractError("snapshot_readback_hash_mismatch")
-        snapshot = json.loads(content, object_pairs_hook=_pairs)
-        if not isinstance(snapshot, dict) or snapshot.get("project_ref") != project_ref:
-            raise ContractError("snapshot_project_mismatch")
+        target = _artifact_path(root, artifact_ref)
+        snapshot, digest = _read_snapshot(target)
         analysis = analyze(
             {
                 "snapshot": snapshot,
@@ -1256,26 +1142,20 @@ def candidate_handoff(
                 "reasons": [f"analysis_{analysis['status']}", *analysis["reasons"]],
                 "metrics": None,
             }
-        snapshot_sha256 = analysis["handoff"]["snapshot_sha256"]
-        if snapshot_sha256 != record["sha256"]:
-            # 保存本文が正規化済みJSONと一致しない場合は、同一snapshotと断定しない。
+        if analysis["handoff"]["snapshot_sha256"] != digest:
             raise ContractError("snapshot_not_canonical")
         return {
             "status": analysis["status"],
             "feature_inventory": {"snapshot": snapshot, "analysis": analysis},
             "feature_ref": {
                 "owner": "feature-analysis",
-                "scope": project_ref,
-                "artifact_ref": snapshot["artifact_ref"],
+                "scope": snapshot["project_ref"],
+                "artifact_ref": artifact_ref,
                 "revision": snapshot["artifact_revision"],
-                "content_hash": snapshot_sha256,
-            },
-            "storage": {
-                "storage_revision": record["revision"],
-                "sha256": record["sha256"],
+                "content_hash": digest,
             },
         }
-    except (ContractError, StoreError, KeyError, TypeError, ValueError) as exc:
+    except (ContractError, KeyError, OSError, TypeError, ValueError) as exc:
         return {"status": "blocked", "reasons": [str(exc)], "metrics": None}
 
 

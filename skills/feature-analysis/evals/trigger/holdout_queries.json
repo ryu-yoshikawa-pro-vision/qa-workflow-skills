@@ -1,0 +1,10 @@
+[
+  {
+    "query": "今回のPRで変わるAPI、定期処理、外部連携を機能IDで整理し、対象sourceと変更分類を更新してください。",
+    "should_trigger": true
+  },
+  {
+    "query": "既存ケースが要件のどこを検証しているか照合し、残ったtest coverageの穴を挙げてください。",
+    "should_trigger": false
+  }
+]

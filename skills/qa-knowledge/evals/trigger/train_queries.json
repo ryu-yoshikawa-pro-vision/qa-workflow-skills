@@ -16,7 +16,7 @@
     "should_trigger": true
   },
   {
-    "query": "同じsemantic identityの既存entryをexpected revision付きで更新したい。",
+    "query": "同じsemantic identityの既存entryを現在の内容を読み直して更新したい。",
     "should_trigger": true
   },
   {

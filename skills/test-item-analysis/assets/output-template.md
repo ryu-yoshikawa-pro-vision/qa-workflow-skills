@@ -10,7 +10,7 @@
 | Feature inventory ref / revision / hash |                 |
 | Confirmed source boundary               |                 |
 | Candidate model fingerprint             |                 |
-| Provider revision / readback            | 未保存 / 未確認 |
+| 保存・現行本文の再読込                  | 未保存 / 未確認 |
 
 ## Feature population
 
@@ -49,4 +49,4 @@
 
 ## Handoff
 
-Provide stable `ITEM-*` refs, candidate fingerprint, source refs/revisions, validator result, history, unrepresented feature candidates, unknowns, and provider persistence status to `test-condition-analysis`, E, and A as applicable.
+Provide stable `ITEM-*` refs, candidate fingerprint, source refs/revisions, validator result, history, unrepresented feature candidates, and unknowns to `test-condition-analysis`, E, and A as applicable.

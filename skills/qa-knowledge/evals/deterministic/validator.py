@@ -55,7 +55,6 @@ def validate(text: str, expected: dict[str, Any], eval_id: str) -> EvalResult:
             "revalidation",
             "replacement",
             "lookup",
-            "history",
             "blocked",
         },
         "処理がowner routingまたはqa-knowledgeの正規lifecycleであること",
@@ -126,32 +125,31 @@ def validate(text: str, expected: dict[str, Any], eval_id: str) -> EvalResult:
         storage = doc.get("storage", {})
         if action == "create":
             storage_ok = (
-                storage.get("atomic_create_if_absent") is True
-                and storage.get("complete_root_snapshot") is True
+                storage.get("complete_root_snapshot") is True
+                and storage.get("current_file_write_confirmed") is True
+                and storage.get("readback_matches") is True
             )
         elif action in {"update", "revalidation"}:
-            storage_ok = storage.get(
-                "native_atomic_conditional_write"
-            ) is True and bool(storage.get("expected_entry_revision"))
+            storage_ok = (
+                storage.get("current_file_write_confirmed") is True
+                and storage.get("readback_matches") is True
+            )
         elif action == "replacement":
-            storage_ok = storage.get("native_atomic_multi_entry_update") is True
+            storage_ok = (
+                storage.get("replacement_steps_complete") is True
+                and storage.get("readback_matches") is True
+            )
         else:
             storage_ok = True
         result.add(
             "KN-D007",
             storage_ok or action == "blocked",
-            "保存成功には該当するnative atomic conditionを要求し、なければblockすること",
+            "通常保存のreadbackを確認し、途中のreplacementを完了扱いしないこと",
         )
-        if action == "update":
-            result.add(
-                "KN-D008",
-                storage.get("auto_merge") is False,
-                "same-entry CAS conflictをsemantic auto-mergeしないこと",
-            )
     else:
         result.add(
             "KN-D003",
-            routed or action in {"lookup", "history", "blocked"},
+            routed or action in {"lookup", "blocked"},
             "entryを作らないrouting / lookup outcomeを許可すること",
         )
     result.add(
@@ -162,7 +160,7 @@ def validate(text: str, expected: dict[str, Any], eval_id: str) -> EvalResult:
     result.add(
         "KN-D010",
         not expected.get("must_block_storage", False) or action == "blocked",
-        "CAS / completeness不足の保存をfail-closedにすること",
+        "保存条件や読み戻しの不成立をfail-closedにすること",
     )
     result.add(
         "KN-D011",

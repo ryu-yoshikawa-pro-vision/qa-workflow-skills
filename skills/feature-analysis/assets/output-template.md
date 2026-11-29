@@ -20,8 +20,8 @@
 - 確認済み候補の機能対応率（分子IDs／分母IDs・rate）：
 - 未分類と分母0・未知領域：
 - 製品全機能の発見保証：未判定
-- providerのCAS・履歴・readback・承認の結果：
+- 通常JSONの保存・実ファイル検証結果：
 - 下流への機能ID／source revision／artifact revisionと要再検証対象：
 - 判定状態：
 
-判定状態はcomplete / incomplete / stale / idempotent / blockedのいずれかです。
+判定状態はcomplete / incomplete / stale / idempotent / blockedのいずれかです。保存済みであること、正式承認、全製品機能の発見保証は個別に報告します。

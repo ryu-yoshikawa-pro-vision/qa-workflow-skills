@@ -36,17 +36,27 @@
 
 既定では各クエリを3回実行し、`trigger_rate = 発火回数 / 実行回数`を使います。`should_trigger: true`は`> 0.5`、falseは`< 0.5`を既定とします。回答内容から発火を推測せず、Skillの読み込みを観測できるログ等を使用します。
 
+### Codexでの発火観測
+
+`scripts/skills/evals/trigger/run.py --client codex`は、各queryを独立した`codex --no-daemon --strict-config exec --json`で実行します。全39 Skillの`SKILL.md`と同梱supporting filesを使い捨てworkspaceの`.agents/skills/`へ置き、`evals/`と`tests/`はAgentから見えないようにします。`--skills`は評価対象queryを選びますが、Agentが利用できるSkillは限定しません。`--sandbox workspace-write`の書込範囲は各queryの使い捨てworkspaceだけです。利用中Codex CLI version・model・実行条件を評価結果へ記録します。
+
+Codexの発火証拠はJSONLの`item.completed`にある`command_execution`で、読取commandと`.agents/skills/<skill>/SKILL.md`の完全一致を確認します。event全体がnonzeroでも、出力に対象Skillのfrontmatterがあり、後続のcompound shell commandだけが失敗した場合は先行readを数えます。missing file・読取内容が確認できない失敗は発火に数えません。`SKILL.md`以外の読取や回答文中のSkill名も発火に数えません。最初の確認済みSkill読取を保存して実行を停止します。Skill読取がない試行は`thread.started`と正常終了した`turn.completed`を確認できる場合だけ有効です。timeout・error・終了証拠なし・外部tool使用は無効試行として別に記録し、発火率の分母から除きます。Codex評価ではAppsをdisableし、現行CLIの`web_search="disabled"`設定を渡します。MCP eventはinternal `codex` inventoryのみ許容し、不明または他serverのMCP eventも外部tool使用として無効です。各試行のJSONL・SHA-256・stderrを`event_log_ref`等から追跡できるよう保存します。
+
+正規validation評価では、対象Skillごとにvalidation datasetの全queryを含む`--queries-per-class`を指定し、`--estimate`でquery数・session数を先に確定します。既定値2や対象Skill単独workspaceは診断用途です。Codexの観測時間はClaude用の既定秒数から推定せず、実測値のみを使います。
+
 ## 評価データセット
 
 ```text
 skills/<skill-name>/evals/trigger/
 ├── train_queries.json
-└── validation_queries.json
+├── validation_queries.json
+└── holdout_queries.json       # 任意、変更・影響Skillの一度限りの未使用評価用
 ```
 
-- train: 通常Skillは12件（positive 6 / negative 6）、`test-analysis` / `test-condition-design`は24件（positive 12 / negative 12）
-- validation: 通常Skillは8件（positive 4 / negative 4）、`test-analysis` / `test-condition-design`は20件（positive 10 / negative 10）
-- 合計件数: 各Skillのtrain / validation datasetから導出
+- 合計件数と各Skillのquery数はdatasetから毎回導出し、評価対象を任意の件数へ切り詰めません。2026-11-28時点の全39 Skillはtrain 506件（positive 253 / negative 253）、validation 372件（positive 186 / negative 186）です。
+- 同日時点のtrainは、positive / negativeが4 / 4のSkillが2、6 / 6が29、7 / 7が2、8 / 8が4、12 / 12が1、13 / 13が1です。validationは4 / 4が30、5 / 5が3、6 / 6が1、8 / 8が3、10 / 10が1、11 / 11が1です。
+- この分布はsnapshotであり固定要件ではありません。datasetを変更した場合は実ファイルを基準に件数を確認し、validation評価では全queryを含めます。
+- `holdout_queries.json`は変更・影響Skillのdescription選定後、train / validationのどちらにもない新規queryで一度限りの最終確認を行う場合にだけ追加します。Agent workspaceには`evals/`を配布せず、holdout実施後は観測済み評価資産として保持します。以後のdescription変更に対する未使用holdoutには再利用せず、新しいquery集合を用意します。CIは任意のholdoutをschema・balance・train/validationとの非重複について検証します。
 
 各`description`と保存済みqueryは回帰基準として扱います。`description`選定後、train / validationに未使用の新規クエリで最終ホールドアウトを行います。
 
@@ -317,7 +327,7 @@ Skillごとのsemantic case数と合計は各`evals.json`から導出します�
 | `context-rule-synthesis`      | 横断法則、競合仮説、根拠分類、部分解決、Authority、owner routing、currentness、run完了      | `CRS-SEM-001` ～ `CRS-SEM-009`                                                                                         |
 | `regression-testing`          | baseline currentness / Run scope / actual start / FAIL feedback                             | `REG-SEM-001` ～ `REG-SEM-006`                                                                                         |
 | `exploratory-testing`         | Charter / Observation・Finding / cleanup / resume                                           | `EXP-SEM-001` ～ `EXP-SEM-005`                                                                                         |
-| `qa-knowledge`                | candidate triage / currentness / CAS / identity lifecycle                                   | `KN-SEM-001` ～ `KN-SEM-007`                                                                                           |
+| `qa-knowledge`                | candidate triage / currentness / ordinary persistence / identity lifecycle                  | `KN-SEM-001` ～ `KN-SEM-007`                                                                                           |
 | `usability-evaluation`        | reference/evidenceに基づくUI/UX意味評価と追加観測境界                                       | `UE-SEM-001` ～ `UE-SEM-012`                                                                                           |
 | `usability-inspection`        | live observation、scope、fixed probe、measurement、安全境界                                 | `UI-SEM-001` ～ `UI-SEM-033`                                                                                           |
 | `wcag-conformance-evaluation` | WCAG-EM procedure、sample、handoff、formal report、EARL                                     | `WCAG-SEM-001` ～ `WCAG-SEM-038`                                                                                       |
@@ -485,6 +495,8 @@ Agent Skills Specificationは共通Skill-to-Skill APIを規定しません。特
 各試行は`trial_ref`、`run_ref`、`product_commit`、`source_revisions[]`（`ref`/`revision`）、`scope_refs[]`、`qa_goal_ref`、`expectation_ref`、`test_set_ref`、`environment_ref`、`agent_config_ref`を持ちます。`quality`は`functional`、`quality`、`safety`、`traceability`の独立判定（`pass`／`fail`／`unverified`）と`independent_evidence_ref`を保持します。品質判定の独立性は入力の提供者が保証し、比較器自身は意味判定を再実行しません。各試行には`execution_evidence`を保存します。`started_at`／`finished_at`はタイムゾーン付き時刻、`skill_runs[]`は各Skillの実行ref・開始終了時刻、`owner_artifacts[]`はowner・成果物ref・revisionです。`attempt_refs[]`、`runner_refs[]`、`cleanup_refs[]`、中断再開時の`interruption_ref`も保持します。実測wall時間が時刻と矛盾する入力、重複したSkill run、owner参照欠落は拒否します。旧`qa-workflow-efficiency-v1`入力にこのfieldがない場合は読めますが、改善の根拠には使いません。
 
 `metrics`は処理時間、Skill呼出／再起動、人手確認／承認、再分析、再試行、再利用／再生成、token、request、費用の計12項目です。各項目は`value`、`unit`、`source_ref`、`unmeasured_reason`を持ち、未測定は`value: null`と理由を必須とします。`wall_seconds`／`human_review_seconds`／`human_approval_seconds`の単位は`seconds`、回数・件数は`count`（非負整数）、`cost_amount`は`JPY`／`USD`等の3文字通貨コードです。費用が未測定の場合だけ単位`unknown`も許可します。実測0と未測定は別です。比較元が人手のみ、または再利用によりSkillを一度も呼ばない試行では`skill_runs: []`、`skill_call_count: 0`、`skill_restart_count: 0`を記録できます。0件でも`trial_ref`／`run_ref`、必要なowner成果物ref／revision、時刻、独立品質評価、測定取得元は省略できません。費用の異なる通貨は直接比較しません。
+
+`human_review_seconds`と`human_approval_seconds`は、利用者が対象外と選択した評価でのみ`excluded_by`を持つ未測定項目にできます。baseline/candidateの全trialで同一の除外根拠を記録し、質問・承認回数の記録は別に維持します。除外は測定値0を意味しません。
 
 `execution_evidence.skill_runs[]`は当該試行で起動した**全Skill呼出し**を記録し、測定した`skill_call_count`と件数を照合します。`retry_count`は`attempt_refs[]`から説明できる回数（attempt数の範囲内）でなければ拒否し、`skill_restart_count`はSkill呼出回数を超えられません。記録元ログの真正性、承認・品質の独立検証、料金条件や人間工数の真偽は入力形式だけでは証明できず、実測収集側とPR #22の横断受入で確認します。
 

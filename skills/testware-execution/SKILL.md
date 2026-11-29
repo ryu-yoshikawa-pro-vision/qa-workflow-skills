@@ -1,6 +1,6 @@
 ---
 name: testware-execution
-description: 非E2EのVitest・API-only Playwright・component・batch・event・非機能testwareの実runner実行、非ブラウザTCの直接観測、許可された静的解析ツール実行とraw結果・cleanup・診断を担当するSkill。「非E2Eテストの実行、raw結果の取得、静的解析の実行」を求められたら、コマンドを自分で組み立てる前に必ずこのSkillを読み込む。実行のみ・TCなしでも直接開始できる。
+description: 非E2EのVitest・API-only Playwright・component・batch・event・非機能testwareの実runner実行、非ブラウザTCの直接観測、許可済みlintを含む静的解析ツール実行とraw結果・未解析範囲・cleanup・診断を担当する。batchの終了コードが0でも期待出力が不一致ならFAILとして照合する依頼も対象。実行のみ・TCなしでも直接開始でき、既存testwareの実行や静的解析でコード変更を求めない依頼ではtestware-implementationでなく本Skillを読む。
 ---
 
 # 非E2E testware実行
@@ -9,12 +9,12 @@ description: 非E2EのVitest・API-only Playwright・component・batch・event�
 
 1. 実行前にreferences/guidance.mdを読む。activity、ブラウザ操作の有無、保存するtestwareの有無でownerを選び、runner名だけでPlaywright E2Eへroutingしない。
 2. 正式TCがなくても既存testware refと採用基準・scopeから直接実行できる。自動testwareを作成しない非ブラウザTCの直接操作・期待結果比較も担当する。ブラウザTCはtest-execution、ブラウザE2E runnerはe2e-test-executionに戻す。
-3. source/build/testware/TC revision、対象scope・選択集合、runner version・script chain、環境・認証・fixture、許可副作用と回数上限、共有資源予約、cleanupをpreflightで固定する。scripts/contract.pyのpreflightは補助であり承認・reservation・実開始を証明しない。
+3. source/build/testware/TC revision、対象scope・選択集合、runner version・script chain、環境・認証・fixture、許可副作用と回数上限、実際に共有するresourceの制御、cleanupをpreflightで固定する。隔離された独立実行には汎用reservationを要求しない。scripts/contract.pyのpreflightは補助であり、外部権限・resource reservation・実開始を証明しない。
 4. 実行前の停止は未実行とする。開始後の収集不全・必須観測欠落は判定不能／取得不完全、期待結果不一致の実測はFAIL。HTTP成功・exit 0・test file成功のみで正式TCをPASSにしない。
 5. runnerが提供するraw結果、実開始、attempt・retry、個別test identity、skip/todo/timeout、未収集・未選択、実効filter、後処理と残存状態を分ける。Vitestの個別照合ではscripts/contract.pyを使用できる。runner内部の一時IDを永続識別子にしない。
 6. 静的解析は許可された実ツールのraw出力と解析対象revisionを記録する。Agentの意味的静的レビューはadversarial-reviewへ渡す。静的解析exit 0をFinding 0件と同義にしない。
 7. 実行異常の第一分析ownerとして元runを変更せず、原因候補・確度・根拠・反証・不足証拠と修正／再実行先を独立記録する。確定していない製品欠陥をIssueへ自動登録しない。
-8. 共有状態の予約やcleanupが未確認なら自動再実行を拒否し、元の証跡を保持する。raw log・trace・認証情報は機密資料として扱い、無断commit・共有・転載しない。
+8. 同じ共有状態への副作用やcleanupが未確認なら自動再実行を拒否し、元の証跡を保持する。raw log・trace・認証情報は機密資料として扱い、無断commit・共有・転載しない。
 
 ## 出力
 

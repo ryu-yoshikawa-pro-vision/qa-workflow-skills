@@ -66,7 +66,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
         )
         self.synthesis_scope_request = synthesis_request["request_scope"]
         self.synthesis_request_contract = synthesis_request["contract"]
-        created = artifact_graph.create_sqlite_workflow_state(
+        artifact_graph.create_workflow_state(
             self.workflow_root,
             self.workflow_ref,
             {
@@ -85,7 +85,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 ],
             },
         )
-        self.revision = created["state_revision"]
         self.store = context_artifact_store.DirectoryArtifactStore(self.artifact_root)
 
     def tearDown(self) -> None:
@@ -186,14 +185,12 @@ class ContextWorkflowStateTests(unittest.TestCase):
         revision: str,
         workflow_ref: str | None = None,
         workflow_state_root: str | Path | None = None,
-        expected_revision: str | None = None,
         request_scope: dict | None = None,
     ) -> dict:
         return {
             "operation": "record-synthesis-run",
             "workflow_state_root": str(workflow_state_root or self.workflow_root),
             "workflow_ref": workflow_ref or self.workflow_ref,
-            "expected_revision": expected_revision or self.revision,
             "artifact_root": str(self.artifact_root),
             "run_ref": run["artifact_ref"],
             "run_revision": revision,
@@ -208,7 +205,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
         self,
         requested_scopes: list[dict],
         context_request_contracts: list[dict] | None = None,
-    ) -> tuple[Path, str, str]:
+    ) -> tuple[Path, str]:
         workflow_root = self.base / f"workflow-{uuid.uuid4()}"
         workflow_ref = self.workflow_ref
         initialized = context_workflow_state.handle(
@@ -229,7 +226,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "operation": "register-requested-scopes",
                 "workflow_state_root": str(workflow_root),
                 "workflow_ref": workflow_ref,
-                "expected_revision": initialized["state_revision"],
                 "artifact_root": str(self.artifact_root),
                 "requested_scopes": requested_scopes,
                 "context_request_contracts": copy.deepcopy(
@@ -247,7 +243,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
             }
         )
         self.assertEqual(registered["status"], "written", registered)
-        return workflow_root, workflow_ref, registered["state_revision"]
+        return workflow_root, workflow_ref
 
     def _signal_owner_scope(
         self,
@@ -311,7 +307,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
         self,
         run: dict,
         readback: dict,
-        provider_readbacks: list[dict],
+        artifact_readbacks: list[dict],
         workflow_root: Path,
         request_scopes: list[dict],
     ) -> tuple[dict, dict]:
@@ -341,7 +337,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
                     "readback": readback,
                     "expected_revision": readback["revision"],
                     "root_binding": self.store.root_binding,
-                    "provider_readbacks": provider_readbacks,
+                    "artifact_readbacks": artifact_readbacks,
                 },
             },
         }
@@ -385,7 +381,30 @@ class ContextWorkflowStateTests(unittest.TestCase):
         )
         contracts.validate_artifact(run, "context-synthesis-run")
 
-    def _pending_candidate_op(self, run: dict) -> tuple[dict, dict]:
+    def _attach_candidate(self, run: dict, candidate: dict, readback: dict) -> None:
+        source = {
+            "source_kind": "candidate",
+            "artifact_ref": candidate["artifact_ref"],
+            "source_revision": readback["revision"],
+            "content_hash": readback["sha256"],
+            "effective_authority_fingerprint": None,
+        }
+        sources = run["snapshot"]["referenced_sources"]
+        sources[:] = [
+            row
+            for row in sources
+            if not (
+                row["artifact_ref"] == candidate["artifact_ref"]
+                and row["source_kind"] == "candidate"
+            )
+        ]
+        sources.append(source)
+        sources.sort(key=lambda row: (row["artifact_ref"], row["source_revision"]))
+        run["snapshot"]["snapshot_hash"] = contracts.snapshot_hash(run["snapshot"])
+        run["triage_plan"]["candidate_refs"] = [candidate["artifact_ref"]]
+        contracts.validate_artifact(run, "context-synthesis-run")
+
+    def _pending_candidate(self, run: dict) -> dict:
         candidate = fixtures.build_candidate()
         intent = {"question": "Does the rule apply after settlement?"}
         candidate["handoff_records"] = [
@@ -407,37 +426,13 @@ class ContextWorkflowStateTests(unittest.TestCase):
             }
         ]
         contracts.validate_artifact(candidate, "context-rule-candidate")
-        digest = hashlib.sha256(contracts.canonical_bytes(candidate)).hexdigest()
-        operation = {
-            "candidate_identity": candidate["candidate_identity"],
-            "candidate_ref": candidate["artifact_ref"],
-            "action": "create",
-            "base_content_hash": None,
-            "expected_revision": None,
-            "related_preconditions": [],
-            "operation_id": "provider-op-pending",
-            "planned_content_hash": digest,
-            "planned_payload": copy.deepcopy(candidate),
-            "write_request_meta": {
-                "source_ref": fixtures.SOURCE_REF,
-                "source_revision": "r3",
-                "approval_ref": "approval:qa-write",
-                "approval_revision": "r1",
-                "change_reason": "Persist the planned candidate before handoff.",
-            },
-            "confirmed_result": {
-                "artifact_ref": None,
-                "storage_revision": None,
-                "content_hash": None,
-            },
-        }
-        return candidate, operation
+        return candidate
 
     def _runtime_context_scope(
         self,
         run: dict,
         run_readback: dict,
-        provider_readbacks: list[dict],
+        artifact_readbacks: list[dict],
         request_scope: dict | None = None,
     ) -> dict:
         return {
@@ -456,7 +451,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 },
                 "owner_verification": {
                     "readback": run_readback,
-                    "provider_readbacks": provider_readbacks,
+                    "artifact_readbacks": artifact_readbacks,
                 },
             },
         }
@@ -476,7 +471,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "request_scopes": state_request.get(
                     "request_scopes", [state_request["request_scope"]]
                 ),
-                "provider_readbacks": evidence.get("provider_readbacks", []),
+                "artifact_readbacks": evidence.get("artifact_readbacks", []),
             }
         )
 
@@ -511,7 +506,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
             "operation": "record-signal-attempt",
             "workflow_state_root": str(self.workflow_root),
             "workflow_ref": self.workflow_ref,
-            "expected_revision": self.revision,
             "artifact_root": str(self.artifact_root),
             "record": self.signal_record(stored),
         }
@@ -519,7 +513,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
         result = context_workflow_state.handle(request)
 
         self.assertEqual(result["status"], "written")
-        saved = artifact_graph.read_sqlite_workflow_state(
+        saved = artifact_graph.read_workflow_state(
             self.workflow_root, self.workflow_ref
         )
         self.assertEqual(saved["state"]["existing_owner_data"], {"preserve": True})
@@ -538,15 +532,11 @@ class ContextWorkflowStateTests(unittest.TestCase):
             }
         )
         self.assertEqual(reopened["state"], saved["state"])
-        self.assertEqual(reopened["state_revision"], result["state_revision"])
 
-        replay = context_workflow_state.handle(
-            {**request, "expected_revision": result["state_revision"]}
-        )
+        replay = context_workflow_state.handle(request)
         self.assertEqual(replay["status"], "reused")
-        self.assertEqual(replay["state_revision"], result["state_revision"])
 
-    def test_synthesis_run_refs_preserve_request_mapping_and_conflict_on_stale_state(
+    def test_synthesis_run_refs_preserve_request_mapping_without_revision_gate(
         self,
     ) -> None:
         run = self.run_for_current_workflow()
@@ -563,17 +553,18 @@ class ContextWorkflowStateTests(unittest.TestCase):
         self.assertEqual(group["run_refs"][0]["artifact_ref"], run["artifact_ref"])
         self.assertEqual(group["run_refs"][0]["revision"], stored["revision"])
 
-        stale = context_workflow_state.handle(
-            {**request, "expected_revision": self.revision}
-        )
-        self.assertEqual(stale["status"], "conflict")
+        replay = context_workflow_state.handle(request)
+        self.assertEqual(replay["status"], "reused")
 
     def test_in_progress_candidate_handoff_can_resume_through_synthesis_completion_check(
         self,
     ) -> None:
         run = self.run_for_current_workflow()
-        candidate, operation = self._pending_candidate_op(run)
-        run["triage_plan"]["planned_candidate_ops"] = [operation]
+        candidate = self._pending_candidate(run)
+        pending_candidate = self.store.write("context-rule-candidate", candidate)[
+            "readback"
+        ]
+        self._attach_candidate(run, candidate, pending_candidate)
         run["result_summary"].update(
             {"status": "in_progress", "zero_change_reason": None}
         )
@@ -585,7 +576,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
             self.synthesis_request(run, first_run["revision"])
         )
         self.assertEqual(recorded["status"], "written")
-        self.revision = recorded["state_revision"]
 
         source_readback = {
             "kind": "spec",
@@ -601,44 +591,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
         self.assertEqual(pending_completion["status"], "incomplete")
         self.assertEqual(pending_completion["reason"], "synthesis_run_not_completed")
 
-        with mock.patch.object(
-            self.store,
-            "read",
-            side_effect=context_artifact_store.StoreError(
-                "simulated_independent_readback_failure"
-            ),
-        ):
-            with self.assertRaisesRegex(
-                context_artifact_store.StoreError,
-                "simulated_independent_readback_failure",
-            ):
-                self.store.write("context-rule-candidate", candidate)
-        pending_candidate = self.store.read(candidate["artifact_ref"])
-        self.assertEqual(pending_candidate["sha256"], operation["planned_content_hash"])
-        self.assertEqual(
-            self.store.write("context-rule-candidate", candidate)["status"],
-            "reused",
-        )
-        operation["confirmed_result"] = {
-            "artifact_ref": candidate["artifact_ref"],
-            "storage_revision": pending_candidate["revision"],
-            "content_hash": pending_candidate["sha256"],
-        }
-        second_run = self.store.write(
-            "context-synthesis-run",
-            run,
-            expected_revision=first_run["revision"],
-            expected_content_hash=first_run["sha256"],
-        )["readback"]
-        recorded = context_workflow_state.handle(
-            {
-                **self.synthesis_request(run, second_run["revision"]),
-                "expected_revision": self.revision,
-            }
-        )
-        self.assertEqual(recorded["status"], "written")
-        self.revision = recorded["state_revision"]
-
         target_content = '{"question_id":"Q-1","status":"returned"}'
         target_hash = hashlib.sha256(target_content.encode("utf-8")).hexdigest()
         candidate["handoff_records"][0].update(
@@ -652,62 +604,24 @@ class ContextWorkflowStateTests(unittest.TestCase):
             }
         )
         contracts.validate_artifact(candidate, "context-rule-candidate")
-        returned_candidate = self.store.write(
-            "context-rule-candidate",
-            candidate,
-            expected_revision=pending_candidate["revision"],
-            expected_content_hash=pending_candidate["sha256"],
-        )["readback"]
-        operation.update(
-            {
-                "operation_id": "provider-op-returned",
-                "planned_content_hash": returned_candidate["sha256"],
-                "planned_payload": copy.deepcopy(candidate),
-                "confirmed_result": {
-                    "artifact_ref": candidate["artifact_ref"],
-                    "storage_revision": returned_candidate["revision"],
-                    "content_hash": returned_candidate["sha256"],
-                },
-            }
-        )
-        third_run = self.store.write(
-            "context-synthesis-run",
-            run,
-            expected_revision=second_run["revision"],
-            expected_content_hash=second_run["sha256"],
-        )["readback"]
-        recorded = context_workflow_state.handle(
-            {
-                **self.synthesis_request(run, third_run["revision"]),
-                "expected_revision": self.revision,
-            }
-        )
-        self.assertEqual(recorded["status"], "written")
-        self.revision = recorded["state_revision"]
-
+        returned_candidate = self.store.write("context-rule-candidate", candidate)[
+            "readback"
+        ]
+        self._attach_candidate(run, candidate, returned_candidate)
         run["scan_completeness"] = "complete"
         run["result_summary"]["status"] = "completed"
-        completed_run = self.store.write(
-            "context-synthesis-run",
-            run,
-            expected_revision=third_run["revision"],
-            expected_content_hash=third_run["sha256"],
-        )["readback"]
+        completed_run = self.store.write("context-synthesis-run", run)["readback"]
         recorded = context_workflow_state.handle(
-            {
-                **self.synthesis_request(run, completed_run["revision"]),
-                "expected_revision": self.revision,
-            }
+            self.synthesis_request(run, completed_run["revision"])
         )
         self.assertEqual(recorded["status"], "written")
-        self.revision = recorded["state_revision"]
 
         missing_handoff_readback = self._runtime_context_scope(
             run, completed_run, [source_readback]
         )
         missing_handoff = self._complete_synthesis_group(missing_handoff_readback)
         self.assertEqual(
-            missing_handoff["reason"], "handoff_provider_readback_mismatch"
+            missing_handoff["reason"], "handoff_artifact_readback_mismatch"
         )
 
         target_readback = {
@@ -740,7 +654,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
         other_readback = other_store.write("context-synthesis-run", run)["readback"]
         request = {
             **self.synthesis_request(run, other_readback["revision"]),
-            "expected_revision": recorded["state_revision"],
             "artifact_root": str(other_root),
         }
         blocked = context_workflow_state.handle(request)
@@ -820,8 +733,8 @@ class ContextWorkflowStateTests(unittest.TestCase):
             }
         )
         request_scope = built_request["request_scope"]
-        self.workflow_root, self.workflow_ref, self.revision = (
-            self._new_registered_state([request_scope], [built_request["contract"]])
+        self.workflow_root, self.workflow_ref = self._new_registered_state(
+            [request_scope], [built_request["contract"]]
         )
         refund_run = self.run_for_current_workflow(
             {**full_scope, "scope_refs": ["feature:refund"]}
@@ -834,7 +747,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
             refund_readback["revision"],
             workflow_ref=self.workflow_ref,
             workflow_state_root=self.workflow_root,
-            expected_revision=self.revision,
             request_scope=request_scope,
         )
         first_request["requested_scope"] = full_scope
@@ -857,7 +769,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
             cancel_readback["revision"],
             workflow_ref=self.workflow_ref,
             workflow_state_root=self.workflow_root,
-            expected_revision=first["state_revision"],
             request_scope=request_scope,
         )
         second_request.update(
@@ -905,13 +816,11 @@ class ContextWorkflowStateTests(unittest.TestCase):
         replay = context_workflow_state.handle(
             {
                 **request,
-                "expected_revision": first["state_revision"],
                 "requested_operation_input": revised_input,
             }
         )
 
         self.assertEqual(replay["status"], "reused")
-        self.assertEqual(replay["state_revision"], first["state_revision"])
         self.assertEqual(
             replay["state"]["context_synthesis_run_refs"][0][
                 "requested_operation_input"
@@ -938,8 +847,8 @@ class ContextWorkflowStateTests(unittest.TestCase):
             }
         )
         request_scope = built_request["request_scope"]
-        self.workflow_root, self.workflow_ref, self.revision = (
-            self._new_registered_state([request_scope], [built_request["contract"]])
+        self.workflow_root, self.workflow_ref = self._new_registered_state(
+            [request_scope], [built_request["contract"]]
         )
         first_run = self.run_for_current_workflow(
             {**full_scope, "scope_refs": ["feature:refund"]}
@@ -950,7 +859,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
             first["revision"],
             workflow_ref=self.workflow_ref,
             workflow_state_root=self.workflow_root,
-            expected_revision=self.revision,
             request_scope=request_scope,
         )
         first_request["requested_scope"] = full_scope
@@ -982,10 +890,8 @@ class ContextWorkflowStateTests(unittest.TestCase):
             second["revision"],
             workflow_ref=self.workflow_ref,
             workflow_state_root=self.workflow_root,
-            expected_revision=partial["state_revision"],
             request_scope=request_scope,
         )
-        second_request["expected_revision"] = partial["state_revision"]
         second_request["requested_scope"] = full_scope
 
         complete = context_workflow_state.handle(second_request)
@@ -1027,8 +933,8 @@ class ContextWorkflowStateTests(unittest.TestCase):
             }
         )
         request_scope = built_request["request_scope"]
-        self.workflow_root, self.workflow_ref, self.revision = (
-            self._new_registered_state([request_scope], [built_request["contract"]])
+        self.workflow_root, self.workflow_ref = self._new_registered_state(
+            [request_scope], [built_request["contract"]]
         )
 
         substituted_source_run = self.run_for_current_workflow(full_scope)
@@ -1057,7 +963,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
             substituted_source_run,
             substituted_readback["revision"],
             workflow_state_root=self.workflow_root,
-            expected_revision=self.revision,
             request_scope=request_scope,
         )
         source_request["requested_operation_input"] = operation_input
@@ -1090,7 +995,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
             changed_condition_run,
             condition_readback["revision"],
             workflow_state_root=self.workflow_root,
-            expected_revision=self.revision,
             request_scope=request_scope,
         )
         condition_request["requested_operation_input"] = operation_input
@@ -1108,7 +1012,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
             narrow_run,
             narrow_readback["revision"],
             workflow_state_root=self.workflow_root,
-            expected_revision=self.revision,
             request_scope=request_scope,
         )
         narrow_request["requested_scope"] = narrower_scope
@@ -1119,7 +1022,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
         )
 
     def test_required_b_request_missing_entirely_from_runtime_is_blocked(self) -> None:
-        workflow_root, workflow_ref, _ = self._new_registered_state(
+        workflow_root, workflow_ref = self._new_registered_state(
             [self.synthesis_scope_request]
         )
         self.workflow_root = workflow_root
@@ -1140,7 +1043,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
         )
 
     def test_persisted_a_and_b_requests_cannot_be_hidden_from_final_gate(self) -> None:
-        workflow_root, workflow_ref, _ = self._new_registered_state(
+        workflow_root, workflow_ref = self._new_registered_state(
             [self.signal_scope_request, self.synthesis_scope_request]
         )
 
@@ -1175,7 +1078,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
     def test_runtime_keeps_persisted_context_requests_when_final_context_is_dropped(
         self,
     ) -> None:
-        workflow_root, workflow_ref, _ = self._new_registered_state(
+        workflow_root, workflow_ref = self._new_registered_state(
             [self.signal_scope_request, self.synthesis_scope_request]
         )
         request = workflow_fixtures.WorkflowRuntimeTests()._request()
@@ -1237,10 +1140,8 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 built = context_workflow_state.build_request_scope(
                     {"workflow_ref": self.workflow_ref, "contract": contract}
                 )
-                workflow_root, workflow_ref, state_revision = (
-                    self._new_registered_state(
-                        [built["request_scope"]], [built["contract"]]
-                    )
+                workflow_root, workflow_ref = self._new_registered_state(
+                    [built["request_scope"]], [built["contract"]]
                 )
                 batch = self.signal_batch_variant(
                     source_ref=actual_source,
@@ -1264,7 +1165,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                         "operation": "record-signal-attempt",
                         "workflow_state_root": str(workflow_root),
                         "workflow_ref": workflow_ref,
-                        "expected_revision": state_revision,
                         "artifact_root": str(self.artifact_root),
                         "record": record,
                     }
@@ -1277,7 +1177,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
     def test_auxiliary_context_scope_without_state_does_not_block_required_a(
         self,
     ) -> None:
-        workflow_root, workflow_ref, state_revision = self._new_registered_state(
+        workflow_root, workflow_ref = self._new_registered_state(
             [self.signal_scope_request]
         )
         batch = fixtures.build_batch()
@@ -1287,7 +1187,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "operation": "record-signal-attempt",
                 "workflow_state_root": str(workflow_root),
                 "workflow_ref": workflow_ref,
-                "expected_revision": state_revision,
                 "artifact_root": str(self.artifact_root),
                 "record": self.signal_record(
                     batch_readback,
@@ -1367,7 +1266,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
             }
         )
         synthesis_request_scope = synthesis_contract["request_scope"]
-        workflow_root, workflow_ref, state_revision = self._new_registered_state(
+        workflow_root, workflow_ref = self._new_registered_state(
             [self.signal_scope_request, synthesis_request_scope],
             [self.signal_request_contract, synthesis_contract["contract"]],
         )
@@ -1376,7 +1275,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "operation": "record-signal-attempt",
                 "workflow_state_root": str(workflow_root),
                 "workflow_ref": workflow_ref,
-                "expected_revision": state_revision,
                 "artifact_root": str(self.artifact_root),
                 "record": self.signal_record(
                     batch_readback,
@@ -1386,7 +1284,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
             }
         )
         self.assertEqual(signal_result["status"], "written", signal_result)
-        state_revision = signal_result["state_revision"]
         signal_scope, signal_owner = self._signal_owner_scope(
             batch,
             batch_readback,
@@ -1415,13 +1312,10 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 pending_run["revision"],
                 workflow_ref=workflow_ref,
                 workflow_state_root=workflow_root,
-                expected_revision=state_revision,
                 request_scope=synthesis_request_scope,
             )
         )
         self.assertEqual(recorded["status"], "written", recorded)
-        state_revision = recorded["state_revision"]
-
         source_readback = {
             "kind": "spec",
             "root_binding": self.store.root_binding,
@@ -1430,7 +1324,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
             "sha256": fixtures.SOURCE_HASH,
             "content": fixtures.SOURCE_CONTENT,
         }
-        pending_provider_readbacks = [source_readback, batch_readback, pending_run]
+        pending_artifact_readbacks = [source_readback, batch_readback, pending_run]
         pending_scope = {
             "skill": "context-rule-synthesis",
             "target": run["artifact_ref"],
@@ -1454,7 +1348,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 },
                 "owner_verification": {
                     "readback": pending_run,
-                    "provider_readbacks": pending_provider_readbacks,
+                    "artifact_readbacks": pending_artifact_readbacks,
                 },
             },
         }
@@ -1501,8 +1395,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
         completed_run = self.store.write(
             "context-synthesis-run",
             run,
-            expected_revision=pending_run["revision"],
-            expected_content_hash=pending_run["sha256"],
         )["readback"]
         recorded = context_workflow_state.handle(
             self.synthesis_request(
@@ -1510,17 +1402,16 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 completed_run["revision"],
                 workflow_ref=workflow_ref,
                 workflow_state_root=workflow_root,
-                expected_revision=state_revision,
                 request_scope=synthesis_request_scope,
             )
         )
         self.assertEqual(recorded["status"], "written", recorded)
 
-        provider_readbacks = [source_readback, batch_readback, completed_run]
+        artifact_readbacks = [source_readback, batch_readback, completed_run]
         synthesis_scope, synthesis_owner = self._synthesis_owner_scope(
             run,
             completed_run,
-            provider_readbacks,
+            artifact_readbacks,
             workflow_root,
             [synthesis_request_scope],
         )
@@ -1599,7 +1490,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
     def test_requested_scope_snapshot_is_saved_once_in_existing_state(self) -> None:
         workflow_root = self.base / "request-snapshot-workflow"
         workflow_ref = self.workflow_ref
-        initialized = context_workflow_state.handle(
+        context_workflow_state.handle(
             {
                 "operation": "initialize",
                 "workflow_state_root": str(workflow_root),
@@ -1612,7 +1503,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "operation": "register-requested-scopes",
                 "workflow_state_root": str(workflow_root),
                 "workflow_ref": workflow_ref,
-                "expected_revision": initialized["state_revision"],
                 "artifact_root": str(self.artifact_root),
                 "requested_scopes": [self.signal_scope_request],
                 "context_request_contracts": [self.signal_request_contract],
@@ -1631,7 +1521,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "operation": "register-requested-scopes",
                 "workflow_state_root": str(workflow_root),
                 "workflow_ref": workflow_ref,
-                "expected_revision": registered["state_revision"],
                 "artifact_root": str(self.artifact_root),
                 "requested_scopes": [self.signal_scope_request],
                 "context_request_contracts": [self.signal_request_contract],
@@ -1660,7 +1549,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
             }
         )
         requested_scopes = [self.signal_scope_request, unresolved["request_scope"]]
-        workflow_root, workflow_ref, revision = self._new_registered_state(
+        workflow_root, workflow_ref = self._new_registered_state(
             requested_scopes,
             [self.signal_request_contract, unresolved["contract"]],
         )
@@ -1674,7 +1563,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "operation": "record-signal-attempt",
                 "workflow_state_root": str(workflow_root),
                 "workflow_ref": workflow_ref,
-                "expected_revision": revision,
                 "artifact_root": str(self.artifact_root),
                 "record": self.signal_record(
                     first_readback,
@@ -1690,7 +1578,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "operation": "register-requested-scopes",
                 "workflow_state_root": str(workflow_root),
                 "workflow_ref": workflow_ref,
-                "expected_revision": first_attempt["state_revision"],
                 "artifact_root": str(self.artifact_root),
                 "requested_scopes": requested_scopes,
                 "context_request_contracts": [
@@ -1717,7 +1604,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "operation": "register-requested-scopes",
                 "workflow_state_root": str(workflow_root),
                 "workflow_ref": workflow_ref,
-                "expected_revision": first_attempt["state_revision"],
                 "artifact_root": str(self.artifact_root),
                 "requested_scopes": requested_scopes,
                 "context_request_contracts": [
@@ -1743,7 +1629,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "operation": "register-requested-scopes",
                 "workflow_state_root": str(workflow_root),
                 "workflow_ref": workflow_ref,
-                "expected_revision": concretized["state_revision"],
                 "artifact_root": str(self.artifact_root),
                 "requested_scopes": requested_scopes,
                 "context_request_contracts": [
@@ -1799,7 +1684,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "operation": "record-signal-attempt",
                 "workflow_state_root": str(workflow_root),
                 "workflow_ref": workflow_ref,
-                "expected_revision": resumed["state_revision"],
                 "artifact_root": str(self.artifact_root),
                 "record": second_record,
             }
@@ -1828,7 +1712,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
             }
         )
         requested_scopes = [self.signal_scope_request, unresolved["request_scope"]]
-        workflow_root, workflow_ref, revision = self._new_registered_state(
+        workflow_root, workflow_ref = self._new_registered_state(
             requested_scopes,
             [self.signal_request_contract, unresolved["contract"]],
         )
@@ -1840,7 +1724,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "operation": "record-signal-attempt",
                 "workflow_state_root": str(workflow_root),
                 "workflow_ref": workflow_ref,
-                "expected_revision": revision,
                 "artifact_root": str(self.artifact_root),
                 "record": self.signal_record(
                     batch,
@@ -1892,7 +1775,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                         "operation": "register-requested-scopes",
                         "workflow_state_root": str(workflow_root),
                         "workflow_ref": workflow_ref,
-                        "expected_revision": first["state_revision"],
                         "artifact_root": str(self.artifact_root),
                         "requested_scopes": requested_scopes,
                         "context_request_contracts": [
@@ -1902,10 +1784,10 @@ class ContextWorkflowStateTests(unittest.TestCase):
                     }
                 )
                 self.assertEqual(result["status"], "blocked", result)
-                state_after = artifact_graph.read_sqlite_workflow_state(
+                state_after = artifact_graph.read_workflow_state(
                     workflow_root, workflow_ref
                 )
-                self.assertEqual(state_after["state_revision"], first["state_revision"])
+                self.assertEqual(state_after["state"], first["state"])
 
     def test_synthesis_request_can_add_a_readback_batch_after_an_earlier_run(
         self,
@@ -1926,7 +1808,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
             }
         )
         requested_scopes = [self.signal_scope_request, synthesis_start["request_scope"]]
-        workflow_root, workflow_ref, revision = self._new_registered_state(
+        workflow_root, workflow_ref = self._new_registered_state(
             requested_scopes,
             [self.signal_request_contract, synthesis_start["contract"]],
         )
@@ -1940,7 +1822,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
             first_readback["revision"],
             workflow_ref=workflow_ref,
             workflow_state_root=workflow_root,
-            expected_revision=revision,
             request_scope=synthesis_start["request_scope"],
         )
         first_run_request["requested_scope"] = copy.deepcopy(base_scope)
@@ -1954,7 +1835,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "operation": "record-signal-attempt",
                 "workflow_state_root": str(workflow_root),
                 "workflow_ref": workflow_ref,
-                "expected_revision": first_registered["state_revision"],
                 "artifact_root": str(self.artifact_root),
                 "record": self.signal_record(
                     batch_readback,
@@ -1994,7 +1874,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                     "operation": "register-requested-scopes",
                     "workflow_state_root": str(workflow_root),
                     "workflow_ref": workflow_ref,
-                    "expected_revision": signal_attempt["state_revision"],
                     "artifact_root": str(self.artifact_root),
                     "requested_scopes": requested_scopes,
                     "context_request_contracts": [
@@ -2040,12 +1919,10 @@ class ContextWorkflowStateTests(unittest.TestCase):
             with self.subTest(name=name):
                 result = registration(candidate_input, candidate_scope)
                 self.assertEqual(result["status"], "blocked", result)
-                current = artifact_graph.read_sqlite_workflow_state(
+                current = artifact_graph.read_workflow_state(
                     workflow_root, workflow_ref
                 )
-                self.assertEqual(
-                    current["state_revision"], signal_attempt["state_revision"]
-                )
+                self.assertEqual(current["state"], signal_attempt["state"])
 
         synthesis_resolved = context_workflow_state.build_request_scope(
             {
@@ -2064,7 +1941,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "operation": "register-requested-scopes",
                 "workflow_state_root": str(workflow_root),
                 "workflow_ref": workflow_ref,
-                "expected_revision": signal_attempt["state_revision"],
                 "artifact_root": str(self.artifact_root),
                 "requested_scopes": requested_scopes,
                 "context_request_contracts": [
@@ -2115,7 +1991,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 second_readback["revision"],
                 workflow_ref=workflow_ref,
                 workflow_state_root=workflow_root,
-                expected_revision=resumed["state_revision"],
                 request_scope=synthesis_start["request_scope"],
             )
         )
@@ -2147,7 +2022,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "requested_scope": base_scope,
                 "request_scopes": [synthesis_start["request_scope"]],
                 "target_batch_refs": [batch["artifact_ref"]],
-                "provider_readbacks": [source_readback, batch_readback],
+                "artifact_readbacks": [source_readback, batch_readback],
             }
         )
         self.assertEqual(completion["status"], "complete", completion)
@@ -2215,7 +2090,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
                     first_owner,
                     second_owner,
                 ],
-                "provider_readbacks": [
+                "artifact_readbacks": [
                     source_readback,
                     batch_readback,
                     first_readback,
@@ -2264,7 +2139,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                         "operation": "register-requested-scopes",
                         "workflow_state_root": str(workflow_root),
                         "workflow_ref": workflow_ref,
-                        "expected_revision": initialized["state_revision"],
                         "artifact_root": str(self.artifact_root),
                         "requested_scopes": [row],
                     }
@@ -2277,13 +2151,9 @@ class ContextWorkflowStateTests(unittest.TestCase):
                         "workflow_ref": workflow_ref,
                     }
                 )
-                self.assertEqual(
-                    current["state_revision"], initialized["state_revision"]
-                )
+                self.assertEqual(current["state"], initialized["state"])
 
-    def test_initialize_uses_existing_sqlite_state_provider_and_refuses_json_migration(
-        self,
-    ) -> None:
+    def test_initialize_reuses_existing_json_workflow_envelope(self) -> None:
         new_root = self.base / "new-workflow-state"
         new_ref = str(uuid.uuid4())
         initial = {"overall_state": "実行中", "started_source_refs": []}
@@ -2312,15 +2182,11 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "initial_state": {"overall_state": "実行中"},
             }
         )
-        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual(blocked["status"], "current")
+        self.assertEqual(blocked["state"]["overall_state"], "実行中")
         self.assertEqual(
-            blocked["reason"], "legacy_json_workflow_state_update_unavailable"
-        )
-        self.assertEqual(
-            artifact_graph.read_workflow_state(legacy_root, legacy_ref)[
-                "state_revision"
-            ],
-            legacy["state_revision"],
+            artifact_graph.read_workflow_state(legacy_root, legacy_ref)["state"],
+            legacy["state"],
         )
 
     def test_cli_persists_and_reopens_signal_attempt_and_targeted_synthesis_run(
@@ -2403,7 +2269,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "operation": "record-signal-attempt",
                 "workflow_state_root": str(workflow_root),
                 "workflow_ref": self.workflow_ref,
-                "expected_revision": initialized["state_revision"],
                 "artifact_root": str(artifact_root),
                 "record": self.signal_record(batch_readback),
             }
@@ -2419,7 +2284,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
         synthesis_request.update(
             {
                 "workflow_state_root": str(workflow_root),
-                "expected_revision": after_signal["state_revision"],
                 "artifact_root": str(artifact_root),
             }
         )
@@ -2433,7 +2297,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "workflow_ref": self.workflow_ref,
             }
         )
-        self.assertEqual(reopened["state_revision"], after_run["state_revision"])
+        self.assertEqual(reopened["state"], after_run["state"])
         self.assertEqual(len(reopened["state"]["context_signal_attempts"]), 1)
         run_group = reopened["state"]["context_synthesis_run_refs"][0]
         self.assertEqual(run_group["mapping"]["status"], "complete")
@@ -2530,7 +2394,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
             "sha256": fixtures.SOURCE_HASH,
             "content": fixtures.SOURCE_CONTENT,
         }
-        provider_readbacks = [source_readback, batch_readback, run_readback]
+        artifact_readbacks = [source_readback, batch_readback, run_readback]
         run_scope = {
             "skill": "context-rule-synthesis",
             "target": run["artifact_ref"],
@@ -2541,7 +2405,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
                     "readback": run_readback,
                     "expected_revision": run_readback["revision"],
                     "root_binding": self.store.root_binding,
-                    "provider_readbacks": provider_readbacks,
+                    "artifact_readbacks": artifact_readbacks,
                 },
                 "context_request": {
                     "workflow_ref": run["workflow_ref"],

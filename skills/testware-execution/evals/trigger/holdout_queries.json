@@ -1,0 +1,10 @@
+[
+  {
+    "query": "service-levelの自動testをfixture準備から実行し、実行証跡と後片付けの状態を保存してください。",
+    "should_trigger": true
+  },
+  {
+    "query": "ブラウザ向けE2E一式をPR上で実行し、失敗動画とtraceを取得してください。",
+    "should_trigger": false
+  }
+]

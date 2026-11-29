@@ -23,7 +23,7 @@ def canonical_text(value: object) -> str:
     return contracts.canonical_bytes(value).decode("utf-8")
 
 
-def provider_readback(kind: str, artifact: dict, revision: str) -> dict:
+def artifact_readback(kind: str, artifact: dict, revision: str) -> dict:
     content = canonical_text(artifact)
     return {
         "kind": kind,
@@ -78,7 +78,7 @@ class ContextOwnerVerifierTests(unittest.TestCase):
             "context-signal-batch", batch["batch_identity"]
         )
         contracts.validate_artifact(batch, "context-signal-batch")
-        selected = provider_readback("context-signal-batch", batch, "file-v1-1-2")
+        selected = artifact_readback("context-signal-batch", batch, "file-v1-1-2")
         requested = {"kind": "sections", "items": ["SEC-1"]}
         evidence = {
             "stored_content": selected["content"],
@@ -126,8 +126,8 @@ class ContextOwnerVerifierTests(unittest.TestCase):
     ) -> None:
         first = ranged_batch("SEC-1")
         second = ranged_batch("SEC-2")
-        selected = provider_readback("context-signal-batch", first, "git:" + "1" * 40)
-        other = provider_readback("context-signal-batch", second, "git:" + "2" * 40)
+        selected = artifact_readback("context-signal-batch", first, "file-v1-1-1")
+        other = artifact_readback("context-signal-batch", second, "file-v1-1-2")
         evidence = {
             "stored_content": selected["content"],
             "readback": selected,
@@ -181,7 +181,7 @@ class ContextOwnerVerifierTests(unittest.TestCase):
         self,
     ) -> None:
         first = ranged_batch("SEC-1")
-        selected = provider_readback("context-signal-batch", first, "git:" + "1" * 40)
+        selected = artifact_readback("context-signal-batch", first, "file-v1-1-1")
         evidence = {
             "stored_content": selected["content"],
             "readback": selected,
@@ -255,8 +255,8 @@ class ContextOwnerVerifierTests(unittest.TestCase):
             corrected["batch_identity"],
         )
         contracts.validate_artifact(corrected, "context-signal-batch")
-        corrected_readback = provider_readback(
-            "context-signal-batch", corrected, "git:" + "3" * 40
+        corrected_readback = artifact_readback(
+            "context-signal-batch", corrected, "file-v1-1-3"
         )
         evidence.update(
             stored_content=corrected_readback["content"],
@@ -285,10 +285,10 @@ class ContextOwnerVerifierTests(unittest.TestCase):
         ):
             owner_verifiers.VERIFIERS["context-signal-audit"](scope)
 
-    def test_synthesis_owner_requires_exact_run_and_provider_readbacks(self) -> None:
+    def test_synthesis_owner_requires_exact_run_and_artifact_readbacks(self) -> None:
         run = fixtures.build_run()
         run_content = canonical_text(run)
-        run_readback = provider_readback("context-synthesis-run", run, "sqlite:r1")
+        run_readback = artifact_readback("context-synthesis-run", run, "file-v1-1-1")
         source_readback = {
             "kind": "spec",
             "root_binding": fixtures.ROOT_BINDING,
@@ -302,7 +302,7 @@ class ContextOwnerVerifierTests(unittest.TestCase):
             "readback": run_readback,
             "expected_revision": run_readback["revision"],
             "root_binding": fixtures.ROOT_BINDING,
-            "provider_readbacks": [source_readback],
+            "artifact_readbacks": [source_readback],
         }
         scope = {
             "skill": "context-rule-synthesis",

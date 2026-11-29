@@ -1,0 +1,10 @@
+[
+  {
+    "query": "旧版のui-target資料を開き、条件付きfieldと画面targetの過去変更を保ったまま現行形式へ移行できるか確認してください。",
+    "should_trigger": true
+  },
+  {
+    "query": "モバイル端末の実画面をタッチ操作し、drawerを開閉したときの視認性を確認してください。",
+    "should_trigger": false
+  }
+]

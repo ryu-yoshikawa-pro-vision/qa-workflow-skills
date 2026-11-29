@@ -1,4 +1,4 @@
-"""Persist context workflow references through qa-workflow's local SQLite state provider."""
+"""Persist requested scopes and A/B run references in the workflow JSON envelope."""
 
 from __future__ import annotations
 
@@ -53,6 +53,11 @@ def _normalize_requested_scopes(value: Any) -> list[dict[str, Any]]:
             "execution_range",
             "requirement",
             "approval_ref",
+            "scope_change_ref",
+            "scope_change_reason",
+            "impact_summary",
+            "original_requirement",
+            "scope_change_action",
         }:
             _fail("requested_scopes_invalid")
         if not {"skill", "target", "execution_range", "requirement"}.issubset(row):
@@ -76,6 +81,29 @@ def _normalize_requested_scopes(value: Any) -> list[dict[str, Any]]:
             _fail("requested_scope_approval_ref_invalid")
         if requirement == "required" and approval_ref is not None:
             _fail("required_scope_approval_ref_invalid")
+        original_requirement = row.get("original_requirement")
+        if original_requirement is not None and original_requirement != "required":
+            _fail("requested_scope_original_requirement_invalid")
+        change_fields = ("scope_change_ref", "scope_change_reason", "impact_summary")
+        has_change = any(field in row for field in change_fields)
+        change_values = [row.get(field) for field in change_fields]
+        if has_change and not all(
+            isinstance(item, str) and item.strip() for item in change_values
+        ):
+            _fail("requested_scope_change_record_incomplete")
+        change_action = row.get("scope_change_action")
+        if requirement == "excluded_by_approval":
+            if change_action is not None:
+                _fail("excluded_scope_change_action_invalid")
+        elif (
+            has_change or change_action is not None or original_requirement is not None
+        ):
+            if change_action not in {"added", "reinstated"}:
+                _fail("required_scope_change_action_invalid")
+            if change_action == "added" and original_requirement is not None:
+                _fail("added_scope_original_requirement_invalid")
+            if change_action == "reinstated" and original_requirement != "required":
+                _fail("reinstated_scope_original_requirement_required")
         identity = (skill, str(target), str(execution_range))
         if identity in seen:
             _fail("requested_scope_duplicated")
@@ -88,6 +116,13 @@ def _normalize_requested_scopes(value: Any) -> list[dict[str, Any]]:
         }
         if "approval_ref" in row:
             normalized["approval_ref"] = approval_ref
+        for field in change_fields:
+            if field in row:
+                normalized[field] = row[field]
+        if original_requirement is not None:
+            normalized["original_requirement"] = original_requirement
+        if change_action is not None:
+            normalized["scope_change_action"] = change_action
         if skill in _CONTEXT_SKILLS and requirement in _REQUESTED_SCOPE_REQUIREMENTS:
             if not isinstance(target, str) or not target.strip():
                 _fail("context_requested_scope_target_required")
@@ -272,7 +307,7 @@ def _normalize_context_request_contracts(
     if not isinstance(value, list):
         _fail("context_request_contracts_invalid")
     requested_by_identity = {
-        _scope_identity(row): row
+        _scope_base_identity(row): row
         for row in requested_scopes
         if row["skill"] in _CONTEXT_SKILLS
     }
@@ -283,8 +318,21 @@ def _normalize_context_request_contracts(
         normalized = _normalize_context_request_contract(row, workflow_ref)
         scope = normalized["request_scope"]
         identity = _scope_identity(scope)
-        expected = requested_by_identity.get(identity)
-        if expected != scope:
+        expected = requested_by_identity.get(
+            (scope["skill"], str(scope["target"]), str(scope["execution_range"]))
+        )
+        expected_active = expected is not None and expected["requirement"] == "required"
+        expected_was_excluded = (
+            expected is not None
+            and expected["requirement"] == "excluded_by_approval"
+            and expected.get("original_requirement") == "required"
+        )
+        if expected is None or not (
+            expected_active
+            and scope["requirement"] == "required"
+            or expected_was_excluded
+            and scope["requirement"] == "required"
+        ):
             _fail("context_request_contract_scope_unregistered")
         if identity in contracts:
             _fail("context_request_contract_duplicated")
@@ -718,37 +766,41 @@ def _verify_local_run_references(
         retain(readback, source["content_hash"], "run_snapshot_readback_mismatch")
         artifact = context_artifacts.parse_canonical_json(readback["content"])
         context_artifacts.validate_artifact(artifact, expected_kind)
-    for operation in run["triage_plan"]["planned_candidate_ops"]:
-        result = operation["confirmed_result"]
-        if result.get("artifact_ref") is not None:
-            readback = store.read(result["artifact_ref"], result["storage_revision"])
-            retain(
-                readback,
-                result["content_hash"],
-                "run_candidate_result_readback_mismatch",
-            )
-            context_artifacts.validate_artifact(
-                context_artifacts.parse_canonical_json(readback["content"]),
-                "context-rule-candidate",
-            )
-        if operation["expected_revision"] is not None:
-            readback = store.read(
-                operation["candidate_ref"], operation["expected_revision"]
-            )
-            retain(
-                readback,
-                operation["base_content_hash"],
-                "run_candidate_base_readback_mismatch",
-            )
-        for precondition in operation["related_preconditions"]:
-            readback = store.read(
-                precondition["candidate_ref"], precondition["expected_revision"]
-            )
-            retain(
-                readback,
-                precondition["content_hash"],
-                "run_related_candidate_readback_mismatch",
-            )
+    if run["schema_version"] == context_artifacts.SCHEMA_VERSION:
+        for operation in run["triage_plan"]["planned_candidate_ops"]:
+            result = operation["confirmed_result"]
+            if result.get("artifact_ref") is not None:
+                readback = store.read(
+                    result["artifact_ref"], result["storage_revision"]
+                )
+                retain(
+                    readback,
+                    result["content_hash"],
+                    "run_candidate_result_readback_mismatch",
+                )
+                context_artifacts.validate_artifact(
+                    context_artifacts.parse_canonical_json(readback["content"]),
+                    "context-rule-candidate",
+                )
+            if operation["expected_revision"] is not None:
+                readback = store.read(
+                    operation["candidate_ref"], operation["expected_revision"]
+                )
+                retain(
+                    readback,
+                    operation["base_content_hash"],
+                    "run_candidate_base_readback_mismatch",
+                )
+            for precondition in operation["related_preconditions"]:
+                readback = store.read(
+                    precondition["candidate_ref"],
+                    precondition["expected_revision"],
+                )
+                retain(
+                    readback,
+                    precondition["content_hash"],
+                    "run_related_candidate_readback_mismatch",
+                )
     return list(readbacks.values())
 
 
@@ -860,23 +912,16 @@ def _mapping_status(request: dict[str, Any]) -> dict[str, Any]:
 def _update_state(
     workflow_root: str,
     workflow_ref: str,
-    expected_revision: str,
     field: str,
     update: Any,
     artifact_root_binding: str,
     update_state: Any = None,
 ) -> dict[str, Any]:
-    current = artifact_graph.read_sqlite_workflow_state(workflow_root, workflow_ref)
+    current = artifact_graph.read_workflow_state(workflow_root, workflow_ref)
     if current.get("status") != "current":
         return {
             "status": "blocked",
             "reason": current.get("reason", "workflow_state_unavailable"),
-        }
-    if current["state_revision"] != expected_revision:
-        return {
-            "status": "conflict",
-            "reason": "state_revision_changed",
-            "current_revision": current["state_revision"],
         }
     state = copy.deepcopy(current["state"])
     existing_binding = state.get("context_artifact_root_binding")
@@ -903,15 +948,12 @@ def _update_state(
         return {
             "status": "reused",
             "workflow_ref": workflow_ref,
-            "state_revision": current["state_revision"],
             "state": current["state"],
         }
-    written = artifact_graph.conditional_write_sqlite_workflow_state(
-        workflow_root, workflow_ref, expected_revision, state
-    )
+    written = artifact_graph.write_workflow_state(workflow_root, workflow_ref, state)
     if written.get("status") != "written":
         return written
-    reread = artifact_graph.read_sqlite_workflow_state(workflow_root, workflow_ref)
+    reread = artifact_graph.read_workflow_state(workflow_root, workflow_ref)
     if reread.get("status") != "current" or reread.get("state") != state:
         return {
             "status": "blocked",
@@ -920,9 +962,7 @@ def _update_state(
     return {
         "status": "written",
         "workflow_ref": workflow_ref,
-        "state_revision": reread["state_revision"],
         "state": reread["state"],
-        "historical_revision_available": reread["historical_revision_available"],
     }
 
 
@@ -930,7 +970,7 @@ def record_signal_attempt(request: dict[str, Any]) -> dict[str, Any]:
     store = context_artifact_store.DirectoryArtifactStore(request["artifact_root"])
     record = _normalize_signal_record(request["record"], store)
     workflow_ref = _text(request["workflow_ref"], "workflow_ref")
-    current = artifact_graph.read_sqlite_workflow_state(
+    current = artifact_graph.read_workflow_state(
         request["workflow_state_root"], workflow_ref
     )
     if current.get("status") != "current":
@@ -1011,7 +1051,6 @@ def record_signal_attempt(request: dict[str, Any]) -> dict[str, Any]:
     return _update_state(
         request["workflow_state_root"],
         request["workflow_ref"],
-        request["expected_revision"],
         "context_signal_attempts",
         add,
         store.root_binding,
@@ -1024,7 +1063,7 @@ def record_synthesis_run(request: dict[str, Any]) -> dict[str, Any]:
     request_scope = _normalize_requested_scopes([request["request_scope"]])[0]
     if request_scope["skill"] != "context-rule-synthesis":
         _fail("synthesis_request_scope_invalid")
-    current = artifact_graph.read_sqlite_workflow_state(
+    current = artifact_graph.read_workflow_state(
         request["workflow_state_root"], request["workflow_ref"]
     )
     if current.get("status") != "current":
@@ -1174,7 +1213,6 @@ def record_synthesis_run(request: dict[str, Any]) -> dict[str, Any]:
     return _update_state(
         request["workflow_state_root"],
         request["workflow_ref"],
-        request["expected_revision"],
         "context_synthesis_run_refs",
         add,
         store.root_binding,
@@ -1182,7 +1220,7 @@ def record_synthesis_run(request: dict[str, Any]) -> dict[str, Any]:
 
 
 def record_requested_scopes(request: dict[str, Any]) -> dict[str, Any]:
-    """Freeze qa-workflow's initial request set in the existing workflow state."""
+    """Record current requested scopes and explicit changes in the existing state."""
     store = context_artifact_store.DirectoryArtifactStore(request["artifact_root"])
     requested = _normalize_requested_scopes(request["requested_scopes"])
     workflow_ref = _text(request["workflow_ref"], "workflow_ref")
@@ -1192,10 +1230,43 @@ def record_requested_scopes(request: dict[str, Any]) -> dict[str, Any]:
 
     def set_once(rows: list[dict[str, Any]]) -> str | None:
         existing = _normalize_requested_scopes(rows)
-        if existing and existing != requested:
-            _fail("workflow_requested_scopes_conflict")
         if not existing:
             rows.extend(requested)
+            return None
+        existing_by_base = {_scope_base_identity(row): row for row in existing}
+        requested_by_base = {_scope_base_identity(row): row for row in requested}
+        for identity, current in existing_by_base.items():
+            candidate = requested_by_base.get(identity)
+            if candidate is None:
+                _fail("workflow_requested_scope_removal_requires_record")
+            if candidate == current:
+                continue
+            if not (
+                candidate.get("scope_change_ref")
+                and candidate.get("scope_change_reason")
+                and candidate.get("impact_summary")
+                and (
+                    current["requirement"] == "required"
+                    and candidate["requirement"] == "excluded_by_approval"
+                    and candidate.get("original_requirement") == "required"
+                    or current["requirement"] == "excluded_by_approval"
+                    and candidate["requirement"] == "required"
+                    and candidate.get("scope_change_action") == "reinstated"
+                    and candidate.get("original_requirement") == "required"
+                )
+            ):
+                _fail("workflow_requested_scopes_conflict")
+        for identity, candidate in requested_by_base.items():
+            if identity not in existing_by_base and not (
+                candidate["requirement"] == "required"
+                and candidate.get("scope_change_action") == "added"
+                and candidate.get("scope_change_ref")
+                and candidate.get("scope_change_reason")
+                and candidate.get("impact_summary")
+            ):
+                _fail("workflow_requested_scope_addition_requires_record")
+        if existing != requested:
+            rows[:] = requested
             return None
         return "reused"
 
@@ -1212,12 +1283,6 @@ def record_requested_scopes(request: dict[str, Any]) -> dict[str, Any]:
             candidate_core = _contract_core(contract)
             previous = by_identity.get(identity)
             if previous is None:
-                if state.get("context_signal_attempts") or state.get(
-                    "context_synthesis_run_refs"
-                ):
-                    _fail(
-                        "workflow_context_request_contract_registered_after_execution"
-                    )
                 if contract.get("start_contract") is not None or (
                     _normalize_context_request_contract(candidate_core, workflow_ref)[
                         "request_scope"
@@ -1259,7 +1324,6 @@ def record_requested_scopes(request: dict[str, Any]) -> dict[str, Any]:
     return _update_state(
         request["workflow_state_root"],
         request["workflow_ref"],
-        request["expected_revision"],
         "requested_scopes",
         set_once,
         store.root_binding,
@@ -1270,21 +1334,24 @@ def record_requested_scopes(request: dict[str, Any]) -> dict[str, Any]:
 def read_context_requests(request: dict[str, Any]) -> dict[str, Any]:
     """Read the frozen A/B start requests through the existing workflow state."""
     workflow_ref = _text(request["workflow_ref"], "workflow_ref")
-    current = artifact_graph.read_sqlite_workflow_state(
+    current = artifact_graph.read_workflow_state(
         request["workflow_state_root"], workflow_ref
     )
     if current.get("status") != "current":
         return current
     rows = current["state"].get("requested_scopes", [])
     requested = _normalize_requested_scopes(rows)
-    context_requests = [row for row in requested if row["skill"] in _CONTEXT_SKILLS]
+    context_requests = [
+        row
+        for row in requested
+        if row["skill"] in _CONTEXT_SKILLS and row["requirement"] == "required"
+    ]
     contracts = _normalize_context_request_contracts(
         current["state"].get("context_request_contracts", []), requested, workflow_ref
     )
     return {
         "status": "current",
         "workflow_ref": workflow_ref,
-        "state_revision": current["state_revision"],
         "context_requests": context_requests,
         "context_request_contracts": contracts,
     }
@@ -1306,7 +1373,7 @@ def complete_synthesis_request(request: dict[str, Any]) -> dict[str, Any]:
         request_id = context_artifacts.workflow_operation_id(
             workflow_ref, requested_input, requested_scope
         )
-    current = artifact_graph.read_sqlite_workflow_state(
+    current = artifact_graph.read_workflow_state(
         request["workflow_state_root"], workflow_ref
     )
     if current.get("status") != "current":
@@ -1358,11 +1425,10 @@ def complete_synthesis_request(request: dict[str, Any]) -> dict[str, Any]:
             "reason": "synthesis_run_missing",
             "request_id": request_id,
             "checked_run_refs": [],
-            "state_revision": current["state_revision"],
         }
-    workflow_readbacks = request.get("provider_readbacks", [])
+    workflow_readbacks = request.get("artifact_readbacks", [])
     if not isinstance(workflow_readbacks, list):
-        _fail("workflow_provider_readbacks_invalid")
+        _fail("workflow_artifact_readbacks_invalid")
     expected_target_batches = request.get("target_batch_refs")
     if expected_target_batches is not None and (
         not isinstance(expected_target_batches, list)
@@ -1387,7 +1453,6 @@ def complete_synthesis_request(request: dict[str, Any]) -> dict[str, Any]:
             "reason": "requested_run_mapping_incomplete",
             "request_id": request_id,
             "unmapped_source_scope_pairs": mapping["unmapped_source_scope_pairs"],
-            "state_revision": current["state_revision"],
         }
 
     checked: list[dict[str, str]] = []
@@ -1478,22 +1543,21 @@ def complete_synthesis_request(request: dict[str, Any]) -> dict[str, Any]:
                 "request_id": request_id,
                 "incomplete_run_ref": entry["artifact_ref"],
                 "checked_run_refs": checked,
-                "state_revision": current["state_revision"],
             }
         all_readbacks: dict[tuple[str, str], dict[str, Any]] = {}
         for value in [*workflow_readbacks, *local_readbacks, readback]:
             if not isinstance(value, dict):
-                _fail("workflow_provider_readback_invalid")
+                _fail("workflow_artifact_readback_invalid")
             key = (value.get("artifact_ref"), value.get("revision"))
             previous = all_readbacks.get(key)
             if previous is not None and previous != value:
-                _fail("workflow_provider_readback_conflict")
+                _fail("workflow_artifact_readback_conflict")
             all_readbacks[key] = value
         run = context_artifacts.parse_canonical_json(readback["content"])
         completion = context_artifacts.completion_check(
             run,
             root_binding=store.root_binding,
-            provider_readbacks=list(all_readbacks.values()),
+            artifact_readbacks=list(all_readbacks.values()),
             run_readback_revision=readback["revision"],
         )
         if (
@@ -1503,11 +1567,10 @@ def complete_synthesis_request(request: dict[str, Any]) -> dict[str, Any]:
             return {
                 "status": "incomplete",
                 "complete": False,
-                "reason": completion.get("reason", "run_provider_readbacks_incomplete"),
+                "reason": completion.get("reason", "run_artifact_readbacks_incomplete"),
                 "request_id": request_id,
                 "incomplete_run_ref": entry["artifact_ref"],
                 "checked_run_refs": checked,
-                "state_revision": current["state_revision"],
             }
         checked.append(
             {
@@ -1528,17 +1591,12 @@ def complete_synthesis_request(request: dict[str, Any]) -> dict[str, Any]:
             "missing_target_batch_refs": sorted(
                 set(expected_target_batches) - checked_target_batches
             ),
-            "state_revision": current["state_revision"],
         }
 
-    latest = artifact_graph.read_sqlite_workflow_state(
+    latest = artifact_graph.read_workflow_state(
         request["workflow_state_root"], workflow_ref
     )
-    if (
-        latest.get("status") != "current"
-        or latest.get("state_revision") != current["state_revision"]
-        or latest.get("state") != state
-    ):
+    if latest.get("status") != "current" or latest.get("state") != state:
         _fail("workflow_state_changed_during_completion_check")
     return {
         "status": "complete",
@@ -1546,7 +1604,6 @@ def complete_synthesis_request(request: dict[str, Any]) -> dict[str, Any]:
         "request_id": request_id,
         "artifact_root_binding": store.root_binding,
         "checked_run_refs": checked,
-        "state_revision": current["state_revision"],
     }
 
 
@@ -1599,7 +1656,7 @@ def _owner_record_matches(
 def complete_context_workflow(request: dict[str, Any]) -> dict[str, Any]:
     """Reconcile start-time required scopes with current A/B artifacts and readbacks."""
     workflow_ref = _text(request["workflow_ref"], "workflow_ref")
-    current = artifact_graph.read_sqlite_workflow_state(
+    current = artifact_graph.read_workflow_state(
         request["workflow_state_root"], workflow_ref
     )
     if current.get("status") != "current":
@@ -1608,30 +1665,32 @@ def complete_context_workflow(request: dict[str, Any]) -> dict[str, Any]:
     start_requested = _normalize_requested_scopes(state.get("requested_scopes", []))
     runtime_requested = _normalize_requested_scopes(request["requested_scopes"])
     initial_required = [
-        row for row in start_requested if row["skill"] in _CONTEXT_SKILLS
+        row
+        for row in start_requested
+        if row["skill"] in _CONTEXT_SKILLS and row["requirement"] == "required"
     ]
     current_required = [
-        row for row in runtime_requested if row["skill"] in _CONTEXT_SKILLS
+        row
+        for row in runtime_requested
+        if row["skill"] in _CONTEXT_SKILLS and row["requirement"] == "required"
     ]
+    context_contracts = _normalize_context_request_contracts(
+        state.get("context_request_contracts", []), start_requested, workflow_ref
+    )
     if not initial_required:
         if current_required:
             return {
                 "status": "incomplete",
                 "complete": False,
                 "reason": "context_start_request_snapshot_missing",
-                "state_revision": current["state_revision"],
             }
         return {
             "status": "complete",
             "complete": True,
-            "state_revision": current["state_revision"],
             "checked_requests": [],
             "mapped_scopes": [],
         }
 
-    context_contracts = _normalize_context_request_contracts(
-        state.get("context_request_contracts", []), start_requested, workflow_ref
-    )
     contract_by_identity = {
         _scope_identity(contract["request_scope"]): contract
         for contract in context_contracts
@@ -1643,7 +1702,6 @@ def complete_context_workflow(request: dict[str, Any]) -> dict[str, Any]:
                 "complete": False,
                 "reason": "context_start_request_contract_missing",
                 "request_scope": required,
-                "state_revision": current["state_revision"],
             }
 
     context_scopes = request.get("context_scopes")
@@ -1654,15 +1712,14 @@ def complete_context_workflow(request: dict[str, Any]) -> dict[str, Any]:
             "status": "incomplete",
             "complete": False,
             "reason": "context_required_scopes_missing_from_runtime",
-            "state_revision": current["state_revision"],
             "missing_request_scopes": initial_required,
         }
     store = context_artifact_store.DirectoryArtifactStore(request["artifact_root"])
     if state.get("context_artifact_root_binding") != store.root_binding:
         _fail("workflow_artifact_root_mismatch")
-    provider_readbacks = request.get("provider_readbacks", [])
-    if not isinstance(provider_readbacks, list):
-        _fail("workflow_provider_readbacks_invalid")
+    artifact_readbacks = request.get("artifact_readbacks", [])
+    if not isinstance(artifact_readbacks, list):
+        _fail("workflow_artifact_readbacks_invalid")
     owner_by_scope = _verified_owner_by_scope(request.get("verified_owner_scopes", []))
 
     context_state_by_scope: dict[
@@ -1729,7 +1786,6 @@ def complete_context_workflow(request: dict[str, Any]) -> dict[str, Any]:
                     "complete": False,
                     "reason": "signal_required_request_unmapped",
                     "request_scope": requested,
-                    "state_revision": current["state_revision"],
                 }
             # Attempts stay as history. The latest attempt for this exact start
             # request is the only one allowed to establish current completion.
@@ -1759,7 +1815,6 @@ def complete_context_workflow(request: dict[str, Any]) -> dict[str, Any]:
                     "reason": "signal_required_request_not_completed",
                     "request_scope": requested,
                     "attempt_status": attempt["status"],
-                    "state_revision": current["state_revision"],
                 }
             for batch_ref in attempt["batch_refs"]:
                 assigned = batch_ref["assigned_range"]
@@ -1782,7 +1837,6 @@ def complete_context_workflow(request: dict[str, Any]) -> dict[str, Any]:
                         "reason": "signal_batch_owner_scope_missing",
                         "request_scope": requested,
                         "artifact_ref": batch_ref["artifact_ref"],
-                        "state_revision": current["state_revision"],
                     }
                 scope, context_state, request_rows = found
                 if requested not in request_rows:
@@ -1856,7 +1910,6 @@ def complete_context_workflow(request: dict[str, Any]) -> dict[str, Any]:
                 "complete": False,
                 "reason": "synthesis_required_request_group_missing",
                 "request_scope": requested,
-                "state_revision": current["state_revision"],
             }
         if len(matching_groups) != 1:
             _fail("synthesis_required_request_group_duplicated")
@@ -1918,7 +1971,6 @@ def complete_context_workflow(request: dict[str, Any]) -> dict[str, Any]:
                 "complete": False,
                 "reason": "synthesis_required_request_missing_from_runtime",
                 "request_scope": requested,
-                "state_revision": current["state_revision"],
             }
         complete = complete_synthesis_request(
             {
@@ -1929,7 +1981,7 @@ def complete_context_workflow(request: dict[str, Any]) -> dict[str, Any]:
                 "requested_scope": contract["requested_scope"],
                 "request_scopes": [requested],
                 "request_id": stable_request_id,
-                "provider_readbacks": provider_readbacks,
+                "artifact_readbacks": artifact_readbacks,
                 "target_batch_refs": contract["target_batch_refs"],
             }
         )
@@ -1954,7 +2006,6 @@ def complete_context_workflow(request: dict[str, Any]) -> dict[str, Any]:
                     "reason": "synthesis_run_owner_scope_missing",
                     "request_scope": requested,
                     "artifact_ref": run_entry["artifact_ref"],
-                    "state_revision": current["state_revision"],
                 }
             scope, context_state, request_rows = found
             context_input = context_state.get("requested_operation_input")
@@ -2033,24 +2084,18 @@ def complete_context_workflow(request: dict[str, Any]) -> dict[str, Any]:
                 list(identity)
                 for identity in sorted(mapped_scope_ids - current_required_ids)
             ],
-            "state_revision": current["state_revision"],
         }
 
-    latest = artifact_graph.read_sqlite_workflow_state(
+    latest = artifact_graph.read_workflow_state(
         request["workflow_state_root"], workflow_ref
     )
-    if (
-        latest.get("status") != "current"
-        or latest.get("state_revision") != current["state_revision"]
-        or latest.get("state") != state
-    ):
+    if latest.get("status") != "current" or latest.get("state") != state:
         _fail("workflow_state_changed_during_completion_check")
     return {
         "status": "complete",
         "complete": True,
         "workflow_ref": workflow_ref,
         "artifact_root_binding": store.root_binding,
-        "state_revision": current["state_revision"],
         "checked_requests": checked_requests,
         "mapped_scopes": [list(identity) for identity in sorted(mapped_scope_ids)],
     }
@@ -2062,12 +2107,7 @@ def initialize_state(request: dict[str, Any]) -> dict[str, Any]:
     initial_state = request["initial_state"]
     if not isinstance(initial_state, dict):
         _fail("initial_workflow_state_invalid")
-    if artifact_graph.canonical_state_path(workflow_root, workflow_ref).exists():
-        return {
-            "status": "blocked",
-            "reason": "legacy_json_workflow_state_update_unavailable",
-        }
-    current = artifact_graph.read_sqlite_workflow_state(workflow_root, workflow_ref)
+    current = artifact_graph.read_workflow_state(workflow_root, workflow_ref)
     if current.get("status") == "current":
         return current
     if current.get("reason") != "workflow_state_not_found":
@@ -2087,9 +2127,7 @@ def initialize_state(request: dict[str, Any]) -> dict[str, Any]:
             _fail(f"{field}_state_corrupt")
     requested_scopes = state.setdefault("requested_scopes", [])
     state["requested_scopes"] = _normalize_requested_scopes(requested_scopes)
-    return artifact_graph.create_sqlite_workflow_state(
-        workflow_root, workflow_ref, state
-    )
+    return artifact_graph.create_workflow_state(workflow_root, workflow_ref, state)
 
 
 def handle(request: Any) -> dict[str, Any]:
@@ -2102,7 +2140,7 @@ def handle(request: Any) -> dict[str, Any]:
         if operation == "build-request-scope":
             return build_request_scope(request)
         if operation == "read":
-            state = artifact_graph.read_sqlite_workflow_state(
+            state = artifact_graph.read_workflow_state(
                 request["workflow_state_root"], request["workflow_ref"]
             )
             return state

@@ -1,28 +1,26 @@
 ---
 name: project-context
-description: QA案件のProject Contextを初回発見・新規初期化・必要項目検証・差分更新・既存配置方針の再利用で扱う。「Project Contextの有無確認・初期化・確認・更新、保存先や編集方針の承認確認」を求められたら、自分で調べる前に必ずこのSkillを読み込む。既存16節とDEC/ASMを維持し、安全な保存条件を判定する。
+description: Project Contextが通常QA作業に必須かを尋ねるだけの質問や、既存資料の一般説明では使用しない。特定済みのProject Context文書で指定section/fieldをread-only確認する依頼、または案件共通の目的、用語、業務ルール、環境制約、合意済みDEC/ASMを記すContext文書を新規作成・更新するときに使用する。
 ---
 
 # Project Contextの管理
 
-## 実行契約
+Project ContextはQA判断に必要な案件固有の意味情報をまとめる任意の文書です。他Skillの開始条件や保存許可の証明には使いません。
 
-1. 対象案件を特定し、利用者が明示した文書または許可された候補rootだけを調べます。対象外repoや全filesystemを無断で探索しません。
-2. 既存文書、確認済み不存在、候補重複、未指定、アクセス不能を区別します。候補が複数あれば自動統合しません。
-3. 有効な既存文書がある場合は必要なfieldだけ検証して再利用します。初回の不存在が確認された場合のみ、既存qa-workflowの16節templateで作成候補を作ります。未知の案件値や承認を補いません。
-4. Section 12/13のDEC/ASM正本は既存project_context_ids.pyを利用し、独立したID正本を新設しません。Section 16のstable key解析とcurrentnessは既存artifact_graph.pyを使用します。 正本ownerがこの文書の案件だけ、prepare-idsで既存ID helperによる採番・履歴を使用します。
-5. 初回配置と人間編集方針は、既存正本と編集可能範囲を調べたうえで利用者に合意を求めます。合意済み方針のscope・revision・失効条件を確認し、条件が変わらなければ再承認を繰返しません。Section 14の正本参照を第二の正本にしません。
-6. 決定論的な発見・候補作成・field更新の判定はscripts/project_context.pyを使用します。このhelperのdraftやreuse_candidateは保存成功・認証済み承認ではありません。
-7. 明示されたローカル保存providerではscripts/artifact_store.pyのLocalArtifactStoreとpersist_preparedを使用します。認証済み権限・承認の照合は信頼済み呼出し元のauthorize callbackで行い、CLI入力だけで許可しません。書込みは案件の許可されたproviderによるnative create-if-absent／CAS、履歴取得、独立readback、実認証済み承認の条件が揃ってから実行します。不足時はその操作をblockし、読取専用分析を止めません。
+## 実行手順
+
+1. 利用者が指定した文書、または現在の許可範囲で確認できる既存正本を使います。許可範囲外のrepoやfilesystemを探索しません。アクセス不能は不存在と扱いません。
+2. 依頼に関係する項目だけ読みます。業務目的、正式用語、環境、テスト範囲、合意済みDEC/ASMを推測せず、情報不足が判断へ影響する場合だけ質問します。
+3. 新規作成が必要で保存が許可されている場合は、既定の`qa/context/PROJECT_CONTEXT.md`または既に使われているQA root内の既存正本を使います。新しい案件登録・配置承認は求めません。Project Contextがなくても他のQA作業は続けます。
+4. 既存文書を更新するときは対象と変更差分を確認し、既存path・Section番号・DEC/ASM ID・履歴を維持します。通常保存にCAS、専用provider、認証callback、全revisionを要求しません。内容の意味変更、正式仕様・リスク受容・組織決裁には必要な人間判断を求めます。
+5. DEC/ASMの正本を更新する場合は`scripts/project_context_ids.py`へ採番・履歴検証を委譲します。文章だけの修正でDEC/ASM表を再生成しません。
+6. 保存後は実ファイルの構造、stable key、ID履歴、変更した意味と必要参照を確認します。保存先や権限を判断できない場合はその操作だけを止め、読取・分析を継続します。
 
 ## リソース
 
-- 既存template: ../qa-workflow/assets/project-context-template.md
-- 既存parse・必須項目検証: ../qa-workflow/scripts/artifact_graph.py
-- 既存DEC/ASM履歴: ../qa-workflow/scripts/project_context_ids.py
-- owner処理手順: references/guidance.md
-- 入出力・保存条件: references/data-contract.md
-- 結果の確認形式: assets/output-template.md
-- helper: scripts/project_context.py
-
-既存のGit管理Markdownを正本として更新する場合は`scripts/git_artifact_store.py`の`GitArtifactStore`を利用します。Git refを条件付き更新（commit SHAでCAS）し、元のMarkdown pathと旧revisionをGit履歴に保持します。ローカルSQLite正本への移行は行いません。両保存先とも、信頼済みhostからの認可callbackを必須とし、読取にも権限確認を適用します。
+- 既存template: `../qa-workflow/assets/project-context-template.md`
+- stable key解析: `../qa-workflow/scripts/artifact_graph.py`
+- DEC/ASM履歴: `../qa-workflow/scripts/project_context_ids.py`
+- 手順: `references/guidance.md`
+- helper契約: `references/data-contract.md`
+- helper: `scripts/project_context.py`

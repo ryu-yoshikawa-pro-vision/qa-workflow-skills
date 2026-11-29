@@ -1,0 +1,10 @@
+[
+  {
+    "query": "確定済みの権限要件を、前提・入力・手順・観測可能な期待値を備えた実行ケースへ落としてください。",
+    "should_trigger": true
+  },
+  {
+    "query": "未実行の分岐を検出するため、Product Riskに合うtest levelと技法の選び方を提案してください。",
+    "should_trigger": false
+  }
+]

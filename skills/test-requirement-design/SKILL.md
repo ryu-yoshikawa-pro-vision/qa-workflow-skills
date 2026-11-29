@@ -1,6 +1,6 @@
 ---
 name: test-requirement-design
-description: 現在有効な仕様根拠とテスト分析から、何を検証・保証すべきかというテスト要求を定義するSkill。上流の仕様根拠・プロダクトリスクへの追跡性を保ち、テスト観点や実行手順へ先回りせず検証責務を整理するときに使用する。
+description: 対象scope内で現行仕様とProduct Riskから検証責務を分解し、何を保証するかをsemanticなTest Requirementまたは根拠付きDispositionとして閉じるときに使用する。仕様が与えられ、in-scope obligationを漏れなく責務単位で追跡可能にする依頼を担当する。全QA工程の選択はqa-workflow、仕様競合の解決はspec-analysis、Test Item identity/hierarchyはtest-item-analysis、具体条件・手順・coverage監査は担当ownerへ渡す。
 ---
 
 # テスト要求設計

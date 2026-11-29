@@ -1,12 +1,10 @@
-"""テストアーキテクチャの保存済みpacketを検証する本番入口。
+"""テストアーキテクチャJSONの構造・currentness・完了を検証する入口。
 
-保存する正本はcanonical JSON packetである。Markdownの表は、このpacketから描画する
-表示用の派生物であり、検証の正本ではない。owner verifierは保存本文のexact bytes、
-読み戻し、現在のsource、完了条件をこのscriptへ渡して確認する。
+v2 JSONは機械処理が必要な場合の正本であり、人間向けMarkdown設計を強制しない。
+v1 JSONは過去契約で読み、v2は対象割当の意味に束縛した承認を扱う。通常保存にprovider
+revisionやCASを要求せず、保存本文のreadback hashと内部整合を検証する。
 
-承認の認証主体、保存先のrevision、source ownerからの取得手段はこのscriptでは確立しない。
-呼出し側が渡した承認証拠・readbackの束縛（artifact ref、scope、content fingerprint、
-revision、割当ID）と内部整合だけを検査する。
+承認者本人性、保存先の真正性、source ownerからの最新値取得はこのscriptで確立しない。
 """
 
 from __future__ import annotations
@@ -18,7 +16,8 @@ import sys
 import unicodedata
 from typing import Any
 
-SCHEMA = "test-architecture-v1"
+SCHEMA_V1 = "test-architecture-v1"
+SCHEMA_V2 = "test-architecture-v2"
 OWNER = "test-architecture-design"
 STORAGE_CONTENT_ENCODING = "canonical-json-utf8"
 NOT_ESTABLISHED = "not_established_by_this_validator"
@@ -29,14 +28,22 @@ MAX_REF = 512
 MAX_SCOPE = 200
 
 CONFIRMED_LEVELS = ("コンポーネント", "API", "システム", "受入", "別レベル")
-BASES = ("明示指定", "承認済みarchitecture", "test-analysis既定値", "未確定")
+BASES_V1 = ("明示指定", "承認済みarchitecture", "test-analysis既定値", "未確定")
+SPECIALIST_BASIS = "QA専門判断"
+BASES_V2 = (*BASES_V1[:-1], SPECIALIST_BASIS, BASES_V1[-1])
 DECISION_BY_BASIS = {
     "explicit": "明示指定",
     "approved": "承認済みarchitecture",
     "default": "test-analysis既定値",
+    "specialist": SPECIALIST_BASIS,
 }
 DISPOSITIONS = ("確定", "未承認案", "blocked", "対象外")
-DECIDED_DECISIONS = ("明示指定", "承認済みarchitecture", "test-analysis既定値")
+DECIDED_DECISIONS = (
+    "明示指定",
+    "承認済みarchitecture",
+    SPECIALIST_BASIS,
+    "test-analysis既定値",
+)
 READINESS = ("準備済み", "未確定", "blocked")
 AUTOMATION = ("自動", "手動", "混在", "未確定")
 ACQUISITIONS = ("取得済", "部分取得", "未取得", "取得不能", "0件確認済み", "不明")
@@ -105,6 +112,7 @@ ROOT_KEYS = frozenset(
         "history",
     }
 )
+ROOT_KEYS_V2 = ROOT_KEYS - {"history"}
 SOURCE_KEYS = frozenset(
     {
         "source_id",
@@ -148,6 +156,7 @@ ASSIGNMENT_KEYS = frozenset(
         "downstream_refs",
     }
 )
+ASSIGNMENT_KEYS_V2 = ASSIGNMENT_KEYS | {"selection_reason"}
 DOWNSTREAM_KEYS = frozenset({"kind", "ref"})
 PRIORITY_KEYS = frozenset(
     {
@@ -160,6 +169,7 @@ PRIORITY_KEYS = frozenset(
         "conflict_resolution",
     }
 )
+PRIORITY_KEYS_V2 = PRIORITY_KEYS | {"specialist_levels", "specialist_reason"}
 CONSTRAINT_KEYS = frozenset(
     {
         "constraint_id",
@@ -218,6 +228,40 @@ EVIDENCE_KEYS = frozenset(
         "approver_role",
         "evidence_ref",
         "state",
+    }
+)
+EVIDENCE_KEYS_V2 = frozenset(
+    {
+        "approval_id",
+        "artifact_ref",
+        "scope",
+        "assignment_ids",
+        "approved_assignments",
+        "approver",
+        "approver_role",
+        "evidence_ref",
+        "state",
+    }
+)
+APPROVAL_TARGET_KEYS = frozenset(
+    {
+        "assignment_id",
+        "target_ref",
+        "target_kind",
+        "qa_requirement_ref",
+        "level",
+        "test_type",
+        "method",
+        "verification_responsibility",
+        "environment",
+        "data",
+        "runner_tool",
+        "automation",
+        "measurement",
+        "selection_basis",
+        "selection_reason",
+        "basis_source_ids",
+        "source_ids",
     }
 )
 
@@ -477,12 +521,17 @@ def _validate_sources(rows: list[Any]) -> dict[str, dict[str, Any]]:
 
 
 def _validate_assignments(
-    rows: list[Any], sources: dict[str, dict[str, Any]]
+    rows: list[Any], sources: dict[str, dict[str, Any]], *, schema: str
 ) -> dict[str, dict[str, Any]]:
     assignments: dict[str, dict[str, Any]] = {}
     keys: set[tuple[str, str, str, str, str]] = set()
     for index, raw in enumerate(_list(rows, "assignments")):
-        row = _exact(raw, ASSIGNMENT_KEYS, f"assignments[{index}]")
+        v2 = schema == SCHEMA_V2
+        row = _exact(
+            raw,
+            ASSIGNMENT_KEYS_V2 if v2 else ASSIGNMENT_KEYS,
+            f"assignments[{index}]",
+        )
         assignment_id = _id(row["assignment_id"], "assignment_id", ASSIGNMENT_ID)
         if assignment_id in assignments:
             _fail("duplicate_id", "assignment_id is duplicated")
@@ -515,8 +564,15 @@ def _validate_assignments(
         ):
             _text(row[field], field)
         _enum(row["automation"], "automation", AUTOMATION)
-        basis = _enum(row["selection_basis"], "selection_basis", BASES)
+        basis = _enum(
+            row["selection_basis"],
+            "selection_basis",
+            BASES_V2 if v2 else BASES_V1,
+        )
         basis_ids = _text_list(row["basis_source_ids"], "basis_source_ids")
+        selection_reason = (
+            _optional_text(row["selection_reason"], "selection_reason") if v2 else None
+        )
         source_ids = _text_list(row["source_ids"], "source_ids", min_items=1)
         for source_id in source_ids:
             if source_id not in sources:
@@ -535,6 +591,19 @@ def _validate_assignments(
             sources[source_id]["role"] == "test_analysis" for source_id in basis_ids
         ):
             _fail("basis_source_missing", "default basis needs a test_analysis source")
+        if basis == SPECIALIST_BASIS:
+            if not v2:
+                _fail("schema_version_required", "specialist basis requires v2")
+            if selection_reason is None or not basis_ids:
+                _fail(
+                    "specialist_basis_evidence_missing",
+                    "QA specialist selection needs a reason and source IDs",
+                )
+        elif selection_reason is not None:
+            _fail(
+                "selection_reason_invalid",
+                "selection_reason is only used for QA specialist selection",
+            )
         approval_id = row["approval_id"]
         if approval_id is not None:
             approval_id = _id(approval_id, "approval_id", APPROVAL_ID)
@@ -571,6 +640,8 @@ def _validate_assignments(
         assignment["approval_id"] = approval_id
         assignment["source_ids"] = source_ids
         assignment["basis_source_ids"] = basis_ids
+        if v2:
+            assignment["selection_reason"] = selection_reason
         assignment["qa_source_id"] = qa_sources[0]["source_id"]
         assignments[assignment_id] = assignment
     return assignments
@@ -629,18 +700,36 @@ def _validate_coverage(
 
 
 def _validate_priorities(
-    rows: list[Any], assignments: dict[str, dict[str, Any]]
+    rows: list[Any], assignments: dict[str, dict[str, Any]], *, schema: str
 ) -> dict[str, dict[str, Any]]:
     priorities: dict[str, dict[str, Any]] = {}
     for index, raw in enumerate(_list(rows, "level_priority")):
-        row = _exact(raw, PRIORITY_KEYS, f"level_priority[{index}]")
+        v2 = schema == SCHEMA_V2
+        row = _exact(
+            raw,
+            PRIORITY_KEYS_V2 if v2 else PRIORITY_KEYS,
+            f"level_priority[{index}]",
+        )
         target = _text(row["target_ref"], "target_ref", limit=MAX_REF)
         if target in priorities:
             _fail("duplicate_id", "level_priority target is duplicated")
         explicit = _level_set(row["explicit_levels"], "explicit_levels")
         approved = _level_set(row["approved_levels"], "approved_levels")
         default = _level_set(row["default_levels"], "default_levels")
+        specialist = (
+            _level_set(row["specialist_levels"], "specialist_levels") if v2 else []
+        )
         kept = _level_set(row["levels"], "levels")
+        specialist_reason = (
+            _optional_text(row["specialist_reason"], "specialist_reason")
+            if v2
+            else None
+        )
+        if bool(specialist) != (specialist_reason is not None):
+            _fail(
+                "specialist_reason_invalid",
+                "specialist reason is required only when specialist levels are selected",
+            )
         conflict = bool(explicit) and bool(approved) and set(explicit) != set(approved)
         if conflict:
             decision = "未確定"
@@ -656,6 +745,8 @@ def _validate_priorities(
                 decision, expected = DECISION_BY_BASIS["explicit"], set(explicit)
             elif approved:
                 decision, expected = DECISION_BY_BASIS["approved"], set(approved)
+            elif specialist:
+                decision, expected = DECISION_BY_BASIS["specialist"], set(specialist)
             elif default:
                 decision, expected = DECISION_BY_BASIS["default"], set(default)
             else:
@@ -690,10 +781,19 @@ def _validate_priorities(
                     "level_priority_mismatch",
                     "assignment basis differs from the decision",
                 )
+            if (
+                decision == SPECIALIST_BASIS
+                and assignment.get("selection_reason") is None
+            ):
+                _fail(
+                    "specialist_assignment_reason_missing",
+                    "QA specialist assignment needs selection_reason",
+                )
         priorities[target] = {
             "decision": decision,
             "levels": set(kept),
             "conflict": conflict,
+            "specialist_levels": set(specialist),
         }
     for assignment in assignments.values():
         if assignment["target_ref"] not in priorities:
@@ -765,20 +865,25 @@ def _validate_rest(
             _text(row[field], field, limit=MAX_REF)
         _text_list(row["reconfirm_refs"], "reconfirm_refs")
         _text_list(row["retained_refs"], "retained_refs")
-    for index, raw in enumerate(_list(packet["history"], "history")):
-        row = _exact(raw, HISTORY_KEYS, f"history[{index}]")
-        _hex(row["content_fingerprint"], "content_fingerprint")
-        if row["replaces"] is not None:
-            _text(row["replaces"], "replaces", limit=MAX_REF)
-        _text(row["change_reason"], "change_reason")
-        _text(row["impact_scope"], "impact_scope")
-        _text_list(row["reconfirm_refs"], "reconfirm_refs")
+    if packet["schema"] == SCHEMA_V1:
+        for index, raw in enumerate(_list(packet["history"], "history")):
+            row = _exact(raw, HISTORY_KEYS, f"history[{index}]")
+            _hex(row["content_fingerprint"], "content_fingerprint")
+            if row["replaces"] is not None:
+                _text(row["replaces"], "replaces", limit=MAX_REF)
+            _text(row["change_reason"], "change_reason")
+            _text(row["impact_scope"], "impact_scope")
+            _text_list(row["reconfirm_refs"], "reconfirm_refs")
 
 
 def validate_packet(value: Any) -> dict[str, Any]:
-    packet = _exact(value, ROOT_KEYS, "artifact")
-    if packet["schema"] != SCHEMA or packet["owner"] != OWNER:
-        _fail("artifact_identity_invalid", "schema or owner does not match v1")
+    if not isinstance(value, dict):
+        _fail("field_invalid", "artifact must be an object")
+    schema = value.get("schema")
+    keys = ROOT_KEYS_V2 if schema == SCHEMA_V2 else ROOT_KEYS
+    packet = _exact(value, keys, "artifact")
+    if schema not in {SCHEMA_V1, SCHEMA_V2} or packet["owner"] != OWNER:
+        _fail("artifact_identity_invalid", "schema or owner does not match")
     _ref(packet["artifact_ref"], "artifact_ref")
     _text(packet["scope"], "scope", limit=MAX_SCOPE)
     _hex(packet["content_fingerprint"], "content_fingerprint")
@@ -788,9 +893,9 @@ def validate_packet(value: Any) -> dict[str, Any]:
             "content_fingerprint does not match the packet body",
         )
     sources = _validate_sources(packet["sources"])
-    assignments = _validate_assignments(packet["assignments"], sources)
+    assignments = _validate_assignments(packet["assignments"], sources, schema=schema)
     _validate_coverage(packet["requirement_coverage"], sources, assignments)
-    _validate_priorities(packet["level_priority"], assignments)
+    _validate_priorities(packet["level_priority"], assignments, schema=schema)
     _validate_rest(packet, sources, assignments)
     return packet
 
@@ -838,23 +943,19 @@ def _request_keys(request: Any, required: set[str], optional: set[str]) -> None:
 def validate_readback(request: dict[str, Any]) -> dict[str, Any]:
     _request_keys(
         request,
-        {"operation", "candidate_artifact", "readback", "expected_revision"},
+        {"operation", "candidate_artifact", "readback"},
         set(),
-    )
-    expected_revision = _text(
-        request["expected_revision"], "expected_revision", limit=MAX_REF
     )
     artifact = validate_packet(request["candidate_artifact"])
     readback = _exact(
         request["readback"],
-        frozenset({"owner", "scope", "artifact_ref", "revision", "content_hash"}),
+        frozenset({"owner", "scope", "artifact_ref", "content_hash"}),
         "readback",
     )
     normalized = {
         "owner": _text(readback["owner"], "readback.owner", limit=MAX_SCOPE),
         "scope": _text(readback["scope"], "readback.scope", limit=MAX_SCOPE),
         "artifact_ref": _ref(readback["artifact_ref"], "readback.artifact_ref"),
-        "revision": _text(readback["revision"], "readback.revision", limit=MAX_REF),
         "content_hash": _hex(readback["content_hash"], "readback.content_hash"),
     }
     if (
@@ -875,13 +976,6 @@ def validate_readback(request: dict[str, Any]) -> dict[str, Any]:
                 "saved content hash does not match the canonical packet",
             )
         )
-    if normalized["revision"] != expected_revision:
-        issues.append(
-            _issue(
-                "readback_revision_mismatch",
-                "provider readback revision differs from expected_revision",
-            )
-        )
     matches = not issues
     return make_result(
         "readback_matches" if matches else "blocked",
@@ -890,9 +984,9 @@ def validate_readback(request: dict[str, Any]) -> dict[str, Any]:
         candidate_fingerprint=artifact["content_fingerprint"],
         storage_content_sha256=storage_hash,
         storage_content_encoding=STORAGE_CONTENT_ENCODING,
-        readback={**normalized, "revision_is_provider_owned": True},
-        provider_authenticity=NOT_ESTABLISHED,
-        provider_cas=NOT_ESTABLISHED,
+        current_file_content_hash=normalized["content_hash"],
+        readback=normalized,
+        readback_authenticity=NOT_ESTABLISHED,
     )
 
 
@@ -1039,25 +1133,82 @@ def _state_of(source_id: str, stale: list[str], unknown: list[str]) -> str:
     return "current"
 
 
-def _evidence_by_id(value: Any) -> dict[str, list[dict[str, Any]]]:
+def _approval_target(row: dict[str, Any]) -> dict[str, Any]:
+    return {key: row[key] for key in sorted(APPROVAL_TARGET_KEYS)}
+
+
+def _evidence_by_id(value: Any, *, schema: str) -> dict[str, list[dict[str, Any]]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for index, raw in enumerate(_list(value, "approval_evidence")):
-        row = _exact(raw, EVIDENCE_KEYS, f"approval_evidence[{index}]")
+        v2 = schema == SCHEMA_V2
+        row = _exact(
+            raw,
+            EVIDENCE_KEYS_V2 if v2 else EVIDENCE_KEYS,
+            f"approval_evidence[{index}]",
+        )
         approval_id = _id(row["approval_id"], "approval_id", APPROVAL_ID)
-        for field in (
+        required_text_fields = (
             "approver",
-            "approver_role",
             "evidence_ref",
             "state",
             "artifact_ref",
             "scope",
-            "revision",
-        ):
+        )
+        for field in required_text_fields:
             if not isinstance(row[field], str) or len(row[field]) > MAX_TEXT:
                 _fail("field_invalid", f"approval evidence {field} must be a string")
-        _hex(row["content_fingerprint"], "content_fingerprint")
-        _text_list(row["assignment_ids"], "assignment_ids")
-        grouped.setdefault(approval_id, []).append(row)
+        if v2:
+            role = row["approver_role"]
+            if role is not None and (not isinstance(role, str) or len(role) > MAX_TEXT):
+                _fail(
+                    "field_invalid",
+                    "approval evidence approver_role must be text or null",
+                )
+        elif (
+            not isinstance(row["approver_role"], str)
+            or len(row["approver_role"]) > MAX_TEXT
+        ):
+            _fail("field_invalid", "approval evidence approver_role must be a string")
+        assignment_ids = _text_list(row["assignment_ids"], "assignment_ids")
+        normalized = dict(row)
+        normalized["assignment_ids"] = assignment_ids
+        if v2:
+            approved: dict[str, dict[str, Any]] = {}
+            for target_index, target_row in enumerate(
+                _list(row["approved_assignments"], "approved_assignments")
+            ):
+                target = _exact(
+                    target_row,
+                    frozenset({"assignment_id", "approved_target"}),
+                    f"approval_evidence[{index}].approved_assignments[{target_index}]",
+                )
+                assignment_id = _id(
+                    target["assignment_id"], "approved assignment_id", ASSIGNMENT_ID
+                )
+                approved_target = _exact(
+                    target["approved_target"],
+                    APPROVAL_TARGET_KEYS,
+                    "approved_target",
+                )
+                if approved_target["assignment_id"] != assignment_id:
+                    _fail(
+                        "approval_assignment_mismatch",
+                        "approved target id differs from its assignment id",
+                    )
+                if assignment_id in approved:
+                    _fail("approval_ambiguous", "approved assignment is duplicated")
+                approved[assignment_id] = approved_target
+            if set(approved) != set(assignment_ids):
+                _fail(
+                    "approval_assignment_mismatch",
+                    "approved assignments differ from assignment_ids",
+                )
+            normalized["approved_assignments"] = approved
+        else:
+            if not isinstance(row["revision"], str) or len(row["revision"]) > MAX_TEXT:
+                _fail("field_invalid", "approval evidence revision must be a string")
+            _hex(row["content_fingerprint"], "content_fingerprint")
+        grouped.setdefault(approval_id, []).append(normalized)
     return grouped
 
 
@@ -1069,7 +1220,9 @@ def completion_check(request: dict[str, Any]) -> dict[str, Any]:
     expected_revision = request.get("expected_revision")
     if expected_revision is not None:
         expected_revision = _text(expected_revision, "expected_revision", limit=MAX_REF)
-    evidence = _evidence_by_id(request.get("approval_evidence", []))
+    evidence = _evidence_by_id(
+        request.get("approval_evidence", []), schema=artifact["schema"]
+    )
     sources = {row["source_id"]: row for row in artifact["sources"]}
     reasons: list[dict[str, Any]] = []
 
@@ -1153,12 +1306,21 @@ def completion_check(request: dict[str, Any]) -> dict[str, Any]:
             add("level_unresolved", "the level is not decided", aid)
         default_levels = _default_levels(artifact, row["target_ref"])
         approval_required = row["selection_basis"] == "承認済みarchitecture" or (
-            bool(default_levels) and row["level"] not in default_levels
+            artifact["schema"] == SCHEMA_V1
+            and bool(default_levels)
+            and row["level"] not in default_levels
         )
         if not approval_required:
             continue
         before = len(reasons)
-        _check_approval(row, artifact, evidence, expected_revision, add)
+        _check_approval(
+            row,
+            artifact,
+            evidence,
+            expected_revision,
+            add,
+            schema=artifact["schema"],
+        )
         if len(reasons) == before:
             approved.append(aid)
 
@@ -1249,6 +1411,8 @@ def _check_approval(
     evidence: dict[str, list[dict[str, Any]]],
     expected_revision: str | None,
     add: Any,
+    *,
+    schema: str,
 ) -> None:
     aid = row["assignment_id"]
     approval_id = row["approval_id"]
@@ -1271,18 +1435,29 @@ def _check_approval(
             "approval belongs to another artifact or scope",
             aid,
         )
-    if item["content_fingerprint"] != artifact["content_fingerprint"]:
-        add("approval_revision_mismatch", "approval was given for other content", aid)
-    if expected_revision is None:
+    if schema == SCHEMA_V1:
+        if item["content_fingerprint"] != artifact["content_fingerprint"]:
+            add(
+                "approval_revision_mismatch",
+                "approval was given for other content",
+                aid,
+            )
+        if expected_revision is None:
+            add(
+                "expected_revision_missing",
+                "a saved revision is required to bind the approval",
+                aid,
+            )
+        elif item["revision"] != expected_revision:
+            add(
+                "approval_revision_mismatch",
+                "approval was given for another saved revision",
+                aid,
+            )
+    elif item["approved_assignments"].get(aid) != _approval_target(row):
         add(
-            "expected_revision_missing",
-            "a saved revision is required to bind the approval",
-            aid,
-        )
-    elif item["revision"] != expected_revision:
-        add(
-            "approval_revision_mismatch",
-            "approval was given for another saved revision",
+            "approval_target_changed",
+            "approval does not match the current assignment meaning",
             aid,
         )
     if aid not in item["assignment_ids"]:
@@ -1291,13 +1466,19 @@ def _check_approval(
             "approval does not cover this assignment",
             aid,
         )
+    identity_fields = (
+        ("approver", "evidence_ref")
+        if schema == SCHEMA_V2
+        else ("approver", "approver_role", "evidence_ref")
+    )
     if any(
-        _is_placeholder(item[field], APPROVAL_PLACEHOLDERS)
-        for field in ("approver", "approver_role", "evidence_ref")
+        _is_placeholder(item[field], APPROVAL_PLACEHOLDERS) for field in identity_fields
     ):
         add(
             "approval_identity_missing",
-            "approver, role or evidence ref is missing",
+            "requester and response evidence are required"
+            if schema == SCHEMA_V2
+            else "approver, role or evidence ref is missing",
             aid,
         )
 

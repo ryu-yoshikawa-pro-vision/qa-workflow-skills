@@ -13,7 +13,7 @@
 
 ## persisted workflow state record
 
-継続管理するworkflowは、Project Contextの`qa.workflow_state_root`配下で1 `workflow_ref` = 1 artifactにします。下記のrecordを案件全体で共有する一枚のstate fileに集約しません。
+継続管理するworkflowでstateが必要な場合は、許可されたQA rootの`state/<workflow-ref>/`配下に1 `workflow_ref` = 1 artifactで保存します。下記のrecordを案件全体で共有する一枚のstate fileに集約しません。単発作業ではstateを作りません。
 
 ```json
 {
@@ -38,8 +38,6 @@
       }
     ],
     "source_dependencies": [],
-    "resource_conditions": [],
-    "mutable_operation_claims": [],
     "handoffs": [],
     "unresolved": [],
     "last_completed_qa_workflow_artifact": null
@@ -47,9 +45,9 @@
 }
 ```
 
-`artifact_graph.py`が保存するrecordは`workflow_ref` / `schema_version` / caller提供の`state`からなるenvelopeです。汎用helperはenvelopeとworkflow identityを扱いますが、`state`内部のfield schemaは検証しません。`requested_scopes`は工程開始時の要求集合を保持します。context必須処理では`context_request_contracts`がAの元source/range/観測条件、Bの開始時operation input/analysis scope/target batch refsを`start_contract`として固定し、未確定値を後続のcurrent contractで具体化します。既知条件を変える具体化、要求削除/置換/縮小、別workflow/rootの証拠追加は拒否し、古いcontract再送で具体化を巻き戻しません。A試行とB run参照、および開始要求との対応は`context_workflow_state.py`が検証します。最終runtime inputには開始時要求の再読込用`context_workflow_state_root`を独立して渡します。共通workflow runtimeではoptional fieldであり、context必須処理でのみ設定します。このtemplateにないobjective / scope / produced refs等の固定fieldを、現在helperにない契約として追加しません。
+`artifact_graph.py`が保存するrecordは`workflow_ref` / `schema_version` / caller提供の`state`からなるenvelopeです。汎用helperはenvelopeとworkflow identityを扱いますが、`state`内部のfield schemaは検証しません。`requested_scopes`は工程開始時の要求集合を保持します。context必須処理では、開始要求・実run参照・未完了理由の対応を`context_workflow_state.py`が検証します。保存済みowner成果物から復元できる内容をstateへ複製しません。stateが必要な場合でも通常JSONで保存し、state全体の条件付き更新、履歴DB、共通claim、共有resource予約を要求しません。このtemplateにないobjective / scope / produced refs等の固定fieldを、現在helperにない契約として追加しません。
 
-`state_revision`は保存record内のfieldではありません。helperがcreate / read結果のmetadataとして返すexact-content tokenで、local token自体はCAS条件になりません。更新を保存済みとして扱うには、保存先のnative atomic conditional writeへexpected revisionを渡せる必要があります。read後の比較と無条件writeをCAS扱いしません。Project Context全体revisionはprovenanceとして記録できますが、currentnessは利用したstable keyだけを比較します。
+file identity・必要なcontent hashは読戻し対象の特定とcurrentness確認に使い、通常保存の条件付き更新・全履歴・共有書込の保証とは扱いません。同じ正本の担当writerを一つにし、独立作業は別成果物へ分けます。Project Context全体revisionはprovenanceとして記録できますが、currentnessは利用したstable keyだけを比較します。実際の共有資源・外部副作用の保護は担当ownerの実操作契約に従います。
 
 要求されないSkillの行は完了前に「省略」へ変更し、完了したワークフローに「未開始」を残しません（承認された対象外は「省略」と承認参照を併記します。定義は`references/guidance.md`を参照）。
 
@@ -96,21 +94,15 @@
 
 ## workflow state永続化契約
 
-- 複数workflowを扱う場合は、案件コンテキストに定義したfixed workflow state root配下で`workflow_ref`ごとに1 state artifactを保持します。
-- `workflow_ref`は初回作成時にopaque UUIDとして発行し、state artifactのcanonical pathへ決定論的に解決します。
-- state自身のrevisionを保存先のatomic conditional writeへ渡せない場合、更新を保存済みとして扱いません。
-- 同じworkflowのmutable operationはstate更新だけで二重開始を防げません。owner側のatomic pre-start claim / idempotent startがない場合、`qa.workflow_state_root/claims/<workflow_ref + operation_refのcanonical identity digest>.json`へatomic pre-start claimを作成します。claim targetはhelperが導出し、別claim rootをProject Contextへ追加しません。claimを取得できなければ開始をblockします。
-- shared resource reservationは既存の外部reservationを優先します。project-local reservationはatomic create-if-absentとlifecycleを閉じるnative atomic conditional releaseの両方がある場合だけ取得します。どちらかがない保存先では予約を作らず、状態を安全に確認できないreservation recoveryもblockします。rootは既存の`qa.reservation_root`を使います。
+- 必要な継続workflowだけ、許可済み`qa.workflow_state_root`に`workflow_ref`ごとのJSON artifactを保持します。canonical pathは`artifact_graph.py`で解決します。
+- `workflow_ref`は初回作成時にopaque UUIDとして発行します。新しいworkflow stateは`context_workflow_state.py initialize`で作成し、通常更新は同じworkflowの担当writerが行います。
+- state envelopeは`requested_scopes`と、再開に必要な`context_request_contracts`、`context_signal_attempts`、`context_synthesis_run_refs`、`unresolved`、必要な外部handoffの参照を保持できます。開始時の必須scope、実際のA/B要求とrunの対応、保存済みbatch/runの読戻しを最終gateで照合します。最終入力から要求scopeが消えても、開始時の要求と実行結果から未達を検出します。
+- 通常の独立読取・分析・成果物保存にclaimやresource reservationを要求しません。同じ正本の担当writerを一つにし、独立作業は別scopeまたは別成果物へ保存します。外部副作用や実際に共有するresourceの開始だけ、既存ownerのatomic start、idempotency、認可、cleanup契約を使います。必要な安全保証が無い危険な操作は止め、読取や独立作業は続けます。新しいclaim/reservation providerは追加しません。
+- state更新はatomic replace可能な通常JSON操作で、保存後に実体を読み直して確認します。これをCAS・全更新履歴・同時writer保護とは扱いません。外部handoffなど原子性が要件となる操作は、そのownerの既存保証が利用できる場合にだけ開始します。
 
-## 既存SQLite workflow state provider
+Context A/Bの状態には、元の要求source・範囲・条件、取得されたsource版、各batch/run refと必要なcontent hash、実scopeと元要求の対応、状態・失敗理由・再開条件を残します。確定済みの要求やsourceを置き換えず、追加・縮小は実際の変更指示と必要な承認へ結び付けます。各ownerは自身の正本と必要なreadbackを検証し、補助scopeや過去結果を必須scopeの完了に数えません。秘密情報やraw locatorはstateへ保存しません。
 
-PR #14のWCAG formal report provenanceとcontext A/B stateには、既存の`qa.workflow_state_root/workflow-state.sqlite3`を使う`artifact_graph.py`内のPython標準`sqlite3` providerを使用します。providerは既存workflow envelopeの`state`をnative CASと履歴付きで更新し、同じrootに別storeを作りません。これは汎用handoff reservationやclaimの代替ではありません。対応範囲は同一ホストのlocal filesystemだけです。root未設定、network / multi-host filesystem、DB破損、lock / transaction保証不能では処理をblockします。
-
-既存envelopeは変更せず、`state.wcag_evaluations`へevaluation ref/revision、WCAG version/level、scopeと根拠ref、selected sample identity、variation、process membership、source artifact ref/revision、canonical Plan identity、report進行状態を保存します。Context stateは`state.requested_scopes`へ工程開始時の全要求を保持し、`state.context_signal_attempts`へAの元要求identity・各試行/範囲・batch ref/revision・candidate check・状態/再開条件を、`state.context_synthesis_run_refs`へBの開始時input/requested scope、要求identity、run ref/revision、target batch、実scopeと元要求の対応を保存します。通常完了では最終`requested_scopes`・owner verifier証拠・実readbackとの対応を確認します。raw URL、secret、DOM text、scope本文、評価 narrativeは保存しません。state provider revisionはworkflow内のcontext/QA更新とWCAG evaluation revisionの双方と分けてSQLite内で単調管理します。
-
-`context_workflow_state.py initialize`は新規workflow_refのstateのみ初期化します。JSON-only legacy stateの自動移行や上書きは行いません。既存JSON stateにCAS更新を必要とする場合は当該state操作をblockし、通常成果物の保存可否とは分けて扱います。
-
-WCAG runtimeの`close-report`は保存済みcurrent recordとPlan/result集合を照合したclosure candidateを`unresolved`で返します。QA workflowが保存先revisionを条件にCAS更新し、別connectionで再読込してreport完了を確かめた後だけ正式な`ready`を返します。SQLite recordの存在はユーザー承認の証明ではなく、登録は既存owner入力・scope根拠・source refsを確認できるworkflow経路から行います。既存のtest-only `wcag_handoff_cas_provider.py`はproductionでは使用しません。
+正式WCAG評価は`register-wcag-evaluation-plan`、`read-wcag-evaluation-state`、`finalize-wcag-report`で処理し、canonical Plan、evaluation inputs、scope/source refs、criteria、current results、runtime output、closure、報告を許可済み`qa/usability/<scope>/<evaluation-ref>/`へ保存します。Project Contextは有効な場合だけ利用し、無い場合にref/revisionを作りません。WCAG正式報告は通常JSON/Markdownの保存・読戻しで検証し、SQLite履歴や二段階CASを要求しません。browser observation handoff自体には別の既存owner安全契約が適用されます。
 
 ## runtime状態（runtime dispatch時だけ表示）
 

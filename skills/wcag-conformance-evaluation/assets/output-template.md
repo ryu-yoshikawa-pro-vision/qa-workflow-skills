@@ -104,8 +104,8 @@
 
 ## Handoffs, freshness, cleanup, and unresolved blockers
 
-| Handoff / operation | Origin revision | Expected / returned evidence | CAS / reservation / cleanup | Resume status |
-| ------------------- | --------------- | ---------------------------- | --------------------------- | ------------- |
+| Handoff / operation | Origin revision | Expected / returned evidence | Owner start/release / cleanup | Resume status |
+| ------------------- | --------------- | ---------------------------- | ----------------------------- | ------------- |
 
 ## Accessible output closure
 

@@ -2861,7 +2861,7 @@ def render_machine_owned_report(data: dict[str, Any]) -> dict[str, Any]:
                     "Handoff / operation",
                     "Origin revision",
                     "Expected / returned evidence",
-                    "CAS / reservation / cleanup",
+                    "Owner start/release / cleanup",
                     "Resume status",
                 ],
                 data["handoffs"],

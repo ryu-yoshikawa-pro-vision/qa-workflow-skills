@@ -400,7 +400,7 @@ def arch_subjects(result: dict, code: str) -> list[str]:
 
 
 # ======================================================================
-# owner verifier 用の証拠（stored_content / readback / expected_revision / current_source_refs）
+# owner verifier 用の証拠（stored_content / file readback / v1 approval revision）
 # ======================================================================
 
 
@@ -409,7 +409,6 @@ def owner_evidence(
     *,
     approvals=None,
     stored: str | None = None,
-    readback_rev: str = REV,
     expected: str = REV,
 ) -> dict:
     text = stored if stored is not None else canon(packet)
@@ -429,7 +428,6 @@ def owner_evidence(
             "owner": OWNER,
             "scope": packet["scope"],
             "artifact_ref": packet["artifact_ref"],
-            "revision": readback_rev,
             "content_hash": sha(text),
         },
         "expected_revision": expected,
@@ -453,7 +451,7 @@ def ta_verified(packet: dict) -> dict:
 
 
 class WorkflowExclusionNegatives(unittest.TestCase):
-    """qa-workflow: 対象外（excluded_by_approval）は承認の照合手段が無い間、確定しない。"""
+    """qa-workflow: 旧approval_ref単独では現在のscope変更を確定しない。"""
 
     def test_dummy_plausible_approval_refs_never_complete(self) -> None:
         # 期待結果: どの承認参照（形式が一見正しいもの含む）でも excluded_scopes は空、
@@ -471,12 +469,12 @@ class WorkflowExclusionNegatives(unittest.TestCase):
             with self.subTest(ref=ref):
                 scopes = [
                     ta_verified(approved_packet()),
-                    wf_scope(UNREG, "unregistered-target"),
+                    wf_scope(TM, "unregistered-target"),
                 ]
                 result = wf_run(
                     [
                         wf_required(TA, ART),
-                        wf_excluded(UNREG, "unregistered-target", ref),
+                        wf_excluded(TM, "unregistered-target", ref),
                     ],
                     scopes,
                 )
@@ -484,7 +482,7 @@ class WorkflowExclusionNegatives(unittest.TestCase):
                 self.assertFalse(payload["can_complete"], result)
                 self.assertEqual(payload["excluded_scopes"], [], result)
                 self.assertEqual(
-                    payload["unverified_exclusions"][0]["skill"], UNREG, result
+                    payload["unverified_exclusions"][0]["skill"], TM, result
                 )
                 self.assertEqual(
                     payload["unverified_exclusions"][0]["reason"],
@@ -545,7 +543,7 @@ class WorkflowExclusionNegatives(unittest.TestCase):
                 self.assertTrue(result["payload"]["unverified_exclusions"], result)
 
     def test_missing_or_empty_ref_is_missing_reason(self) -> None:
-        # 期待結果: 欠落・空文字は approval_ref_missing（完了不可）。
+        # 期待結果: 変更記録のない欠落・空欄は scope_change_missing（完了不可）。
         for ref in (MISSING, "", "   "):
             with self.subTest(ref=repr(ref)):
                 result = wf_run(
@@ -555,7 +553,7 @@ class WorkflowExclusionNegatives(unittest.TestCase):
                 self.assertFalse(result["payload"]["can_complete"], result)
                 self.assertEqual(
                     result["payload"]["unverified_exclusions"][0]["reason"],
-                    "approval_ref_missing",
+                    "scope_change_missing",
                     result,
                 )
 
@@ -576,12 +574,12 @@ class WorkflowExclusionNegatives(unittest.TestCase):
     def test_exclusion_without_workflow_scope_is_missing_required(self) -> None:
         # 期待結果: 対象外宣言のscopeが workflow_scopes に無い場合、required_scope_missing で完了しない。
         result = wf_run(
-            [wf_required(TA, ART), wf_excluded(UNREG, "not-in-scopes", "APR-001")],
+            [wf_required(TA, ART), wf_excluded(TM, "not-in-scopes", "APR-001")],
             [ta_verified(approved_packet())],
         )
         self.assertFalse(result["payload"]["can_complete"], result)
         self.assertIn(
-            {"skill": UNREG, "target": "not-in-scopes", "execution_range": "plan"},
+            {"skill": TM, "target": "not-in-scopes", "execution_range": "plan"},
             result["payload"]["missing_requested_scopes"],
         )
         self.assertIn("required_scope_missing", issue_types(result))

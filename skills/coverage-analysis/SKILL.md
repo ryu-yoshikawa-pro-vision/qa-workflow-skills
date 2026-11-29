@@ -1,6 +1,6 @@
 ---
 name: coverage-analysis
-description: 現在有効な仕様根拠、プロダクトリスク、テスト要求、テスト条件、カバレッジ項目、テストケースの追跡関係と意味上のカバレッジを分析し、各層が下流成果物または明示した扱いへ閉じているか、未カバー・不正な扱い・孤立・重複・根拠不足がないか確認するSkill。テスト設計全体の抜け・過剰・閉鎖性を確認するときに使用する。
+description: 既存の仕様根拠・Risk・Test Requirement・Test Condition・Coverage Item・Test Caseの追跡と意味coverageをread-onlyで監査し、未カバー・孤立・重複・根拠不足や閉鎖性を確認するときに使用する。Coverage Criteria/Itemや条件の新規作成・拡張はtest-condition-designへ渡す。仕様から全ケース設計・レビューまでの一連workflow実行を求められた場合はqa-workflowから始め、このSkillを直接起動しない。
 ---
 
 # カバレッジ分析
@@ -25,7 +25,7 @@ description: 現在有効な仕様根拠、プロダクトリスク、テスト�
 
 `current`だけを有効な証拠として扱い、`stale` / `legacy` / `deleted` / `unknown`は未閉鎖または要再検証へ分類します。件数、リンク数、`can_complete`だけで閉鎖済みと判定せず、semantic coverage itemと期待根拠が揃わない場合は完全カバレッジへ昇格しません。
 
-`can_complete`は、提供されたanalysis scopeと関連するcoverage入力がこの局所runtimeの検証を通過したことを示します。正式設計の保存・承認済みcurrent artifactの存在を単独で証明する契約ではありません。`formal_design_summaries[]`はitem×共通condition候補の別分母を検証し、`formal_design_metrics[]`として返します。summaryの自己申告値だけでは完了にせず、`test-condition-design`の`formal_design_record`を受け取り、design ref／revision、source currentness、候補母集団、全pair判断、Authority参照、履歴からcoverageを再計算します。recordがない、履歴／pair母集団が不完全、集計値とrecordが異なる場合は完了しません。この局所検証は保存済みMachine Entity、承認、CAS、readbackの証明ではありません。これらのprovider証拠が必要な受入は共通runtimeの登録済みartifact契約を使います。この候補表をAuthority／Risk／TR／TCN／CI／TCのnode・edgeへ混ぜません。0 denominator、不完全なitem/condition discovery、stale dependency、unconfirmed／blocked pairはcompleteにしません。正式設計summaryを渡さない既存のCI coverage経路は従来どおり分析します。
+`can_complete`は、提供されたanalysis scopeと関連するcoverage入力がこの局所runtimeの検証を通過したことを示します。正式設計の保存・承認済みcurrent artifactの存在を単独で証明する契約ではありません。`formal_design_summaries[]`はitem×共通condition候補の別分母を検証し、`formal_design_metrics[]`として返します。summaryの自己申告値だけでは完了にせず、`test-condition-design`の`formal_design_record`を受け取り、design ref／revision、source currentness、候補母集団、全pair判断、Authority参照、履歴からcoverageを再計算します。recordがない、履歴／pair母集団が不完全、集計値とrecordが異なる場合は完了しません。この局所検証だけでは保存済みMachine Entityや承認を証明せず、readback取得元・保存先の真正性も確立しません。workflow完了時にowner evidenceが必要な場合は、`qa-workflow`の共通runtimeと担当owner verifierが既存契約に従って入力との整合性を確認します。provider認証やCASを通常保存へ追加する意味ではありません。この候補表をAuthority／Risk／TR／TCN／CI／TCのnode・edgeへ混ぜません。0 denominator、不完全なitem/condition discovery、stale dependency、unconfirmed／blocked pairはcompleteにしません。正式設計summaryを渡さない既存のCI coverage経路は従来どおり分析します。
 
 ### 最終runtime evidence gate
 

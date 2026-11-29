@@ -228,9 +228,7 @@ APPROVAL_RECORD_KEYS = frozenset(
 HISTORY_KEYS = frozenset({"revision", "replaces_revision", "reason", "scope"})
 MONITORING_KEYS = frozenset({"snapshot_ref", "measured_at", "counts"})
 MONITORING_COUNT_KEYS = frozenset(COUNT_KEYS)
-VALIDATE_READBACK_KEYS = frozenset(
-    {"owner", "scope", "artifact_ref", "revision", "content_hash"}
-)
+VALIDATE_READBACK_KEYS = frozenset({"owner", "scope", "artifact_ref", "content_hash"})
 
 
 class ContractError(ValueError):
@@ -913,18 +911,13 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
 def validate_readback(request: dict[str, Any]) -> dict[str, Any]:
     _request(
         request,
-        {"operation", "candidate_artifact", "readback", "expected_revision"},
+        {"operation", "candidate_artifact", "readback"},
         "validate_readback",
     )
     packet = request["candidate_artifact"]
     parsed = _parse(packet)
-    if request["expected_revision"] is None:
-        raise ContractError(
-            "expected_revision_required", "expected_revision must be supplied"
-        )
-    expected_revision = _text(request["expected_revision"], "expected_revision")
     readback = _mapping(request["readback"], "readback", VALIDATE_READBACK_KEYS)
-    for field in ("owner", "scope", "artifact_ref", "revision"):
+    for field in ("owner", "scope", "artifact_ref"):
         _text(readback[field], f"readback.{field}")
     if not isinstance(readback["content_hash"], str) or not HEX_SHA256.fullmatch(
         readback["content_hash"]
@@ -940,7 +933,7 @@ def validate_readback(request: dict[str, Any]) -> dict[str, Any]:
     ):
         raise ContractError(
             "readback_identity_mismatch",
-            "provider readback owner, scope, or artifact ref does not match",
+            "readback owner, scope, or artifact ref does not match",
         )
     storage_hash = storage_content_sha256(packet)
     issues: list[dict[str, Any]] = []
@@ -949,16 +942,6 @@ def validate_readback(request: dict[str, Any]) -> dict[str, Any]:
             _issue(
                 "readback_hash_mismatch",
                 "saved content hash does not match the canonical stored packet",
-            )
-        )
-    if (
-        readback["revision"] != artifact["revision"]
-        or readback["revision"] != expected_revision
-    ):
-        issues.append(
-            _issue(
-                "readback_revision_mismatch",
-                "provider readback revision differs from the packet or expected revision",
             )
         )
     matches = not issues
@@ -971,7 +954,7 @@ def validate_readback(request: dict[str, Any]) -> dict[str, Any]:
         storage_content_sha256=storage_hash,
         storage_content_encoding=STORAGE_CONTENT_ENCODING,
         readback={field: readback[field] for field in sorted(VALIDATE_READBACK_KEYS)},
-        provider_authenticity=NOT_ESTABLISHED,
+        readback_authenticity=NOT_ESTABLISHED,
     )
 
 

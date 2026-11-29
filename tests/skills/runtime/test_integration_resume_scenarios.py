@@ -190,15 +190,18 @@ def packet_owner(store: Store, skill: str) -> tuple[str, dict]:
     # TA の packet は revision を持たないため、保存時の revision ラベルを固定値にする。
     revision = "ta-r1" if skill == TA else str(packet["revision"])
     store.save(ref, text, owner=skill, scope=packet["scope"], revision=revision)
+    readback = store.readback(ref)
+    readback.pop("revision")
     evidence: dict[str, Any] = {
         "stored_content": text,
-        "readback": store.readback(ref),
-        "expected_revision": revision,
+        "readback": readback,
         "current_source_refs": [
             {key: row[key] for key in REF_KEYS} for row in packet[sources_key]
         ],
     }
     if skill == TA:
+        # v1 architectureの旧承認束縛はartifact revisionを引き続き検証する。
+        evidence["expected_revision"] = revision
         evidence["approval_evidence"] = [
             {
                 "approval_id": approval_id,
@@ -461,10 +464,6 @@ def materialize_request(kind: str) -> dict:
         "scope": "project:shop",
         "feature_inventory": inventory,
         "source_refs": sources,
-        "expected_revision": None,
-        "current_revision": None,
-        "approval_ref": None,
-        "required_permission": "owner_artifact_write",
         "previous_artifact": None,
         "retirements": [],
     }
@@ -527,10 +526,10 @@ def candidate_owner(store: Store, kind: str) -> tuple[str, dict]:
         ref, text, owner=kind, scope=artifact["scope"], revision=f"sha256:{sha(text)}"
     )
     readback = store.readback(ref)
+    readback.pop("revision")
     evidence = {
         "stored_content": text,
         "readback": readback,
-        "expected_revision": readback["revision"],
         "current_source_refs": request["source_refs"],
     }
     return ref, evidence
@@ -575,8 +574,8 @@ def selection_owner(store: Store) -> tuple[str, dict]:
     packet = selection_packet()
     text = canonical(packet)
     ref = packet["selection_ref"]
-    readback = {"revision": "git:" + "a" * 40, "content_hash": sha(text)}
-    store.save(ref, text, owner=E2E, scope="checkout", revision=readback["revision"])
+    readback = {"owner": E2E, "artifact_ref": ref, "content_hash": sha(text)}
+    store.save(ref, text, owner=E2E, scope="checkout", revision=str(packet["revision"]))
     evidence = {
         "stored_content": text,
         "readback": readback,
@@ -1152,17 +1151,17 @@ class OwnerCompletionScenarios(unittest.TestCase):
         markdown = save(METADATA, value, first)
         self.assertEqual(resume(markdown), resume(markdown))
 
-    def test_r5_only_the_changed_owner_scope_is_reverified(self) -> None:
-        # 期待: TM の expected_revision を古い値にした回では TM だけが unverified。RA・TA は
-        # verified のまま、verified_artifact は初回と同一。TM を現行 revision に戻すと TM だけが
+    def test_r5_only_the_owner_with_stale_readback_is_unverified(self) -> None:
+        # 期待: TMのreadback hashが本文と異なる回ではTMだけがunverified。RA・TAは
+        # verifiedのまま、verified_artifactは初回と同一。TMのreadback hashを復元するとTMだけが
         # 再び verified になり、RA・TA の記録は初回と変わらない。
         bundle = OwnerBundle()
         _, first = run_owner_workflow(bundle, PACKET_OWNERS)
         first_rows = verified_rows(first)
         stale_scopes = bundle.scopes(PACKET_OWNERS)
-        stale_scopes[2]["normalized_input"]["owner_verification"][
-            "expected_revision"
-        ] = "tm-stale-rev"
+        stale_scopes[2]["normalized_input"]["owner_verification"]["readback"][
+            "content_hash"
+        ] = "0" * 64
         _, stale = run_workflow(METADATA, stale_scopes, bundle.requested(PACKET_OWNERS))
         self.assertFalse(completed(stale), stale)
         self.assertEqual(set(unverified(stale)), {TM})
@@ -1384,34 +1383,43 @@ class OwnerResumeNegativeScenarios(unittest.TestCase):
         self.assert_resume_rejected(self.saved_tamper(target_mismatch, refresh=True))
 
     def test_x5_unregistered_skill_record_is_rejected(self) -> None:
-        # 期待: owner verifier 未登録の Skill（defect-management）は完了せず、null 状態の記録も拒否。
+        # defect-managementは意味評価対象。generic owner verifier不在だけでは停止せず、
+        # semantic projectionへ残す。未登録Skillをmachine ownerとして偽記録するのは拒否する。
         scopes = self.bundle.scopes(PACKET_OWNERS)
         scopes.append(owner_scope("defect-management", "defect:1", {"verified": True}))
-        _, result = run_workflow(
+        requested = self.bundle.requested(PACKET_OWNERS) + [
+            required("defect-management", "defect:1")
+        ]
+        value, result = run_workflow(
             METADATA,
             scopes,
-            self.bundle.requested(PACKET_OWNERS)
-            + [required("defect-management", "defect:1")],
+            requested,
         )
-        self.assertFalse(completed(result), result)
-        self.assertIn("defect-management", unverified(result))
+        self.assertTrue(completed(result), result)
+        self.assertNotIn("defect-management", unverified(result))
+        self.assertIn(
+            {
+                "skill": "defect-management",
+                "target": "defect:1",
+                "execution_range": "plan",
+            },
+            result["payload"]["semantic_scopes"],
+        )
+        saved = save(METADATA, value, result)
+        self.assertTrue(resume(saved)["valid"])
 
-        def unregistered(source, envelope):
-            source["input"]["workflow_scopes"].append(
-                {
-                    "skill": "defect-management",
-                    "target": "defect:1",
-                    "execution_range": "plan",
-                    "input_mode": "artifact",
-                    "normalized_input": {},
-                    "current_structure_state": None,
-                }
-            )
-            source["input"]["requested_scopes"].append(
-                required("defect-management", "defect:1")
-            )
-
-        self.assert_resume_rejected(self.saved_tamper(unregistered))
+        source = {"metadata": copy.deepcopy(METADATA), "input": copy.deepcopy(value)}
+        envelope = copy.deepcopy(result)
+        envelope["payload"]["verified_owner_scopes"].append(
+            {
+                "skill": "defect-management",
+                "target": "defect:1",
+                "execution_range": "plan",
+                "verified_artifact": {"artifact_ref": "defect:1"},
+            }
+        )
+        _refresh_identity(source, envelope, "workflow-runtime-v2")
+        self.assert_resume_rejected(render(source, envelope))
 
     def test_x6_other_workflow_is_rejected(self) -> None:
         # 期待: 別 workflow_ref の状態に対して、この保存 markdown は再開できない。
@@ -1506,39 +1514,36 @@ class OwnerResumeNegativeScenarios(unittest.TestCase):
     def test_x11_stale_readback_after_revision_change_is_not_accepted_as_current(
         self,
     ) -> None:
-        # 期待: 保存後に候補の内容が改版され、新しい本文と現行 readback（新 revision）が得られた場合、
-        # 古い expected_revision との組合せは完了しない（readback revision 不一致）。
-        # 一方、古い本文・古い読戻し・古い expected_revision の自己整合した組は受理される。これは
-        # 呼出し側が現行 readback を取り直す既知の制約の範囲であり、runtime 単独では検出できない。
+        # 通常保存のreadback identity/hashが新しい本文と一致しなければ拒否する。
+        # 実filesystemの選択・読み戻し自体は呼出し側の責務であり、ここでは契約境界を検証する。
         bundle = OwnerBundle()
         ref, old = bundle.item(TIA)
-        old_revision = old["expected_revision"]
         request = materialize_request(TIA)
         request["candidates"][0]["name"] = "order-api-revised"
         newer = run_json(ITEM_SCRIPT, request)
         self.assertTrue(newer.get("valid"), newer)
         newer_text = canonical(newer["candidate"])
-        bundle.store.save(
-            ref,
-            newer_text,
-            owner=TIA,
-            scope=newer["candidate"]["scope"],
-            revision=f"sha256:{sha(newer_text)}",
-        )
-        current = bundle.store.readback(ref)
-        self.assertNotEqual(current["revision"], old_revision)
-        mixed = {**old, "stored_content": newer_text, "readback": current}
+        current_readback = {
+            "owner": TIA,
+            "scope": newer["candidate"]["scope"],
+            "artifact_ref": ref,
+            "content_hash": sha(newer_text),
+        }
+        mixed = {
+            **old,
+            "stored_content": newer_text,
+            "readback": copy.deepcopy(old["readback"]),
+        }
         _, result = run_workflow(
             METADATA, [owner_scope(TIA, ref, mixed)], [required(TIA, ref)]
         )
         self.assertFalse(completed(result), result)
         self.assertIn(TIA, unverified(result))
-        # 限界の記録: 古い本文・古い読戻し・古い expected_revision の組は自己整合しているため受理される。
+        fresh = {**old, "stored_content": newer_text, "readback": current_readback}
         _, self_consistent = run_workflow(
-            METADATA, [owner_scope(TIA, ref, old)], [required(TIA, ref)]
+            METADATA, [owner_scope(TIA, ref, fresh)], [required(TIA, ref)]
         )
         self.assertTrue(completed(self_consistent), self_consistent)
-        self.assertEqual(old_revision, old["expected_revision"])
 
     def test_x12_failed_resume_does_not_break_the_baseline(self) -> None:
         # 期待: 改ざんした再開が拒否されても、正常な baseline の再開結果と保存 markdown は変わらない。

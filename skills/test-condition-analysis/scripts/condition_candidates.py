@@ -9,21 +9,19 @@ from typing import Any
 
 from candidate_support import (
     EVENT_ID,
-    STORAGE_CONTENT_ENCODING,
     ContractError,
     active_source_refs,
+    artifact_content_sha256,
     canonical_bytes,
     derive_currentness,
     feature_inventory,
     fingerprint,
     identification_coverage,
     make_result,
-    operation_claim_details,
     source_identity,
     source_key,
     source_ref,
     source_refs,
-    storage_content_sha256,
     strict_loads,
     string_list,
     text,
@@ -452,29 +450,6 @@ def validate_artifact(value: Any) -> dict[str, Any]:
     return value
 
 
-def _check_revision_gate(
-    request: dict[str, Any], previous: dict[str, Any] | None
-) -> str | None:
-    expected = request.get("expected_revision")
-    current = request.get("current_revision")
-    if expected is not None:
-        expected = text(expected, "expected_revision")
-    if current is not None:
-        current = text(current, "current_revision")
-    if expected != current:
-        return "cas_conflict"
-    if previous is None:
-        return "current_artifact_missing" if current is not None else None
-    validate_artifact(previous)
-    if (
-        current is None
-        or previous["scope"] != request.get("scope")
-        or previous["artifact_ref"] != request.get("artifact_ref")
-    ):
-        return "previous_artifact_identity_mismatch"
-    return None
-
-
 def materialize(request: dict[str, Any]) -> dict[str, Any]:
     required = {
         "operation",
@@ -482,24 +457,18 @@ def materialize(request: dict[str, Any]) -> dict[str, Any]:
         "artifact_ref",
         "feature_inventory",
         "source_refs",
-        "expected_revision",
-        "current_revision",
-        "approval_ref",
-        "required_permission",
         "previous_artifact",
         "candidates",
         "retirements",
     }
-    if set(request) != required or request.get("operation") != "materialize":
-        raise ContractError(
-            "request_schema", "materialize request fields do not match v1"
-        )
+    if (
+        not required <= set(request)
+        or set(request) != required
+        or request.get("operation") != "materialize"
+    ):
+        raise ContractError("request_schema", "materialize request fields do not match")
     scope = text(request["scope"], "scope")
     artifact_ref = text(request["artifact_ref"], "artifact_ref")
-    required_permission = text(request["required_permission"], "required_permission")
-    approval_ref = request["approval_ref"]
-    if approval_ref is not None:
-        approval_ref = text(approval_ref, "approval_ref")
     inventory = feature_inventory(request["feature_inventory"])
     if inventory["project_ref"] != scope:
         raise ContractError(
@@ -516,20 +485,6 @@ def materialize(request: dict[str, Any]) -> dict[str, Any]:
     if previous is not None and not isinstance(previous, dict):
         raise ContractError(
             "previous_artifact_invalid", "previous_artifact must be an object or null"
-        )
-    conflict = _check_revision_gate(request, previous)
-    if conflict:
-        return make_result(
-            "blocked",
-            valid=False,
-            issues=[
-                _issue(
-                    conflict,
-                    "storage revision precondition does not match current state",
-                )
-            ],
-            candidate=None,
-            write_precondition=None,
         )
     if previous is not None and previous["artifact_ref"] != artifact_ref:
         raise ContractError(
@@ -863,7 +818,9 @@ def materialize(request: dict[str, Any]) -> dict[str, Any]:
         "source_boundary_complete": inventory["source_boundary_complete"],
         "source_refs": all_sources,
         "active_source_refs": current_sources,
-        "previous_artifact_revision": request["current_revision"],
+        "previous_artifact_revision": (
+            previous["content_fingerprint"] if previous is not None else None
+        ),
         "conditions": sorted(conditions.values(), key=lambda row: row["condition_id"]),
         "id_history": sorted(
             previous_ids | set(conditions) | {event["condition_id"] for event in events}
@@ -998,7 +955,6 @@ def materialize(request: dict[str, Any]) -> dict[str, Any]:
             blocked_condition_ids=blocked,
             unknown_feature_ids=unknown_feature_ids,
             recheck_condition_ids=recheck_condition_ids,
-            write_precondition={"performed": False, "provider_selected": False},
         )
     return make_result(
         status,
@@ -1014,33 +970,6 @@ def materialize(request: dict[str, Any]) -> dict[str, Any]:
         blocked_condition_ids=blocked,
         unknown_feature_ids=unknown_feature_ids,
         recheck_condition_ids=recheck_condition_ids,
-        write_precondition={
-            "performed": False,
-            "owner": OWNER,
-            "scope": scope,
-            "artifact_ref": artifact_ref,
-            "operation_kind": "owner_artifact_create_or_update",
-            "source_revisions": current_sources,
-            "expected_revision": request["expected_revision"],
-            "approval_ref": approval_ref,
-            "required_permission": required_permission,
-            "resume_owner": OWNER,
-            "requires_provider_native_cas": True,
-            "requires_independent_readback": True,
-            "storage_content_encoding": STORAGE_CONTENT_ENCODING,
-            "storage_content_sha256": storage_content_sha256(candidate),
-            "provider_selected": False,
-            "approval_state": "not_resolved_by_candidate_helper",
-            "operation_claim_details": operation_claim_details(
-                owner=OWNER,
-                scope=scope,
-                artifact_ref=artifact_ref,
-                source_refs_value=current_sources,
-                expected_revision=request["expected_revision"],
-                approval_ref=approval_ref,
-                permission_scope=required_permission,
-            ),
-        },
     )
 
 
@@ -1052,79 +981,42 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
         raise ContractError("request_schema", "validate request fields do not match v1")
     artifact = validate_artifact(request["artifact"])
     return make_result(
-        "valid_unpersisted_candidate_model",
+        "valid_candidate_model",
         valid=True,
         issues=[],
         artifact_ref=artifact["artifact_ref"],
         scope=artifact["scope"],
-        candidate_revision=artifact["content_fingerprint"],
-        provider_readback="not_verified_by_this_validator",
+        content_fingerprint=artifact["content_fingerprint"],
     )
 
 
-def validate_readback(request: dict[str, Any]) -> dict[str, Any]:
-    required = {"operation", "candidate_artifact", "readback"}
+def validate_saved_artifact(request: dict[str, Any]) -> dict[str, Any]:
     if (
-        not required.issubset(request)
-        or set(request) - required - {"expected_revision"}
-        or request.get("operation") != "validate_readback"
+        set(request) != {"operation", "candidate_artifact", "saved_artifact"}
+        or request.get("operation") != "validate_saved_artifact"
     ):
         raise ContractError(
-            "request_schema", "validate_readback request fields do not match v1"
+            "request_schema", "saved artifact validation fields do not match"
         )
-    expected_revision = request.get("expected_revision")
-    if expected_revision is not None:
-        expected_revision = text(expected_revision, "expected_revision")
-    artifact = validate_artifact(request["candidate_artifact"])
-    readback = request["readback"]
-    fields = {"owner", "scope", "artifact_ref", "revision", "content_hash"}
-    if not isinstance(readback, dict) or set(readback) != fields:
-        raise ContractError(
-            "readback_schema", "provider readback fields do not match A contract"
-        )
-    normalized = {field: text(readback[field], f"readback.{field}") for field in fields}
-    if (
-        normalized["owner"] != OWNER
-        or normalized["scope"] != artifact["scope"]
-        or normalized["artifact_ref"] != artifact["artifact_ref"]
-    ):
-        raise ContractError(
-            "readback_identity_mismatch",
-            "provider readback owner, scope, or artifact ref does not match",
-        )
-    if not re.fullmatch(r"[0-9a-f]{64}", normalized["content_hash"]):
-        raise ContractError(
-            "readback_hash_invalid", "provider content_hash must be SHA-256 hex"
-        )
-    # content_hash is the provider's hash of the stored bytes (the complete
-    # canonical artifact), not the candidate fingerprint or the provider revision.
-    storage_hash = storage_content_sha256(artifact)
-    issues = []
-    if normalized["content_hash"] != storage_hash:
-        issues.append(
+    candidate = validate_artifact(request["candidate_artifact"])
+    saved = validate_artifact(request["saved_artifact"])
+    matches = canonical_bytes(candidate) == canonical_bytes(saved)
+    issues = (
+        []
+        if matches
+        else [
             _issue(
-                "readback_hash_mismatch",
-                "saved content hash does not match the canonical stored artifact",
+                "saved_artifact_mismatch",
+                "saved JSON differs from the validated candidate",
             )
-        )
-    if expected_revision is not None and normalized["revision"] != expected_revision:
-        issues.append(
-            _issue(
-                "readback_revision_mismatch",
-                "provider readback revision differs from the expected saved revision",
-            )
-        )
-    matches = not issues
+        ]
+    )
     return make_result(
-        "readback_matches" if matches else "blocked",
+        "saved_artifact_matches" if matches else "blocked",
         valid=matches,
         issues=issues,
-        candidate_fingerprint=artifact["content_fingerprint"],
-        storage_content_sha256=storage_hash,
-        storage_content_encoding=STORAGE_CONTENT_ENCODING,
-        readback={**normalized, "revision_is_provider_owned": True},
-        provider_authenticity="not_established_by_this_validator",
-        provider_cas="not_established_by_this_validator",
+        content_fingerprint=candidate["content_fingerprint"],
+        content_sha256=artifact_content_sha256(saved),
     )
 
 
@@ -1743,8 +1635,8 @@ def run(request: Any) -> dict[str, Any]:
         return materialize(request)
     if operation == "validate":
         return validate(request)
-    if operation == "validate_readback":
-        return validate_readback(request)
+    if operation == "validate_saved_artifact":
+        return validate_saved_artifact(request)
     if operation == "impact":
         return impact(request)
     if operation == "crosscheck":

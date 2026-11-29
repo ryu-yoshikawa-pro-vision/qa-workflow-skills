@@ -1,6 +1,6 @@
 ---
 name: test-architecture-design
-description: QA要求・製品構成・重要品質特性に対し、テストレベル／タイプ・方式・環境・データと検証分担を全体設計する。「テスト方式・レベル割当・検証分担・環境・データの設計や再評価」を求められたら、自分で設計する前に必ずこのSkillを読み込む。Product Risk採点や個別TCN／CI／TCの設計には使用しない。
+description: QA要求・製品構成・重要品質特性に対し、テストレベル／タイプ、全体方式、環境・データ、検証分担を設計するときに使用する。system test等の既定levelと明示されたcomponent test例外の優先関係・更新も扱い、全体level/approachを決める依頼では必ず起動する。Product Riskから個別のBoundary/Domain/CRUD/Random/Metamorphic/Syntax-Based Testing技法を選ぶ判断はtest-analysisへ渡す。Product Risk採点や個別TCN／CI／TCの設計には使用しない。
 ---
 
 # テストアーキテクチャ設計
@@ -10,10 +10,10 @@ description: QA要求・製品構成・重要品質特性に対し、テスト�
 1. 実行前に`references/guidance.md`と`references/data-contract.md`を読み、割当優先順位、source currentness、承認、局所影響の規則に従います。
 2. 本Skillが所有するのはQA全体の対象アイテム／品質特性／リスクに対するテストレベル・タイプ・方式・環境・データ・検証分担です。Product Riskの正本は`test-analysis`、E2E自動化価値は`e2e-test-selection`、Playwright実装可能性は`e2e-test-inspection`、具体的なTCN／CI／TCは各既存設計Skillです。
 3. 入力のowner・artifact/source ref・revision・scope・currentnessを記録します。開発feature／test item／condition候補が未提供でも、currentな既存仕様や既存QA要求からできる範囲を扱い、他ownerのIDやschemaを推測して作りません。
-4. テストレベルの優先順位は、案件／利用者の明示指定、承認済みarchitecture割当、いずれもなければ`test-analysis`の既定system testです。矛盾は解決元に戻し、複数レベルを一つへ丸めません。
+4. テストレベルは明示指定、承認済みarchitecture、確認済みの根拠に基づくQA専門判断、`test-analysis`既定値の順に選びます。明示指定と承認済み割当の競合は解決元に戻し、複数レベルを一つへ丸めません。単なる既定値との差だけで承認を求めません。
 5. 環境・データ・ツール・測定方法が未確定なら対象scopeをblockedまたは未確定にします。実行可能・自動化済みと推測しません。
 6. Riskや既存の正式設計を更新せず、割当変更が及ぶRisk・TR／TCN／CI／TC・実行準備だけを要再確認としてhandoffします。無関係なcurrent成果物を保持します。
-7. 承認前のarchitecture案を下流の確定入力として使いません。保存・承認providerが未接続なら草案のまま扱います。
+7. 承認前のarchitecture案を下流の確定入力として使いません。通常保存と内容承認を分け、組織決裁・リスク受容・操作認可が必要な場合だけ該当する権限者の判断を確認します。
 8. 既存TCからの直接実行、計画だけの開始、QA要求・報告の途中開始を妨げません。E2E選定・Regression Run・workflow stateを二重管理しません。
 9. 最終出力前に入力・割当・依存影響・未解決事項を`references/guidance.md`の品質ゲートで確認します。意味判断が必要な不一致は推測補完しません。
 
@@ -27,7 +27,7 @@ description: QA要求・製品構成・重要品質特性に対し、テスト�
 
 `assets/output-template.md`の形式を使います。割当IDはartifact系列内で安定させ、ref・revision・scopeと合わせます。環境準備や保存先が未接続の状態を成功としません。
 
-保存する正本は`references/data-contract.md`の canonical JSON packet です。`scripts/architecture_runtime.py`の`validate`・`validate_readback`・`impact`・`completion_check`で検証し（完了には各QA要求と決定済みlevelの確定割当が必要で、未承認案だけでは完了しません）、Markdown表は`assets/output-template.md`の形式でpacketから描画します。承認の本人性・保存先の真正性は、このscriptでは確立せず、呼出し側の証拠の束縛と内部整合だけを検査します。
+人間向け設計だけなら通常Markdownを正本にします。既存機械処理・下流集計が必要な場合は`references/data-contract.md`の`test-architecture-v2` JSONを使い、既存v1 JSONは旧契約で読みます。v2は`scripts/architecture_runtime.py`の`validate`・`validate_readback`・`impact`・`completion_check`で検証します。完了には各QA要求と決定済みlevelの確定割当が必要で、未承認案だけでは完了しません。通常保存のためのprovider revisionや保存承認は要求しません。validatorは渡された承認証拠の対象・内容との束縛を検査しますが、承認者本人性や証拠の真正性は確立しません。
 
 ## 次の担当
 

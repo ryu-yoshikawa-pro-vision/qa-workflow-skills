@@ -46,7 +46,7 @@ def result_fingerprint(result: dict) -> str:
     return qa_runtime_contract.runtime_unit_row(result)["result_fingerprint"]
 
 
-def stable_fingerprint(value: dict) -> str:
+def stable_fingerprint(value) -> str:
     encoded = json.dumps(
         value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
@@ -315,6 +315,99 @@ def close_report_args(
     }
 
 
+def saved_formal_report(close_args: dict) -> tuple[dict, dict]:
+    plan = close_args["canonical_criterion_plan"]
+    rows = close_args["sample_results"]
+    evaluation_ref = plan["evaluation_ref"]
+    evaluation_revision = plan["evaluation_revision"]
+    result_fields = (
+        "sample_result_ref",
+        "criterion_evaluation_ref",
+        "evaluation_ref",
+        "evaluation_revision",
+        "sample_ref",
+        "variation_ref",
+        "process_ref",
+        "requirement_ref",
+        "result",
+        "freshness_status",
+    )
+    summary_rows = [
+        {key: row.get(key) for key in result_fields}
+        for row in sorted(rows, key=lambda item: item["criterion_evaluation_ref"])
+    ]
+    results_fingerprint = stable_fingerprint(summary_rows)
+    canonical_plan_fingerprint = stable_fingerprint(plan)
+    closure_inputs = {
+        key: value
+        for key, value in close_args.items()
+        if key not in {"canonical_criterion_plan", "sample_results"}
+    }
+    body = request("A")
+    body["input"] = {"operation": "close-report", "arguments": close_args}
+    runtime_result = invoke(body)
+    closure = runtime_result["payload"]["result"]
+    runtime_result_fingerprint = stable_fingerprint(runtime_result)
+    report_fingerprint = stable_fingerprint(
+        {
+            "evaluation_ref": evaluation_ref,
+            "evaluation_revision": evaluation_revision,
+            "canonical_plan_fingerprint": canonical_plan_fingerprint,
+            "results_fingerprint": results_fingerprint,
+            "runtime_result_fingerprint": runtime_result_fingerprint,
+            "closure": closure,
+        }
+    )
+    evaluation = {
+        "schema_version": "2",
+        "record_status": "plan-finalized",
+        "report_status": "complete",
+        "evaluation_ref": evaluation_ref,
+        "evaluation_revision": evaluation_revision,
+        "wcag_version": plan["wcag_version"],
+        "level": plan["level"],
+        "canonical_plan_fingerprint": canonical_plan_fingerprint,
+        "criterion_evaluation_refs": close_args["required_criterion_evaluation_refs"],
+        "report_result_refs": [row["sample_result_ref"] for row in summary_rows],
+        "report_criterion_evaluation_refs": [
+            row["criterion_evaluation_ref"] for row in summary_rows
+        ],
+        "report_fingerprint": report_fingerprint,
+    }
+    documents = {
+        "evaluation.json": evaluation,
+        "canonical-plan.json": plan,
+        "results.json": {
+            "schema_version": "1",
+            "evaluation_ref": evaluation_ref,
+            "evaluation_revision": evaluation_revision,
+            "results": rows,
+            "results_fingerprint": results_fingerprint,
+        },
+        "runtime-result.json": runtime_result,
+        "report-closure.json": {
+            "schema_version": "1",
+            "evaluation_ref": evaluation_ref,
+            "evaluation_revision": evaluation_revision,
+            "canonical_plan_fingerprint": canonical_plan_fingerprint,
+            "results_fingerprint": results_fingerprint,
+            "runtime_result_fingerprint": runtime_result_fingerprint,
+            "report_fingerprint": report_fingerprint,
+            "closure": closure,
+            "report_closure_inputs": closure_inputs,
+        },
+    }
+    statement_args = statement_evidence(evaluation)
+    statement_args["evaluation_ref"] = evaluation_ref
+    statement_args["evaluation_revision"] = evaluation_revision
+    statement_args["report_closure"] = closure
+    sample_refs = sorted({row["sample_ref"] for row in plan["plan_basis"]["samples"]})
+    statement_args["formal_conformance_results"]["sample_conformance_results"] = [
+        {"sample_ref": ref, "result": "satisfied"} for ref in sample_refs
+    ]
+    return documents, statement_args
+
+
 def invoke(body: dict) -> dict:
     result = subprocess.run(
         [sys.executable, str(SCRIPT)],
@@ -524,17 +617,16 @@ class WcagRuntimeContractTests(unittest.TestCase):
         forged = invoke(body)
         self.assertEqual(forged["runtime_status"], "ok")
         self.assertEqual(forged["payload"]["result"]["status"], "blocked")
-        self.assertEqual(
-            forged["payload"]["result"]["reason"],
-            "current_saved_wcag_evaluation_required",
-        )
+        self.assertTrue(forged["payload"]["result"]["sample_result_scope_missing"])
 
         args.update(close_report_args())
         body["input"]["arguments"] = args
         valid_not_applicable = invoke(body)
         self.assertEqual(valid_not_applicable["runtime_status"], "ok")
-        self.assertEqual(valid_not_applicable["result_status"], "blocked")
-        self.assertEqual(valid_not_applicable["payload"]["result"]["status"], "blocked")
+        self.assertEqual(valid_not_applicable["result_status"], "ready")
+        self.assertEqual(
+            valid_not_applicable["payload"]["result"]["status"], "complete"
+        )
 
     def test_close_report_runtime_does_not_let_step_4_2_na_skip_step_4_1_results(self):
         args = close_report_args()
@@ -553,9 +645,9 @@ class WcagRuntimeContractTests(unittest.TestCase):
         self.assertEqual(blocked["runtime_status"], "ok")
         self.assertEqual(blocked["result_status"], "blocked")
         self.assertEqual(blocked["payload"]["result"]["status"], "blocked")
-        self.assertEqual(
-            blocked["payload"]["result"]["reason"],
-            "current_saved_wcag_evaluation_required",
+        self.assertTrue(blocked["payload"]["result"]["missing_sample_result_refs"])
+        self.assertFalse(
+            blocked["payload"]["result"]["declared_criterion_scope_mismatch"]
         )
 
         narrowed = close_report_args()
@@ -571,9 +663,8 @@ class WcagRuntimeContractTests(unittest.TestCase):
         body["input"]["arguments"] = narrowed
         narrowed_result = invoke(body)
         self.assertEqual(narrowed_result["payload"]["result"]["status"], "blocked")
-        self.assertEqual(
-            narrowed_result["payload"]["result"]["reason"],
-            "current_saved_wcag_evaluation_required",
+        self.assertTrue(
+            narrowed_result["payload"]["result"]["missing_sample_result_refs"]
         )
 
         complete_args = close_report_args()
@@ -586,11 +677,7 @@ class WcagRuntimeContractTests(unittest.TestCase):
         body["input"]["arguments"] = args
         complete = invoke(body)
         self.assertEqual(complete["runtime_status"], "ok")
-        self.assertEqual(complete["result_status"], "blocked")
-        self.assertEqual(
-            complete["payload"]["result"]["reason"],
-            "current_saved_wcag_evaluation_required",
-        )
+        self.assertEqual(complete["result_status"], "ready")
 
         args = close_report_args(sample_kind="process-added", process_ref="PROC-1")
         args["step_outcomes"]["4.1"] = "not-applicable"
@@ -603,578 +690,109 @@ class WcagRuntimeContractTests(unittest.TestCase):
         body["input"]["arguments"] = args
         process_complete = invoke(body)
         self.assertEqual(process_complete["runtime_status"], "ok")
-        self.assertEqual(process_complete["result_status"], "blocked")
-        self.assertEqual(
-            process_complete["payload"]["result"]["reason"],
-            "current_saved_wcag_evaluation_required",
-        )
+        self.assertEqual(process_complete["result_status"], "ready")
+        self.assertEqual(process_complete["payload"]["result"]["status"], "complete")
 
-    def test_saved_current_wcag_plan_closes_only_after_qa_workflow_cas_and_reread(self):
-        import uuid
-
-        workflow_ref = str(uuid.uuid4())
-        with tempfile.TemporaryDirectory() as temp:
-            state_root = Path(temp) / "qa-state"
-            project_context = (
-                "# Project Context\n\n"
-                "<!-- qa-context-field:start key=qa.workflow_state_root type=path -->\n"
-                f"{state_root}\n"
-                "<!-- qa-context-field:end -->\n"
-            )
-            context_refs = ["PROJECT-CONTEXT-17"]
-            close_args = close_report_args(version="2.2", level="AA")
-            plan = close_args["canonical_criterion_plan"]
-            evaluation_inputs = {
-                "artifact_ref": "WCAG-EVAL-17",
-                "artifact_revision": "rev-9",
-                "evaluator": "EVALUATOR-17",
-                "evaluation_date": "2026-10-10",
-                "live_web_target": "https://fixture.invalid/",
-                "commissioner": "COMMISSIONER-17",
-                "wcag_version": "2.2",
-                "level": "AA",
-                "product_scope": "fixture product",
-                "product_enclosure": "PRODUCT-SCOPE-17",
-                "accessibility_support_baseline": ["BASELINE-17"],
-                "browser_user_agent_baseline": ["BROWSER-17"],
-                "role_permission_environment": ["ENV-17"],
-                "side_effect_scope": "fixture only",
-                "cleanup_scope": "reset fixture",
-                "evaluation_period": "2026-10-10",
-            }
-            initialization = wcag_em_structure.initialize_evaluation(evaluation_inputs)
-            scope_coverage = wcag_em_structure.materialize_scope_coverage(
-                [
-                    {
-                        "scope_key": key,
-                        "decision": "out-of-product",
-                        "reason": "not present in fixture",
-                        "evidence_refs": [f"E-SCOPE-{index}"],
-                    }
-                    for index, key in enumerate(wcag_em_structure.SCOPE_ROWS, 1)
-                ]
-            )
-            source_artifacts = [
-                {
-                    "artifact_ref": "WCAG-EVAL-17",
-                    "artifact_revision": "rev-9",
-                    "purpose": "evaluation",
-                },
-                {
-                    "artifact_ref": "PRODUCT-SCOPE-17",
-                    "artifact_revision": "scope-r1",
-                    "purpose": "scope",
-                },
-                {
-                    "artifact_ref": "SAMPLE-SET-17",
-                    "artifact_revision": "samples-r1",
-                    "purpose": "sample-selection",
-                },
-                {
-                    "artifact_ref": "VARIATION-SET-17",
-                    "artifact_revision": "variation-r1",
-                    "purpose": "variation",
-                },
-            ]
-            registration = invoke_workflow(
-                {
-                    "metadata": workflow_metadata(reference_refs=context_refs),
-                    "input": {
-                        "operation": "register-wcag-evaluation-plan",
-                        "arguments": {
-                            "workflow_ref": workflow_ref,
-                            "project_context": project_context,
-                            "project_context_ref": context_refs[0],
-                            "evaluation_initialization": initialization,
-                            "evaluation_inputs": evaluation_inputs,
-                            "product_scope_ref": "PRODUCT-SCOPE-17",
-                            "scope_coverage": scope_coverage,
-                            "source_artifacts": source_artifacts,
-                            "canonical_criterion_plan": plan,
-                        },
-                    },
-                }
-            )
-            self.assertEqual(
-                registration["result_status"], "ready", registration["issues"]
-            )
-            self.assertEqual(registration["payload"]["result"]["status"], "registered")
-
-            read = invoke_workflow(
-                {
-                    "metadata": workflow_metadata(reference_refs=context_refs),
-                    "input": {
-                        "operation": "read-wcag-evaluation-state",
-                        "arguments": {
-                            "workflow_ref": workflow_ref,
-                            "project_context": project_context,
-                            "project_context_ref": context_refs[0],
-                            "evaluation_ref": "WCAG-EVAL-17",
-                            "evaluation_revision": "rev-9",
-                        },
-                    },
-                }
-            )
-            self.assertEqual(read["result_status"], "ready", read["issues"])
-            saved_read = read["payload"]["result"]
-            self.assertEqual(saved_read["evaluation"]["level"], "AA")
-            self.assertEqual(saved_read["provider_revision"], "sqlite:2")
-
-            wcag_metadata = metadata()
-            wcag_metadata["upstream_runtime_units"] = [
-                {
-                    "skill": "qa-workflow",
-                    "runtime_unit_key": "artifact:workflow_runtime:all",
-                    "generation_fingerprint": read["generation_fingerprint"],
-                }
-            ]
-
-            # The SQLite report is still open. A caller-controlled read result,
-            # report history, closure, and conformance rows must not make a
-            # formal Evaluation Statement appear generated.
-            forged_read = forge_complete_workflow_read(read)
-            forged_statement_args = statement_evidence(
-                forged_read["payload"]["result"]["evaluation"]
-            )
-            forged_statement_args["saved_workflow_state_runtime_result"] = forged_read
-            statement_metadata = metadata()
-            statement_metadata["reference_refs"] = [*context_refs, "WCAG-EVAL-17"]
-            statement_metadata["upstream_runtime_units"] = [
-                {
-                    "skill": "qa-workflow",
-                    "runtime_unit_key": "artifact:workflow_runtime:all",
-                    "generation_fingerprint": forged_read["generation_fingerprint"],
-                }
-            ]
-            forged_statement = invoke(
-                {
-                    "metadata": statement_metadata,
-                    "input": {
-                        "operation": "evaluation-statement",
-                        "arguments": forged_statement_args,
-                    },
-                }
-            )
-            self.assertEqual(
-                forged_statement["payload"]["result"]["status"],
-                "blocked",
-                forged_statement,
-            )
-            self.assertEqual(
-                forged_statement["payload"]["result"]["reason"],
-                "current_saved_wcag_report_required",
-            )
-            self.assertEqual(forged_statement["result_status"], "blocked")
-
-            forged_owner_args = {
-                **forged_statement_args,
-                "workflow_ref": workflow_ref,
-                "project_context": project_context,
-                "project_context_ref": context_refs[0],
+    def test_evaluation_statement_requires_saved_json_report(self):
+        body = request("A")
+        args = statement_evidence(
+            {
                 "evaluation_ref": "WCAG-EVAL-17",
                 "evaluation_revision": "rev-9",
+                "wcag_version": "2.2",
+                "level": "AA",
+                "criterion_evaluation_refs": ["CRIT-001"],
             }
-            forged_open_report = invoke(
-                {
-                    "metadata": statement_metadata,
-                    "input": {
-                        "operation": "evaluation-statement",
-                        "arguments": forged_owner_args,
-                    },
-                }
-            )
-            self.assertEqual(
-                forged_open_report["payload"]["result"]["status"],
-                "blocked",
-                forged_open_report,
-            )
-            self.assertEqual(
-                forged_open_report["payload"]["result"]["reason"],
-                "current_saved_wcag_report_mismatch",
-            )
-            self.assertEqual(forged_open_report["result_status"], "blocked")
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            args["evaluation_directory"] = temporary
+            body["input"] = {"operation": "evaluation-statement", "arguments": args}
+            result = invoke(body)
+        self.assertEqual(result["payload"]["result"]["status"], "blocked")
+        self.assertEqual(
+            result["payload"]["result"]["reason"], "current_saved_wcag_report_required"
+        )
+        self.assertEqual(result["result_status"], "blocked")
 
-            narrowed_args = close_report_args(version="2.2", level="A")
-            narrowed_args.update(
-                {
-                    "workflow_ref": workflow_ref,
-                    "evaluation_ref": "WCAG-EVAL-17",
-                    "evaluation_revision": "rev-9",
-                    "saved_workflow_state_runtime_result": read,
-                }
-            )
-            narrowed = invoke(
-                {
-                    "metadata": wcag_metadata,
-                    "input": {"operation": "close-report", "arguments": narrowed_args},
-                }
-            )
-            self.assertNotEqual(narrowed["result_status"], "ready", narrowed)
-            self.assertEqual(narrowed["payload"]["result"]["status"], "conflict")
-
-            close_args.update(
-                {
-                    "workflow_ref": workflow_ref,
-                    "evaluation_ref": "WCAG-EVAL-17",
-                    "evaluation_revision": "rev-9",
-                    "saved_workflow_state_runtime_result": read,
-                }
-            )
-            wcag_close = invoke(
-                {
-                    "metadata": wcag_metadata,
-                    "input": {"operation": "close-report", "arguments": close_args},
-                }
-            )
-            self.assertEqual(wcag_close["runtime_status"], "ok")
-            self.assertEqual(wcag_close["result_status"], "unresolved", wcag_close)
-            self.assertEqual(
-                wcag_close["payload"]["result"]["status"], "pending-persistence"
-            )
-
-            incomplete_close_args = dict(close_args)
-            incomplete_close_args["step_outcomes"] = {
-                **close_args["step_outcomes"],
-                "4.1": "incomplete",
+    def test_evaluation_statement_blocks_non_object_saved_plan(self):
+        body = request("A")
+        evaluation_ref = "WCAG-EVAL-18"
+        evaluation_revision = "rev-10"
+        evaluation = {
+            "report_status": "complete",
+            "evaluation_ref": evaluation_ref,
+            "evaluation_revision": evaluation_revision,
+            "wcag_version": "2.2",
+            "level": "AA",
+            "criterion_evaluation_refs": ["CRIT-001"],
+            "report_fingerprint": "sha256:" + "a" * 64,
+            "report_result_refs": ["RESULT-001"],
+        }
+        args = statement_evidence(evaluation)
+        args["evaluation_ref"] = evaluation_ref
+        args["evaluation_revision"] = evaluation_revision
+        closure = args["report_closure"]
+        documents = {
+            "evaluation.json": evaluation,
+            "canonical-plan.json": [],
+            "results.json": {
+                "evaluation_ref": evaluation_ref,
+                "evaluation_revision": evaluation_revision,
+                "results_fingerprint": "sha256:" + "b" * 64,
+            },
+            "runtime-result.json": {},
+            "report-closure.json": {
+                "closure": closure,
+                "canonical_plan_fingerprint": "sha256:" + "c" * 64,
+                "results_fingerprint": "sha256:" + "b" * 64,
+                "runtime_result_fingerprint": stable_fingerprint({}),
+                "report_fingerprint": evaluation["report_fingerprint"],
+            },
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            args["evaluation_directory"] = temporary
+            for name, document in documents.items():
+                (Path(temporary) / name).write_text(
+                    json.dumps(document), encoding="utf-8"
+                )
+            body["input"] = {
+                "operation": "evaluation-statement",
+                "arguments": args,
             }
-            incomplete_close_args.update(
-                {
-                    "workflow_ref": workflow_ref,
-                    "evaluation_ref": "WCAG-EVAL-17",
-                    "evaluation_revision": "rev-9",
-                    "saved_workflow_state_runtime_result": read,
-                }
-            )
-            incomplete_runtime = invoke(
-                {
-                    "metadata": wcag_metadata,
-                    "input": {
-                        "operation": "close-report",
-                        "arguments": incomplete_close_args,
-                    },
-                }
-            )
-            self.assertEqual(
-                incomplete_runtime["payload"]["result"]["status"], "blocked"
-            )
-            closure_keys = (
-                "required_steps",
-                "step_outcomes",
-                "example_coverage",
-                "required_criterion_evaluation_refs",
-                "accessible_output_closure",
-            )
-            incomplete_closure_inputs = {
-                key: incomplete_close_args[key] for key in closure_keys
-            }
+            result = invoke(body)
+        self.assertEqual(result["runtime_status"], "ok")
+        self.assertEqual(result["payload"]["result"]["status"], "blocked")
+        self.assertEqual(
+            result["payload"]["result"]["reason"],
+            "current_saved_wcag_report_required",
+        )
 
-            # Case A: qa-workflow itself runs the official WCAG runtime with the
-            # incomplete Step 4.1 input, then stores that exact blocked result.
-            incomplete_finalize = invoke_workflow(
-                {
-                    "metadata": workflow_metadata(reference_refs=context_refs),
-                    "input": {
-                        "operation": "finalize-wcag-report",
-                        "arguments": {
-                            "workflow_ref": workflow_ref,
-                            "project_context": project_context,
-                            "project_context_ref": context_refs[0],
-                            "expected_provider_revision": saved_read[
-                                "provider_revision"
-                            ],
-                            "evaluation_ref": "WCAG-EVAL-17",
-                            "evaluation_revision": "rev-9",
-                            "canonical_criterion_plan": plan,
-                            "sample_results": close_args["sample_results"],
-                            "report_closure_inputs": incomplete_closure_inputs,
-                        },
-                    },
-                }
-            )
-            self.assertEqual(
-                incomplete_finalize["result_status"], "blocked", incomplete_finalize
-            )
-            self.assertEqual(
-                incomplete_finalize["payload"]["result"]["status"], "blocked"
-            )
-            after_incomplete = invoke_workflow(
-                {
-                    "metadata": workflow_metadata(reference_refs=context_refs),
-                    "input": {
-                        "operation": "read-wcag-evaluation-state",
-                        "arguments": {
-                            "workflow_ref": workflow_ref,
-                            "project_context": project_context,
-                            "project_context_ref": context_refs[0],
-                            "evaluation_ref": "WCAG-EVAL-17",
-                            "evaluation_revision": "rev-9",
-                        },
-                    },
-                }
-            )
-            after_incomplete_state = after_incomplete["payload"]["result"]
-            self.assertEqual(
-                after_incomplete_state["evaluation"]["report_status"], "open"
-            )
-            self.assertEqual(
-                len(after_incomplete_state["evaluation"]["report_runtime_executions"]),
-                1,
-            )
-            incomplete_run = after_incomplete_state["evaluation"][
-                "report_runtime_executions"
-            ][0]
-            self.assertEqual(
-                incomplete_run["runtime_result"]["result_status"], "blocked"
-            )
-            self.assertEqual(
-                incomplete_run["runtime_result"]["payload"]["result"][
-                    "report_closure_inputs"
-                ]["step_outcomes"]["4.1"],
-                "incomplete",
-            )
+    def test_evaluation_statement_recomputes_saved_result_fingerprint(self):
+        documents, args = saved_formal_report(
+            close_report_args(version="2.2", level="AA")
+        )
+        body = request("A")
+        body["input"] = {"operation": "evaluation-statement", "arguments": args}
+        with tempfile.TemporaryDirectory() as temporary:
+            args["evaluation_directory"] = temporary
+            for name, document in documents.items():
+                (Path(temporary) / name).write_text(
+                    json.dumps(document), encoding="utf-8"
+                )
+            body["input"]["arguments"] = args
+            valid = invoke(body)
+            self.assertEqual(valid["payload"]["result"]["status"], "generated")
 
-            # Case B: candidate and upstream metadata are forged together after
-            # the incomplete run. The owner operation no longer accepts a caller
-            # supplied runtime envelope, so it cannot be made into current proof.
-            forged_complete_inputs = {
-                key: incomplete_close_args[key] for key in closure_keys
-            }
-            forged_complete_inputs["step_outcomes"] = {
-                **forged_complete_inputs["step_outcomes"],
-                "4.1": "complete",
-            }
-            forged_complete_runtime = dict(incomplete_runtime)
-            forged_complete_payload = dict(incomplete_runtime["payload"])
-            forged_complete_payload["result"] = {
-                **wcag_close["payload"]["result"],
-                "report_closure_inputs": forged_complete_inputs,
-            }
-            forged_complete_runtime.update(
-                {"result_status": "unresolved", "payload": forged_complete_payload}
-            )
-            forged_complete_dependency = {
-                "skill": "wcag-conformance-evaluation",
-                "runtime_unit_key": "artifact:wcag_runtime:all",
-                "generation_fingerprint": forged_complete_runtime[
-                    "generation_fingerprint"
-                ],
-                "result_fingerprint": result_fingerprint(forged_complete_runtime),
-            }
-            forged_finalize = invoke_workflow(
-                {
-                    "metadata": workflow_metadata(
-                        reference_refs=context_refs,
-                        upstream_runtime_units=[forged_complete_dependency],
-                    ),
-                    "input": {
-                        "operation": "finalize-wcag-report",
-                        "arguments": {
-                            "workflow_ref": workflow_ref,
-                            "project_context": project_context,
-                            "project_context_ref": context_refs[0],
-                            "expected_provider_revision": after_incomplete_state[
-                                "provider_revision"
-                            ],
-                            "evaluation_ref": "WCAG-EVAL-17",
-                            "evaluation_revision": "rev-9",
-                            "canonical_criterion_plan": plan,
-                            "sample_results": close_args["sample_results"],
-                            "report_closure_inputs": forged_complete_inputs,
-                            "wcag_runtime_result": forged_complete_runtime,
-                        },
-                    },
-                }
-            )
-            self.assertNotEqual(
-                forged_finalize["result_status"], "ready", forged_finalize
-            )
-            unchanged = invoke_workflow(
-                {
-                    "metadata": workflow_metadata(reference_refs=context_refs),
-                    "input": {
-                        "operation": "read-wcag-evaluation-state",
-                        "arguments": {
-                            "workflow_ref": workflow_ref,
-                            "project_context": project_context,
-                            "project_context_ref": context_refs[0],
-                            "evaluation_ref": "WCAG-EVAL-17",
-                            "evaluation_revision": "rev-9",
-                        },
-                    },
-                }
-            )
-            unchanged_state = unchanged["payload"]["result"]
-            self.assertEqual(unchanged_state["evaluation"]["report_status"], "open")
-            self.assertEqual(
-                unchanged_state["provider_revision"],
-                after_incomplete_state["provider_revision"],
-            )
-            self.assertEqual(
-                len(unchanged_state["evaluation"]["report_runtime_executions"]), 1
-            )
-
-            # Case C: the official owner-invoked runtime result is stored, reread,
-            # matched to the saved plan/results, then closed with a second CAS.
-            complete_closure_inputs = {key: close_args[key] for key in closure_keys}
-            finalized = invoke_workflow(
-                {
-                    "metadata": workflow_metadata(
-                        reference_refs=context_refs,
-                        upstream_runtime_units=[forged_complete_dependency],
-                    ),
-                    "input": {
-                        "operation": "finalize-wcag-report",
-                        "arguments": {
-                            "workflow_ref": workflow_ref,
-                            "project_context": project_context,
-                            "project_context_ref": context_refs[0],
-                            "expected_provider_revision": unchanged_state[
-                                "provider_revision"
-                            ],
-                            "evaluation_ref": "WCAG-EVAL-17",
-                            "evaluation_revision": "rev-9",
-                            "canonical_criterion_plan": plan,
-                            "sample_results": close_args["sample_results"],
-                            "report_closure_inputs": complete_closure_inputs,
-                        },
-                    },
-                }
-            )
-            self.assertEqual(finalized["result_status"], "ready", finalized)
-            self.assertEqual(finalized["payload"]["result"]["status"], "complete")
-            reread = invoke_workflow(
-                {
-                    "metadata": workflow_metadata(reference_refs=context_refs),
-                    "input": {
-                        "operation": "read-wcag-evaluation-state",
-                        "arguments": {
-                            "workflow_ref": workflow_ref,
-                            "project_context": project_context,
-                            "project_context_ref": context_refs[0],
-                            "evaluation_ref": "WCAG-EVAL-17",
-                            "evaluation_revision": "rev-9",
-                        },
-                    },
-                }
-            )
-            final_state = reread["payload"]["result"]
-            final_evaluation = final_state["evaluation"]
-            self.assertEqual(final_evaluation["report_status"], "complete")
-            self.assertEqual(
-                final_state["provider_revision"],
-                finalized["payload"]["result"]["provider_revision"],
-            )
-            self.assertEqual(len(final_evaluation["report_runtime_executions"]), 2)
-            current_run = final_evaluation["report_runtime_executions"][-1]
-            self.assertEqual(
-                final_evaluation["current_report_runtime_execution_ref"],
-                current_run["runtime_execution_ref"],
-            )
-            self.assertEqual(
-                final_evaluation["report_runtime_execution_ref"],
-                current_run["runtime_execution_ref"],
-            )
-            self.assertEqual(
-                current_run["runtime_result"]["payload"]["result"]["status"],
-                "pending-persistence",
-            )
-            self.assertEqual(
-                current_run["runtime_result"]["payload"]["result"][
-                    "report_closure_inputs"
-                ]["step_outcomes"]["4.1"],
-                "complete",
-            )
-            self.assertEqual(
-                current_run["result_fingerprint"],
-                result_fingerprint(current_run["runtime_result"]),
-            )
-            self.assertEqual(
-                current_run["source_provider_revision"],
-                after_incomplete_state["provider_revision"],
-            )
-
-            statement_args = statement_evidence(final_evaluation)
-            statement_args.update(
-                {
-                    "workflow_ref": workflow_ref,
-                    "project_context": project_context,
-                    "project_context_ref": context_refs[0],
-                    "evaluation_ref": "WCAG-EVAL-17",
-                    "evaluation_revision": "rev-9",
-                }
-            )
-            current_statement = invoke(
-                {
-                    "metadata": statement_metadata,
-                    "input": {
-                        "operation": "evaluation-statement",
-                        "arguments": statement_args,
-                    },
-                }
-            )
-            self.assertEqual(
-                current_statement["runtime_status"], "ok", current_statement
-            )
-            self.assertEqual(
-                current_statement["result_status"], "ready", current_statement
-            )
-            self.assertEqual(
-                current_statement["payload"]["result"]["status"], "generated"
-            )
-
-            requirements = statement_args["formal_conformance_results"]["results"]
-            missing = [
-                row
-                for row in requirements
-                if row["requirement_ref"] != "non-interference"
-            ]
-            malformed_results = {
-                "missing": missing,
-                "duplicate plus missing at same count": [*missing, dict(missing[0])],
-                "unknown extra": [
-                    *requirements,
-                    {"requirement_ref": "not-in-catalog", "result": "satisfied"},
-                ],
-                "empty ref": [
-                    {**requirements[0], "requirement_ref": ""},
-                    *requirements[1:],
-                ],
-                "null ref": [
-                    {**requirements[0], "requirement_ref": None},
-                    *requirements[1:],
-                ],
-                "missing ref field": [
-                    {
-                        key: value
-                        for key, value in requirements[0].items()
-                        if key != "requirement_ref"
-                    },
-                    *requirements[1:],
-                ],
-            }
-            for label, rows in malformed_results.items():
-                with self.subTest(statement_requirement_case=label):
-                    arguments = {
-                        **statement_args,
-                        "formal_conformance_results": {
-                            **statement_args["formal_conformance_results"],
-                            "results": rows,
-                        },
-                    }
-                    rejected = invoke(
-                        {
-                            "metadata": statement_metadata,
-                            "input": {
-                                "operation": "evaluation-statement",
-                                "arguments": arguments,
-                            },
-                        }
-                    )
-                    self.assertEqual(rejected["runtime_status"], "ok", rejected)
-                    self.assertEqual(rejected["result_status"], "blocked", rejected)
-                    self.assertEqual(
-                        rejected["payload"]["result"]["status"], "blocked", rejected
-                    )
+            results_path = Path(temporary) / "results.json"
+            results_document = json.loads(results_path.read_text(encoding="utf-8"))
+            results_document["results"][0]["result"] = "not-satisfied"
+            results_path.write_text(json.dumps(results_document), encoding="utf-8")
+            stale = invoke(body)
+        self.assertEqual(stale["payload"]["result"]["status"], "blocked")
+        self.assertEqual(
+            stale["payload"]["result"]["reason"],
+            "current_saved_wcag_report_mismatch",
+        )
 
     def test_runtime_dependency_freshness_checks_full_current_result_fingerprint(self):
         upstream = invoke(request("A"))

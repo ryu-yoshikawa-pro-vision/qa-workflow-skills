@@ -79,7 +79,6 @@ def readback_for(packet: dict, **overrides) -> dict:
         "owner": OWNER,
         "scope": packet["scope"],
         "artifact_ref": packet["artifact_ref"],
-        "revision": str(packet["revision"]),
         "content_hash": _sha(packet),
     }
     row.update(overrides)
@@ -97,10 +96,10 @@ def approved(packet: dict) -> dict:
             "scope": packet["scope"],
             "artifact_ref": packet["artifact_ref"],
             "revision": packet["revision"],
-            "approver": "承認者（fixture）",
-            "role": "QA承認者",
-            "evidence_ref": "fixture://approval/orders-q4/1",
-            "expiry_condition": "要求scopeまたは根拠sourceが変わったとき",
+            "approver": "依頼者（fixture）",
+            "role": None,
+            "evidence_ref": "fixture://answer/orders-q4/Q-001",
+            "expiry_condition": None,
         },
     }
     return packet
@@ -159,24 +158,23 @@ class RequirementPacketScriptTests(unittest.TestCase):
                 "operation": "validate_readback",
                 "candidate_artifact": self.packet,
                 "readback": readback_for(self.packet),
-                "expected_revision": "1",
             }
         )
         self.assertEqual(result["status"], "readback_matches", result)
         self.assertTrue(result["valid"])
         self.assertEqual(result["storage_content_sha256"], _sha(self.packet))
-        self.assertEqual(result["provider_authenticity"], AUTHENTICITY)
+        self.assertEqual(result["readback_authenticity"], AUTHENTICITY)
 
-    def test_readback_accepts_integer_expected_revision(self) -> None:
+    def test_readback_does_not_accept_provider_revision_fields(self) -> None:
         result = call(
             {
                 "operation": "validate_readback",
                 "candidate_artifact": self.packet,
-                "readback": readback_for(self.packet),
-                "expected_revision": 1,
+                "readback": readback_for(self.packet, revision="1"),
             }
         )
-        self.assertEqual(result["status"], "readback_matches", result)
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertFalse(result["valid"])
 
     def test_impact_is_current_when_all_sources_match(self) -> None:
         result = call(
@@ -229,53 +227,22 @@ class RequirementPacketScriptTests(unittest.TestCase):
                 "operation": "validate_readback",
                 "candidate_artifact": tampered,
                 "readback": readback_for(self.packet, content_hash=stored_hash),
-                "expected_revision": "1",
             }
         )
         self.assertEqual(result["status"], "blocked")
         self.assertIn("readback_hash_mismatch", codes(result))
 
-    def test_expected_revision_mismatch_blocks(self) -> None:
+    def test_expected_revision_is_not_a_readback_input(self) -> None:
         result = call(
             {
                 "operation": "validate_readback",
                 "candidate_artifact": self.packet,
                 "readback": readback_for(self.packet),
-                "expected_revision": "2",
-            }
-        )
-        self.assertFalse(result["valid"])
-        self.assertIn("expected_revision_mismatch", codes(result))
-
-    def test_readback_revision_mismatch_blocks(self) -> None:
-        result = call(
-            {
-                "operation": "validate_readback",
-                "candidate_artifact": self.packet,
-                "readback": readback_for(self.packet, revision="3"),
                 "expected_revision": "1",
             }
         )
+        self.assertEqual(result["status"], "blocked")
         self.assertFalse(result["valid"])
-        self.assertIn("readback_revision_mismatch", codes(result))
-
-    def test_expected_revision_none_empty_or_missing_is_refused(self) -> None:
-        base = {
-            "operation": "validate_readback",
-            "candidate_artifact": self.packet,
-            "readback": readback_for(self.packet),
-        }
-        for label, extra in (
-            ("none", {"expected_revision": None}),
-            ("empty", {"expected_revision": ""}),
-            ("blank", {"expected_revision": "   "}),
-            ("missing", {}),
-        ):
-            with self.subTest(label=label):
-                result = call({**base, **extra})
-                self.assertEqual(result["status"], "blocked")
-                self.assertFalse(result["valid"])
-                self.assertIn("issues", result)
 
     def test_other_scope_artifact_fails_readback(self) -> None:
         result = call(
@@ -283,7 +250,6 @@ class RequirementPacketScriptTests(unittest.TestCase):
                 "operation": "validate_readback",
                 "candidate_artifact": self.packet,
                 "readback": readback_for(self.packet, scope="another-scope"),
-                "expected_revision": "1",
             }
         )
         self.assertFalse(result["valid"])
@@ -297,7 +263,6 @@ class RequirementPacketScriptTests(unittest.TestCase):
                 "readback": readback_for(
                     self.packet, artifact_ref="fixture://requirements/other"
                 ),
-                "expected_revision": "1",
             }
         )
         self.assertFalse(result["valid"])
@@ -309,7 +274,6 @@ class RequirementPacketScriptTests(unittest.TestCase):
                 "operation": "validate_readback",
                 "candidate_artifact": self.packet,
                 "readback": readback_for(self.packet, owner="test-architecture-design"),
-                "expected_revision": "1",
             }
         )
         self.assertFalse(result["valid"])
@@ -322,7 +286,6 @@ class RequirementPacketScriptTests(unittest.TestCase):
                     "operation": "validate_readback",
                     "candidate_artifact": self.packet,
                     "readback": readback_for(self.packet, content_hash="ABC"),
-                    "expected_revision": "1",
                 },
                 ensure_ascii=False,
             ).encode("utf-8")
@@ -495,7 +458,7 @@ class RequirementPacketScriptTests(unittest.TestCase):
                 )
                 self.assertIn(code, codes(result))
 
-    def test_approved_record_missing_or_approver_missing_is_refused(self) -> None:
+    def test_approved_record_requires_actual_requester_and_answer_ref(self) -> None:
         packet = approved(self.packet)
         packet["approval"]["record"] = None
         self.assertIn(
@@ -505,9 +468,7 @@ class RequirementPacketScriptTests(unittest.TestCase):
 
         for field, code in (
             ("approver", "approval_approver_missing"),
-            ("role", "approval_role_missing"),
             ("evidence_ref", "approval_evidence_ref_missing"),
-            ("expiry_condition", "approval_expiry_condition_missing"),
         ):
             with self.subTest(field=field):
                 packet = approved(self.packet)
@@ -521,6 +482,17 @@ class RequirementPacketScriptTests(unittest.TestCase):
                 )
                 self.assertFalse(result["complete"])
                 self.assertIn(code, codes(result))
+
+        packet = approved(self.packet)
+        result = call(
+            {
+                "operation": "completion_check",
+                "artifact": packet,
+                "current_source_refs": current_refs(packet),
+            }
+        )
+        self.assertTrue(result["complete"])
+        self.assertEqual(result.get("approval_authenticity"), AUTHENTICITY)
 
     def test_approval_from_old_revision_is_not_reused(self) -> None:
         packet = bump_revision(approved(self.packet), 2)

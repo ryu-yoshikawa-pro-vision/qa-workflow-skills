@@ -48,10 +48,10 @@
 
 ## 5. 鮮度
 
-snapshotは`snapshot_ref`（snapshot本体の全内容、すなわち件数・完全性・判定・取得したレコードのdigestを含むcontent hashから決定論的に生成）で識別する。同じ内容は常に同じref、内容が1つでも違えば別のrefになるため、immutableなcreate-if-absent保存でも別内容のsnapshotが同一視されない。`check-currentness`で計画revisionと各sourceの現在revisionを比較し、変化していれば`stale`、現在revisionを取得できなければ`unverified`とする（いずれも`current`ではない）。履歴snapshotを再計算して書き換えない。欠陥Issueの更新も新しいsource revisionとして再報告する。
+snapshotは`snapshot_ref`（件数・完全性・判定・取得したレコード全体のcontent hashから決定論的に生成）で識別する。同じ内容は常に同じref、内容が1つでも違えば別のrefになる。このidentityは保存方式とは独立したsnapshotの識別であり、providerのcreate-if-absentやCAS能力を要求しない。`check-currentness`で計画revisionと各sourceの現在revisionを比較し、変化していれば`stale`、現在revisionを取得できなければ`unverified`とする（いずれも`current`ではない）。履歴snapshotを再計算して書き換えない。欠陥Issueの更新も新しいsource revisionとして再報告する。
 
 ## 6. 停止条件
 
 - 計画・source・権限の不足は該当sourceだけを未完了にし、取得済みの範囲は報告する。
 - secret・cookie・token・storageState・個人情報を報告へ転載しない。
-- 保存が必要な場合、新規はcreate-if-absent、更新はexpected revisionのCAS、保存後readbackを必要とし、能力がなければ保存をblockedにする。
+- 保存が必要な場合は指定先へ通常JSONとして保存し、保存後に必要な構造・snapshot identity・計画とsource参照を確認する。保存先の権限や既存正本が不明な場合だけ該当保存を保留し、provider CASの未接続をblock理由にしない。

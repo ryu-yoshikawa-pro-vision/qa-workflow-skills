@@ -28,4 +28,4 @@
 }
 ```
 
-`handoff.items[]`は`{item_ref, receiver, confirmation_verified}`とし、`confirmation_verified`は`handoff-status`が承認を検証した結果です。`claims[]`は`{axis, assertion}`で、根拠のない主張は`rejected_claims[]`にも同じ`{axis, assertion}`を載せます。改善は`improvements[]`に`advance-improvement`の出力（`improvement`）をそのまま載せます。
+`handoff.items[]`は`{item_ref, receiver, artifact_revision, confirmation_ref, confirmed_by, confirmation_status}`とします。`confirmation_status`は項目・revisionに結び付いた受領者の明示回答を記録し、本人認証の主張は含めません。`claims[]`は`{axis, assertion}`で、根拠のない主張は`rejected_claims[]`にも同じ`{axis, assertion}`を載せます。改善は`improvements[]`に`advance-improvement`の出力（`improvement`）をそのまま載せます。

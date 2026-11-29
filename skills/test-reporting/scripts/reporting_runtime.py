@@ -670,9 +670,8 @@ def build_snapshot(data: dict[str, Any]) -> dict[str, Any]:
         "release_decision": "not_determined_by_this_skill",
         "issues": sorted(set(issues)),
     }
-    # Content-addressed: any difference in counts, completeness, judgement or the
-    # retrieved records yields a different ref, so an immutable create-if-absent
-    # save can never alias two different snapshots.
+    # Content-addressed identity distinguishes snapshots independently of the
+    # ordinary JSON save path; it does not require a create-if-absent provider.
     return {"snapshot_ref": "RPT-" + _digest(snapshot)[:40], **snapshot}
 
 

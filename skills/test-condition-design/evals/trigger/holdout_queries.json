@@ -1,0 +1,10 @@
+[
+  {
+    "query": "採用済みboundary techniqueから実施すべき境界条件と有効・無効のcoverage itemを具体化してください。",
+    "should_trigger": true
+  },
+  {
+    "query": "この認証変更のProduct Riskから、適切なテストlevelと使う技法を選んでください。",
+    "should_trigger": false
+  }
+]

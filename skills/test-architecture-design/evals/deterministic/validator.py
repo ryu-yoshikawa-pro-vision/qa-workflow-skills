@@ -141,8 +141,8 @@ def validate(text: str, expected: dict, eval_id: str) -> EvalResult:
             "対象scope",
             "artifact_ref",
             "revision",
-            "承認主体・role",
-            "承認証拠ref",
+            "回答者",
+            "回答・承認ref",
             "状態",
         ),
     )
@@ -707,8 +707,8 @@ def validate(text: str, expected: dict, eval_id: str) -> EvalResult:
         if clean(row.get("artifact_ref", "")) != metadata.get("artifact_ref")
         or clean(row.get("revision", "")) != metadata.get("revision")
         or clean(row.get("対象scope", "")) != metadata.get("scope")
-        or not _is_approval_value(row.get("承認主体・role", ""))
-        or not _is_approval_value(row.get("承認証拠ref", ""))
+        or not _is_approval_value(row.get("回答者", row.get("承認主体・role", "")))
+        or not _is_approval_value(row.get("回答・承認ref", row.get("承認証拠ref", "")))
         or metadata.get("状態") != "承認済み"
     ]
     if metadata.get("状態") == "承認済み" and not approvals:

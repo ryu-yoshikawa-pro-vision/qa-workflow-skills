@@ -206,7 +206,7 @@ class OwnerFixture:
     """owner 3 Skill（RA/TA/TM）の保存成果物と、検証に使う証拠。"""
 
     def __init__(self) -> None:
-        self.store = I.FixtureProvider()
+        self.store = I.FixtureStore()
         self.arts = {skill: I.Stored(skill, self.store) for skill in OWNER_SKILLS}
 
     def scopes(self, skills: tuple[str, ...] = OWNER_SKILLS) -> list[dict]:
@@ -294,10 +294,10 @@ class OwnerScopeResumeTests(unittest.TestCase):
         fx = OwnerFixture()
         meta = W.metadata()
         scopes = fx.scopes()
-        # TM の revision だけを古い値に変える（保存後に revision が進んだ想定）。
-        scopes[2]["normalized_input"]["owner_verification"]["expected_revision"] = (
-            "tm-stale-rev"
-        )
+        # TM のreadback hashだけを旧値にし、他のscopeの記録を維持する。
+        scopes[2]["normalized_input"]["owner_verification"]["readback"][
+            "content_hash"
+        ] = "0" * 64
         _, result = run_workflow(meta, scopes, fx.requested())
         self.assertFalse(result["payload"]["can_complete"], result)
         self.assertEqual(verified_skills(result), {I.RA, I.TA})
@@ -530,18 +530,26 @@ class OwnerScopeRejectionTests(unittest.TestCase):
         with self.assertRaises(InvalidInput):
             ds._validate_frozen_pair(saved_markdown(meta, value, forged), REF)
 
-    def test_e10_unregistered_skill_is_not_completed_by_null_state(self) -> None:
+    def test_e10_semantic_skill_without_generic_verifier_remains_visible(self) -> None:
         fx = OwnerFixture()
         meta = W.metadata()
         unregistered = I.owner_scope(UNREGISTERED, "unregistered-target", {})
         requested = fx.requested() + [I.required(UNREGISTERED, "unregistered-target")]
         value, result = run_workflow(meta, fx.scopes() + [unregistered], requested)
-        self.assertFalse(result["payload"]["can_complete"], result)
-        self.assertEqual(
-            result["payload"]["unverified_scopes"][0]["skill"], UNREGISTERED
+        self.assertTrue(result["payload"]["can_complete"], result)
+        self.assertIn(
+            {
+                "skill": UNREGISTERED,
+                "target": "unregistered-target",
+                "execution_range": "plan",
+            },
+            result["payload"]["semantic_scopes"],
         )
-        with self.assertRaises(InvalidInput):
-            ds._validate_frozen_pair(saved_markdown(meta, value, result), REF)
+        self.assertNotIn(
+            UNREGISTERED,
+            {row["skill"] for row in result["payload"]["unverified_scopes"]},
+        )
+        ds._validate_frozen_pair(saved_markdown(meta, value, result), REF)
 
     def test_e11_owner_verifier_failure_is_not_completed(self) -> None:
         fx = OwnerFixture()
@@ -565,13 +573,13 @@ class OwnerScopeRejectionTests(unittest.TestCase):
                 self.assertFalse(result["payload"]["can_complete"], result)
                 self.assertNotIn(I.TA, verified_skills(result))
 
-    def test_e13_revision_change_after_save_is_not_the_latest_readback(self) -> None:
+    def test_e13_readback_hash_mismatch_is_not_current(self) -> None:
         fx = OwnerFixture()
         scopes = fx.scopes()
-        # 保存後に expected_revision が進んだ場合、古い readback を最新として扱わない。
-        scopes[1]["normalized_input"]["owner_verification"]["expected_revision"] = (
-            "ta-r2"
-        )
+        # 保存本文と一致しないreadback hashを現行内容として採用しない。
+        scopes[1]["normalized_input"]["owner_verification"]["readback"][
+            "content_hash"
+        ] = "0" * 64
         _value, result = run_workflow(W.metadata(), scopes, fx.requested())
         self.assertFalse(result["payload"]["can_complete"], result)
         self.assertNotIn(I.TA, verified_skills(result))

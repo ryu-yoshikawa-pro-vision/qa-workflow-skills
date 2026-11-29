@@ -1,0 +1,10 @@
+[
+  {
+    "query": "会員登録サイトをWCAG 2.2 AA全体で評価し、代表sampleと不適合例を含む正式reportを作成してください。",
+    "should_trigger": true
+  },
+  {
+    "query": "Conformance ClaimとPartial Conformance Statementの意味を説明してください。適合評価は不要です。",
+    "should_trigger": false
+  }
+]

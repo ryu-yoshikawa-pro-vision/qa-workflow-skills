@@ -17,6 +17,8 @@ from typing import Any
 AXES = ("traceability", "quality", "efficiency", "process", "reusability")
 DIRECTIONS = {"higher_is_better", "lower_is_better"}
 APPROVAL_SOURCE = "trusted_approval_service"
+REQUESTER_RESPONSE_SOURCE = "requester_response"
+RECEIVER_RESPONSE_SOURCE = "receiver_response"
 OWNER_BY_CHANGE_KIND = {
     "plan": {"test-management"},
     "architecture": {"test-architecture-design"},
@@ -329,6 +331,32 @@ def verify_approval(
     return sorted(set(problems))
 
 
+def verify_confirmation(
+    confirmation: Any,
+    binding: dict[str, Any],
+    *,
+    source: str,
+    expected_person: str | None = None,
+) -> list[str]:
+    """Validate an explicit response record without claiming identity authentication."""
+    if not isinstance(confirmation, dict):
+        return ["confirmation_missing"]
+    problems: list[str] = []
+    if confirmation.get("source") != source:
+        problems.append("confirmation_source_invalid")
+    for field in ("confirmation_ref", "confirmed_by"):
+        if not _text(confirmation.get(field)):
+            problems.append(f"confirmation_missing:{field}")
+    if _text(expected_person) and confirmation.get("confirmed_by") != expected_person:
+        problems.append("confirmation_person_mismatch")
+    if confirmation.get("decision") not in {"adopt", "accept_handoff"}:
+        problems.append("confirmation_decision_not_explicit")
+    for field, expected in binding.items():
+        if confirmation.get(field) != expected:
+            problems.append(f"confirmation_binding_mismatch:{field}")
+    return sorted(set(problems))
+
+
 def advance_improvement(
     improvement: dict[str, Any], event: dict[str, Any], now: str | None = None
 ) -> dict[str, Any]:
@@ -372,11 +400,39 @@ def advance_improvement(
             "artifact_revision": improvement.get("proposal_revision"),
             "scope_ref": improvement.get("scope_ref"),
         }
-        problems = verify_approval(event.get("approval"), binding, now)
-        if problems:
-            return refuse(*problems)
+        confirmation = event.get("confirmation")
+        if confirmation is not None:
+            requester = improvement.get("requester") or event.get("requester")
+            if not _text(requester):
+                return refuse("requester_required_for_adoption_confirmation")
+            if _text(improvement.get("requester")) and event.get(
+                "requester"
+            ) != improvement.get("requester"):
+                return refuse("requester_does_not_match_improvement")
+            problems = verify_confirmation(
+                confirmation,
+                {**binding, "decision": "adopt"},
+                source=REQUESTER_RESPONSE_SOURCE,
+                expected_person=requester,
+            )
+            if problems:
+                return refuse(*problems)
+            adoption_ref = confirmation["confirmation_ref"]
+            adoption_source = REQUESTER_RESPONSE_SOURCE
+            adopted_by = requester
+        else:
+            approval = event.get("approval")
+            problems = verify_approval(approval, binding, now)
+            if problems:
+                return refuse(*problems)
+            adoption_ref = approval["approval_ref"]
+            adoption_source = APPROVAL_SOURCE
+            adopted_by = approval["principal"]
         updated.update(
-            state="adopted", adoption_ref=event["approval"].get("approval_ref")
+            state="adopted",
+            adoption_ref=adoption_ref,
+            adoption_source=adoption_source,
+            adopted_by=adopted_by,
         )
         return {"status": "advanced", "improvement": updated}
     if kind == "handoff":
@@ -470,7 +526,7 @@ def summarize_improvements(improvements: list[dict[str, Any]]) -> dict[str, Any]
 
 
 def handoff_status(handoffs: list[dict[str, Any]], now: str | None) -> dict[str, Any]:
-    """Archive / hand-over is closed only with an authenticated confirmation of each item."""
+    """Close handoff only when each receiver explicitly confirms the bound artifact."""
     open_items: list[dict[str, Any]] = []
     for item in handoffs:
         problems = []
@@ -481,15 +537,24 @@ def handoff_status(handoffs: list[dict[str, Any]], now: str | None) -> dict[str,
         ):
             problems.append("item_receiver_and_artifact_revision_required")
         confirmation = item.get("confirmation")
-        problems += verify_approval(
-            confirmation,
-            {
-                "operation": "confirm_handoff",
-                "artifact_revision": item.get("artifact_revision"),
-                "item_ref": item.get("item_ref"),
-            },
-            now,
-        )
+        binding = {
+            "operation": "confirm_handoff",
+            "artifact_revision": item.get("artifact_revision"),
+            "item_ref": item.get("item_ref"),
+        }
+        if (
+            isinstance(confirmation, dict)
+            and confirmation.get("source") == RECEIVER_RESPONSE_SOURCE
+        ):
+            problems += verify_confirmation(
+                confirmation,
+                {**binding, "decision": "accept_handoff"},
+                source=RECEIVER_RESPONSE_SOURCE,
+                expected_person=item.get("receiver"),
+            )
+        else:
+            # Existing authenticated approvals remain readable for old artifacts.
+            problems += verify_approval(confirmation, binding, now)
         if problems:
             open_items.append(
                 {"item_ref": item.get("item_ref"), "reasons": sorted(set(problems))}

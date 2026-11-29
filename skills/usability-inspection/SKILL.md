@@ -1,6 +1,6 @@
 ---
 name: usability-inspection
-description: 生きたWeb UI/current browserを実際に開いて観測・操作・測定する依頼に使う。UI/Form/accessibility/WCAGについて話題にするだけ、保存済み静的evidenceを評価するだけ、またはoffline validatorを実行するだけの依頼では起動しない。URL、task、action、viewport等が不足していても、live targetの操作・responsive表示・keyboard/pointer/touch操作・scroll discoverability・general accessibility inspectionが求められていれば起動し、不足scopeを確認する。「操作後のfeedbackまでの時間を同一browser clockで測って」のようなlive操作後のfeedback timing測定も、対象URLやtaskが不足していても起動し、不足scopeを確認する。Use this Skill for current/live Web observations and interactions; it owns that browser session. 保存済みscreenshot・Figma・仕様・test-target-inspection・test-execution evidenceだけを使うUI/UX評価はusability-evaluationへroutingする。複数ownerへのhandoffはqa-workflowを使う。保存済みPlaywright JSON/schemaのoffline検証だけはそのvalidator ownerへ、参加者集計はresearch/evaluation ownerへ、詳細TC実行はtest-executionへ、formal WCAG conformanceはqa-workflow経由でwcag-conformance-evaluationへroutingする。通常のTC実行だけでは起動しない。
+description: 画面操作に関係するWCAG criterionの一般inspectionを含め、現行browserでlive Web UIを観測・操作・測定するときに使用する。URL・task・action・viewport等が不足していても不足scopeを確認し、依頼範囲を保つ。WCAG-EMのformal conformance評価はwcag-conformance-evaluation、保存済みscreenshotや仕様だけのUI/UX評価はusability-evaluationへ渡す。offline validatorや通常TC実行だけでは起動しない。実browser sessionを所有し、複数ownerへのhandoffはqa-workflowで調整する。
 ---
 
 # Live Web UI usability inspection

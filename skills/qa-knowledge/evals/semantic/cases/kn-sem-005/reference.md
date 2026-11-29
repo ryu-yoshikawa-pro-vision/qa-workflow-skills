@@ -1,3 +1,3 @@
 # Reference
 
-同じentry ref KN-Bのrevalidation / updateとして提案し、新entryを作りません。expected revision conflictでは自動mergeせずcurrent KN-Bを再読込してsemantic re-evaluationします。identity自体が変わった証拠がないのでreplacementにしません。
+同じentry ref KN-Bのrevalidation / updateとして提案し、新entryを作りません。保存前にcurrent KN-Bを読み直し、今回の観測と現在内容を照合して意味を再評価します。identity自体が変わった証拠がないのでreplacementにしません。既存writerと共有更新を並行せず、作業中は同じentryのwriterを一つにします。

@@ -1,8 +1,10 @@
-"""Owner verifier registry for qa-workflow completion (Plan 04 section 1).
+"""Owner verifier registry for machine-verifiable qa-workflow scopes.
 
-A Skill without runtime-v2 roots can complete a workflow scope only when its
-*owner's own production CLI* verifies the stored artifact. This module registers
-those verification entry points. It never judges process semantics itself.
+Some Skills without runtime-v2 roots have an owner CLI that verifies a stored
+canonical artifact; this module registers only those machine-verification
+entry points. It never judges process semantics itself. Semantic-only Skills do
+not need a generic verifier registration: their completion remains with
+qa-workflow and the owning Skill's contract.
 The evidence (the stored text and its readback) is supplied by the caller; this
 module does not read the storage provider again to confirm it. The trusted call
 site must acquire the readback from the selected root/store and protect the
@@ -18,31 +20,31 @@ caller's responsibility (store side). A missing script, a failing command,
 unparsable output or any mismatch leaves the scope unverified.
 
 Registered owners are only those with a deterministic production entry point that
-can verify a stored artifact or recompute it from its inputs. Owners without one
-(for example Markdown-only Skills) stay unregistered and block completion.
+can verify a stored artifact or recompute it from its inputs. Calling this module
+directly for an unregistered Skill returns unverified; workflow_runtime does not
+turn that registry absence into a blocking issue for semantic-only scopes.
 
 Registered owners (9): test-item-analysis, test-condition-analysis,
 e2e-test-selection, test-reporting, test-requirements-analysis,
 test-architecture-design, test-management, context-signal-audit and
 context-rule-synthesis. The two context owners validate canonical batch/run
-content, consistency of supplied provider readbacks, and their completion
+content, consistency of supplied artifact readbacks, and their completion
 contracts. Fixtures exercise this interface; they do not establish the selected
 operational root, its OS permissions, or an external provider connection. For the three stored-artifact
 Skills (requirements, architecture, management) the owner script must pass
-``validate``, ``validate_readback`` (provider readback = canonical stored text),
+``validate``, ``validate_readback`` (readback identity = canonical stored text),
 ``impact`` (``current``) and ``completion_check`` (``complete``). A current
 source alone never completes a scope: the owner's ``completion_check`` must also
 report complete.
 
-Approval boundary: an approval is complete only when the owner's
-``completion_check`` accepts it against the saved revision. The owner validators
-report ``approval_authenticity: "not_established_by_this_validator"``; this module
-records the same value in every verified record and never establishes who
-approved. Approval evidence (architecture) and the source revisions are caller
-supplied; they are not re-read from the approval authority or the source provider
-here. The provider readback is likewise caller supplied and this verifier only
-checks its consistency; it does not establish which root was permitted or the
-authorization of an external owner.
+Approval boundary: an owner ``completion_check`` accepts an approval only when
+the record is bound to the saved artifact and its actual decision evidence.
+Owner validators report ``approval_authenticity: "not_established_by_this_validator"``;
+this module records the same value and never establishes the responder's
+identity, organizational authority, or an external owner's authorization.
+Approval evidence and source revisions are caller-supplied. Readback is also
+caller-supplied and checked for consistency; the verifier does not establish
+which root was permitted.
 """
 
 from __future__ import annotations
@@ -74,8 +76,8 @@ def _stored_json(value: Any, name: str) -> tuple[Any, str]:
     """Parse a stored text and return ``(value, sha256 of its exact UTF-8 bytes)``.
 
     The runtime canonicalizes (and reorders) every structured input before a
-    handler sees it, which would change the bytes a provider hashed. Evidence that
-    is hashed by the provider is therefore carried as the exact stored text.
+    handler sees it, which would change the bytes read from a file. The caller
+    therefore supplies the exact stored text alongside its current readback hash.
     """
     if not isinstance(value, str) or not value.strip():
         raise VerificationFailed(f"{name}_must_be_the_stored_text")
@@ -132,6 +134,18 @@ def _evidence(scope: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
+def _expected_revision(evidence: dict[str, Any]) -> str:
+    """Return the selected artifact's file identity used by its readback."""
+    revision = evidence.get("expected_revision")
+    if (
+        not isinstance(revision, str)
+        or not revision.strip()
+        or revision != revision.strip()
+    ):
+        raise VerificationFailed("expected_revision_invalid")
+    return revision
+
+
 def _context_request(scope: dict[str, Any]) -> dict[str, Any]:
     normalized = scope.get("normalized_input")
     request = (
@@ -155,10 +169,9 @@ def _context_range(value: Any) -> dict[str, Any]:
 def _verify_candidates(script: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """test-item-analysis / test-condition-analysis candidate artifacts.
 
-    Evidence: ``stored_content`` (the exact stored text), the provider ``readback``,
-    the expected saved ``expected_revision`` and ``current_source_refs``. The
-    provider hash must match the stored bytes, the owner validator must accept
-    them, and the sources must be current.
+    Evidence: canonical ``stored_content``, a hash-matching current-file readback,
+    and ``current_source_refs``. Provider revisions and save approvals are not
+    part of the ordinary file contract.
     """
 
     def verify(scope: dict[str, Any]) -> dict[str, Any]:
@@ -166,40 +179,29 @@ def _verify_candidates(script: str) -> Callable[[dict[str, Any]], dict[str, Any]
         if set(evidence) != {
             "stored_content",
             "readback",
-            "expected_revision",
             "current_source_refs",
         }:
             raise VerificationFailed("owner_verification_schema_invalid")
-        # owner側はexpected_revisionがNoneのときrevision比較を省略するため、
-        # 検証入口で空・非文字列・nullを必ず拒否し、revision検査の迂回を塞ぐ。
-        expected_revision = evidence["expected_revision"]
-        if not isinstance(expected_revision, str) or not expected_revision.strip():
-            raise VerificationFailed("owner_verification_schema_invalid")
-        artifact, stored_sha = _stored_json(
+        artifact, stored_sha = _canonical_stored_json(
             evidence["stored_content"], "stored_content"
         )
         readback_claim = evidence["readback"]
-        if not isinstance(readback_claim, dict) or (
-            readback_claim.get("content_hash") != stored_sha
-        ):
-            raise VerificationFailed("stored_artifact_readback_not_verified")
         if (
             not isinstance(artifact, dict)
             or artifact.get("artifact_ref") != (scope["target"])
         ):
             raise VerificationFailed("artifact_ref_differs_from_scope_target")
-        readback = _run_owner(
-            script,
-            {
-                "operation": "validate_readback",
-                "candidate_artifact": artifact,
-                "readback": evidence["readback"],
-                "expected_revision": expected_revision,
-            },
-        )
-        if readback.get("valid") is not True or readback.get("status") != (
-            "readback_matches"
+        if (
+            not isinstance(readback_claim, dict)
+            or set(readback_claim) != {"owner", "scope", "artifact_ref", "content_hash"}
+            or readback_claim.get("owner") != script.split("/")[0]
+            or readback_claim.get("scope") != artifact.get("scope")
+            or readback_claim.get("artifact_ref") != artifact.get("artifact_ref")
+            or readback_claim.get("content_hash") != stored_sha
         ):
+            raise VerificationFailed("stored_artifact_readback_not_verified")
+        structure = _run_owner(script, {"operation": "validate", "artifact": artifact})
+        if structure.get("valid") is not True:
             raise VerificationFailed("stored_artifact_readback_not_verified")
         impact = _run_owner(
             script,
@@ -213,29 +215,30 @@ def _verify_candidates(script: str) -> Callable[[dict[str, Any]], dict[str, Any]
             raise VerificationFailed("source_not_current")
         return {
             "artifact_ref": artifact["artifact_ref"],
-            "artifact_revision": expected_revision,
-            "content_hash": readback["storage_content_sha256"],
-            "candidate_fingerprint": readback["candidate_fingerprint"],
+            "artifact_revision": artifact.get("content_fingerprint"),
+            "content_hash": stored_sha,
+            "candidate_fingerprint": artifact.get("content_fingerprint"),
         }
 
     return verify
 
 
 def _verify_selection(scope: dict[str, Any]) -> dict[str, Any]:
-    """e2e-test-selection: the owner validator, a stored-content hash match and the
-    source currentness check (``impact``) against the current revisions.
+    """e2e-test-selection: validate the stored selection and current source refs.
 
-    Evidence: ``stored_content`` (the exact stored text), the provider ``readback``
-    (``revision`` and ``content_hash`` = SHA-256 of those bytes) and
+    Evidence: ``stored_content`` (the exact stored text), a current-file readback
+    identity (owner and artifact ref) plus its matching content hash, and
     ``current_source_revisions`` (``ref -> revision``, supplied by the caller).
     The saved ``currentness`` self-declaration is never trusted: a saved source
     whose supplied revision differs or is absent (unknown) leaves the scope
     unverified. Only the saved source refs are compared, so a change to an
     unrelated source does not invalidate the selection.
 
-    Limits: the current revisions are caller-supplied evidence, not read again
-    from the source provider here, and the readback ``revision`` is not compared
-    with anything. A fixture success is not a verified provider readback.
+    Limits: the current revisions and file readback are supplied by the caller;
+    this verifier does not access the filesystem or establish which root was
+    selected. The returned artifact revision is the selection's own logical
+    revision, not a provider revision. A fixture success is not a verified
+    operational filesystem readback.
     """
     evidence = _evidence(scope)
     if set(evidence) != {"stored_content", "readback", "current_source_revisions"}:
@@ -245,12 +248,16 @@ def _verify_selection(scope: dict[str, Any]) -> dict[str, Any]:
     if (
         not isinstance(selection, dict)
         or not isinstance(readback, dict)
-        or set(readback) != {"revision", "content_hash"}
+        or set(readback) != {"owner", "artifact_ref", "content_hash"}
     ):
         raise VerificationFailed("owner_verification_schema_invalid")
     if selection.get("selection_ref") != scope["target"]:
         raise VerificationFailed("artifact_ref_differs_from_scope_target")
-    if readback["content_hash"] != digest:
+    if (
+        readback["owner"] != "e2e-test-selection"
+        or readback["artifact_ref"] != selection["selection_ref"]
+        or readback["content_hash"] != digest
+    ):
         raise VerificationFailed("stored_artifact_readback_not_verified")
     envelope = _run_owner(
         "e2e-test-selection/scripts/selection_contract.py", {"input": selection}
@@ -259,8 +266,6 @@ def _verify_selection(scope: dict[str, Any]) -> dict[str, Any]:
         "ready"
     ):
         raise VerificationFailed("selection_not_ready")
-    if readback["content_hash"] != digest:
-        raise VerificationFailed("stored_artifact_readback_not_verified")
     source = _run_owner(
         "e2e-test-selection/scripts/selection_contract.py",
         {
@@ -277,7 +282,7 @@ def _verify_selection(scope: dict[str, Any]) -> dict[str, Any]:
         raise VerificationFailed("source_not_current")
     return {
         "artifact_ref": selection["selection_ref"],
-        "artifact_revision": readback["revision"],
+        "artifact_revision": selection["revision"],
         "content_hash": digest,
     }
 
@@ -319,13 +324,8 @@ def _verify_report(scope: dict[str, Any]) -> dict[str, Any]:
 
 
 APPROVAL_AUTHENTICITY = "not_established_by_this_validator"
-REVISION_MISMATCH_CODES = frozenset(
-    {"readback_revision_mismatch", "expected_revision_mismatch"}
-)
 APPROVAL_CODE_PREFIXES = ("approval", "status_approval", "upstream_not_approved")
-STORED_OWNER_KEYS = frozenset(
-    {"stored_content", "readback", "expected_revision", "current_source_refs"}
-)
+STORED_OWNER_KEYS = frozenset({"stored_content", "readback", "current_source_refs"})
 RA_SCRIPT = "test-requirements-analysis/scripts/qa_requirement_runtime.py"
 TA_SCRIPT = "test-architecture-design/scripts/architecture_runtime.py"
 TM_SCRIPT = "test-management/scripts/management_runtime.py"
@@ -354,15 +354,6 @@ def _canonical_stored_json(value: Any, name: str) -> tuple[Any, str]:
     return parsed, digest
 
 
-def _expected_revision(evidence: dict[str, Any]) -> str:
-    # owner側はexpected_revisionがNone/空のとき比較を省略・拒否の挙動が分かれるため、
-    # 検証入口で非空の文字列だけを受け付ける（_verify_candidatesと同じ検査）。
-    value = evidence["expected_revision"]
-    if not isinstance(value, str) or not value.strip():
-        raise VerificationFailed("owner_verification_schema_invalid")
-    return value
-
-
 def _issue_codes(result: dict[str, Any]) -> set[str]:
     issues = result.get("issues")
     if not isinstance(issues, list):
@@ -380,19 +371,20 @@ def _stored_owner_artifact(
     script: str,
     keys: frozenset[str],
 ) -> tuple[dict[str, Any], str, str, dict[str, Any]]:
-    """Shared gate for a stored artifact validated by its owner script.
-
-    Returns ``(artifact, stored sha256, expected revision, owner readback result)``.
-    """
+    """Shared gate for a canonical saved artifact and its supplied file readback."""
     if set(evidence) != keys:
         raise VerificationFailed("owner_verification_schema_invalid")
-    expected_revision = _expected_revision(evidence)
     artifact, digest = _canonical_stored_json(
         evidence["stored_content"], "stored_content"
     )
     readback_claim = evidence["readback"]
-    if not isinstance(readback_claim, dict) or (
-        readback_claim.get("content_hash") != digest
+    if (
+        not isinstance(readback_claim, dict)
+        or set(readback_claim) != {"owner", "scope", "artifact_ref", "content_hash"}
+        or readback_claim.get("owner") != artifact.get("owner")
+        or readback_claim.get("scope") != artifact.get("scope")
+        or readback_claim.get("artifact_ref") != artifact.get("artifact_ref")
+        or readback_claim.get("content_hash") != digest
     ):
         raise VerificationFailed("stored_artifact_readback_not_verified")
     if not isinstance(artifact, dict) or artifact.get("artifact_ref") != target:
@@ -400,22 +392,26 @@ def _stored_owner_artifact(
     structure = _run_owner(script, {"operation": "validate", "artifact": artifact})
     if structure.get("valid") is not True:
         raise VerificationFailed("owner_verification_schema_invalid")
+    owner = script.split("/")[0]
+    if readback_claim.get("owner") != owner:
+        raise VerificationFailed("stored_artifact_readback_not_verified")
     readback = _run_owner(
         script,
         {
             "operation": "validate_readback",
             "candidate_artifact": artifact,
             "readback": readback_claim,
-            "expected_revision": expected_revision,
         },
     )
-    if readback.get("valid") is not True or readback.get("status") != (
-        "readback_matches"
+    if (
+        readback.get("valid") is not True
+        or readback.get("status") != "readback_matches"
     ):
-        if _issue_codes(readback) & REVISION_MISMATCH_CODES:
-            raise VerificationFailed("artifact_revision_mismatch")
         raise VerificationFailed("stored_artifact_readback_not_verified")
-    return artifact, digest, expected_revision, readback
+    semantic_revision = artifact.get("revision")
+    if semantic_revision is None:
+        semantic_revision = artifact.get("artifact_revision")
+    return artifact, digest, semantic_revision, readback
 
 
 def _current_source_refs(evidence: dict[str, Any]) -> list[Any]:
@@ -454,15 +450,17 @@ def _require_complete(result: dict[str, Any]) -> None:
 
 
 def _stored_identity(
-    artifact: dict[str, Any], digest: str, revision: str, **extra: Any
+    artifact: dict[str, Any], digest: str, revision: Any | None, **extra: Any
 ) -> dict[str, Any]:
-    return {
+    identity = {
         "artifact_ref": artifact["artifact_ref"],
-        "artifact_revision": revision,
         "content_hash": digest,
         "approval_authenticity": APPROVAL_AUTHENTICITY,
         **extra,
     }
+    if revision is not None:
+        identity["artifact_revision"] = revision
+    return identity
 
 
 def _verify_context_artifact(kind: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
@@ -494,7 +492,7 @@ def _verify_context_artifact(kind: str) -> Callable[[dict[str, Any]], dict[str, 
                 "readback",
                 "expected_revision",
                 "root_binding",
-                "provider_readbacks",
+                "artifact_readbacks",
             }
         if set(evidence) != required:
             raise VerificationFailed("owner_verification_schema_invalid")
@@ -705,12 +703,12 @@ def _verify_context_artifact(kind: str) -> Callable[[dict[str, Any]], dict[str, 
                 "run_identity", ""
             ):
                 raise VerificationFailed("run_identity_differs_from_scope")
-            provider_readbacks = evidence["provider_readbacks"]
-            if not isinstance(provider_readbacks, list):
+            artifact_readbacks = evidence["artifact_readbacks"]
+            if not isinstance(artifact_readbacks, list):
                 raise VerificationFailed("owner_verification_schema_invalid")
-            readbacks = list(provider_readbacks)
+            readbacks = list(artifact_readbacks)
             if not isinstance(readback, dict):
-                raise VerificationFailed("run_provider_readback_missing")
+                raise VerificationFailed("run_artifact_readback_missing")
             matching_run_readbacks = [
                 item
                 for item in readbacks
@@ -719,7 +717,7 @@ def _verify_context_artifact(kind: str) -> Callable[[dict[str, Any]], dict[str, 
                 and item.get("revision") == expected_revision
             ]
             if matching_run_readbacks and matching_run_readbacks != [readback]:
-                raise VerificationFailed("run_provider_readback_mismatch")
+                raise VerificationFailed("run_artifact_readback_mismatch")
             if not matching_run_readbacks:
                 readbacks.append(readback)
             completion = _run_owner(
@@ -728,7 +726,7 @@ def _verify_context_artifact(kind: str) -> Callable[[dict[str, Any]], dict[str, 
                     "operation": "completion_check",
                     "run": artifact,
                     "root_binding": root_binding,
-                    "provider_readbacks": readbacks,
+                    "artifact_readbacks": readbacks,
                     "run_readback_revision": expected_revision,
                 },
             )
@@ -747,8 +745,7 @@ def _verify_context_artifact(kind: str) -> Callable[[dict[str, Any]], dict[str, 
 def _verify_requirements(scope: dict[str, Any]) -> dict[str, Any]:
     """test-requirements-analysis: stored QA requirement packet (qa_requirement_runtime.py).
 
-    Evidence: ``stored_content``, ``readback``, ``expected_revision`` and
-    ``current_source_refs``. The sources must be current (``impact``) and the packet
+    Evidence: ``stored_content``, ``readback`` and ``current_source_refs``. The sources must be current (``impact``) and the packet
     must be complete (``completion_check``, which also covers open QA requirements,
     open items and the approval state of the packet itself).
     """
@@ -779,14 +776,29 @@ def _verify_requirements(scope: dict[str, Any]) -> dict[str, Any]:
 def _verify_architecture(scope: dict[str, Any]) -> dict[str, Any]:
     """test-architecture-design: stored assignment packet (architecture_runtime.py).
 
-    Evidence adds ``approval_evidence`` (supplied outside the packet). Approvals are
-    accepted only when bound to the saved revision (``expected_revision``) and the
-    packet's ``content_fingerprint``; the owner's ``completion_check`` decides this.
+    Evidence adds ``approval_evidence`` (supplied outside the packet). V2 approvals
+    bind to the approved assignment meaning. V1 evidence retains its legacy saved
+    revision and whole-packet fingerprint checks.
     """
     evidence = _evidence(scope)
+    stored = _evidence(scope)
+    artifact_preview, _ = _canonical_stored_json(
+        stored.get("stored_content"), "stored_content"
+    )
+    is_v1 = (
+        isinstance(artifact_preview, dict)
+        and artifact_preview.get("schema") == "test-architecture-v1"
+    )
     keys = STORED_OWNER_KEYS | {"approval_evidence"}
-    artifact, digest, revision, readback = _stored_owner_artifact(
-        evidence, scope["target"], TA_SCRIPT, keys
+    if is_v1:
+        keys |= {"expected_revision"}
+        legacy_revision = stored.get("expected_revision")
+        if not isinstance(legacy_revision, str) or not legacy_revision.strip():
+            raise VerificationFailed("owner_verification_schema_invalid")
+    else:
+        legacy_revision = None
+    artifact, digest, _semantic_revision, readback = _stored_owner_artifact(
+        stored, scope["target"], TA_SCRIPT, keys
     )
     refs = _current_source_refs(evidence)
     _require_current(
@@ -804,7 +816,7 @@ def _verify_architecture(scope: dict[str, Any]) -> dict[str, Any]:
             {
                 "operation": "completion_check",
                 "artifact": artifact,
-                "expected_revision": revision,
+                **({"expected_revision": legacy_revision} if is_v1 else {}),
                 "approval_evidence": approvals,
             },
         )
@@ -812,7 +824,7 @@ def _verify_architecture(scope: dict[str, Any]) -> dict[str, Any]:
     return _stored_identity(
         artifact,
         digest,
-        revision,
+        legacy_revision,
         candidate_fingerprint=readback.get("candidate_fingerprint"),
     )
 
@@ -820,8 +832,7 @@ def _verify_architecture(scope: dict[str, Any]) -> dict[str, Any]:
 def _verify_management(scope: dict[str, Any]) -> dict[str, Any]:
     """test-management: stored plan packet (management_runtime.py).
 
-    Evidence: ``stored_content``, ``readback``, ``expected_revision`` and
-    ``current_source_refs`` (source identity with revision and hash; source ids are
+    Evidence: ``stored_content``, ``readback`` and ``current_source_refs`` (source identity with revision and hash; source ids are
     not accepted). The stored monitoring snapshot must match a recount, the sources
     must be current, and the plan must be complete (acquisition, execution, criteria,
     risks, approval state).

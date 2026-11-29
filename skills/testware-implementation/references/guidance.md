@@ -14,7 +14,7 @@
 3. 隔離copyで実装・lint等の非破壊検証を行う。commandのpre/post chain、既存fixtureのside effectを先に検査する。Product SUTと正式仕様には書かない。
 4. 共有先へ反映する直前にbranch HEADと対象ファイル全てを再取得してhashを照合する。snapshot_guard.check_snapshot()は競合の早期検知に使えるが、原子的なcommit/pushは保証しない。
 5. 反映はGitHub APIの期待HEAD更新やgit pushのfast-forward等、実際の保存先の条件付き確定と独立readbackを必要とする。HEADや対象内容が変われば新しい前提で再計画し、元の変更を上書きしない。
-6. 直接共有workspaceを編集する場合、全書込み主体が同じ排他手段を守ると確認できなければblocked。予約ownerとcleanupを確認できない場合も編集しない。
+6. 共有workspaceを直接編集する場合は、保存先ownerが定める書込み主体・権限・競合回避・cleanupの契約を確認します。必要な制御が無い場合は隔離worktreeで作業し、許可された公開経路を使います。qa-workflowの汎用reservationは要求せず、予約の取得を確認していないのに共有可能とは扱いません。
 7. commitの応答が消失したら同じoperation_refで変更先HEADとファイル内容を調べ、成功・失敗を推測しない。force push、reset --hard、強制cleanを使わない。
 
 ## 独立品質
@@ -29,4 +29,4 @@
 
 publish planには、`repo_path`、設定済みの `remote` 名、`branch`、検査時に取得した `expected_head`、隔離workspaceで作成した単一親の `candidate` commit、`allowed_prefixes`、変更した全pathの変更前 `sha256:` hash（未存在ならnull）を明示する。差分・許可path・HEAD・対象ファイルの通常ファイル性を確認し、**候補が`expected_head`を単一親に持つfast-forward commitであること**を検査し、`--force-with-lease=refs/heads/<branch>:<expected_head>`で共有refが検査時のHEADと原子的に一致する場合にだけ更新する。フラグ上はlease付き更新だが、許すcommitは必ず検査済みHEADの直系子なので、履歴を上書きするnon-fast-forwardは許可しない。保護branchがleaseフラグを拒否する場合は公開をblockedとし、保護設定を変更・回避しない。先行commitによりremoteが進んでいた場合はrejectし、最新commitを取り込み、対象差分と期待内容を再検証してから新しいcandidateを作り直す。
 
-反映成功後はremote refとfetch後のHEAD・各blobをreadbackする。更新応答が失われた場合は成功・未実施を推測せず、保存先を再取得する。共有workspaceへ直接書くときはAが提供する認証済みreservationを別に要求し、隔離commitの成功をpath予約と混同しない。Git以外のproviderにはその保存先固有のnative CASが必要である。
+反映成功後はremote refとfetch後のHEAD・各blobをreadbackする。更新応答が失われた場合は成功・未実施を推測せず、保存先を再取得する。隔離commitやsnapshot照合だけで直接共有workspaceの排他を証明しません。Git以外の共有先では、保存先ownerの既存契約が要求する認可・条件付き更新・結果照合・cleanupを使い、必要な制御が利用できない変更だけを停止します。通常の分離済みMarkdown/JSON保存へ汎用CASを要求しません。

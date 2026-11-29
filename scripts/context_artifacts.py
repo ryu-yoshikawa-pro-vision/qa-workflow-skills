@@ -15,6 +15,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 SCHEMA_VERSION = "1.0"
+RUN_SCHEMA_VERSION = "2.0"
 KINDS = frozenset(
     {"context-signal-batch", "context-rule-candidate", "context-synthesis-run"}
 )
@@ -1164,7 +1165,8 @@ def _validate_run(run: dict[str, Any]) -> None:
         "result_summary",
     }
     _keys(run, required, set(), "context_synthesis_run")
-    if run["schema_version"] != SCHEMA_VERSION:
+    legacy_run = run["schema_version"] == SCHEMA_VERSION
+    if run["schema_version"] not in {SCHEMA_VERSION, RUN_SCHEMA_VERSION}:
         _fail("schema_version_unsupported")
     workflow_ref = _text(run["workflow_ref"], "workflow_ref")
     requested = _object(run["requested_scope"], "requested_scope")
@@ -1273,154 +1275,206 @@ def _validate_run(run: dict[str, Any]) -> None:
             != input_source["effective_authority_fingerprint"]
         ):
             _fail("operation_input_snapshot_mismatch")
-    plan = _object(run["triage_plan"], "triage_plan")
-    if set(plan) != {"target_batch_refs", "planned_candidate_ops"}:
-        _fail("triage_plan_schema_invalid")
-    if not isinstance(plan["target_batch_refs"], list) or not isinstance(
-        plan["planned_candidate_ops"], list
-    ):
-        _fail("triage_plan_collections_invalid")
-    for ref in plan["target_batch_refs"]:
-        _validate_kind_ref(ref, "context-signal-batch", "target_batch_ref")
-    if plan["target_batch_refs"] != sorted(set(plan["target_batch_refs"])):
-        _fail("target_batch_refs_not_canonical")
-    operation_sources = {
-        source["artifact_ref"]: source
-        for source in run["operation_input"]["input_sources"]
-    }
-    for batch_ref in plan["target_batch_refs"]:
-        operation_source = operation_sources.get(batch_ref)
-        snapshot_source = next(
-            (
+    if legacy_run:
+        plan = _object(run["triage_plan"], "triage_plan")
+        if set(plan) != {"target_batch_refs", "planned_candidate_ops"}:
+            _fail("triage_plan_schema_invalid")
+        if not isinstance(plan["target_batch_refs"], list) or not isinstance(
+            plan["planned_candidate_ops"], list
+        ):
+            _fail("triage_plan_collections_invalid")
+        for ref in plan["target_batch_refs"]:
+            _validate_kind_ref(ref, "context-signal-batch", "target_batch_ref")
+        if plan["target_batch_refs"] != sorted(set(plan["target_batch_refs"])):
+            _fail("target_batch_refs_not_canonical")
+        operation_sources = {
+            source["artifact_ref"]: source
+            for source in run["operation_input"]["input_sources"]
+        }
+        for batch_ref in plan["target_batch_refs"]:
+            operation_source = operation_sources.get(batch_ref)
+            snapshot_source = next(
+                (
+                    source
+                    for source in snapshot["referenced_sources"]
+                    if source["artifact_ref"] == batch_ref
+                    and source["source_kind"] == "signal_batch"
+                    and operation_source is not None
+                    and source["source_revision"] == operation_source["source_revision"]
+                ),
+                None,
+            )
+            if snapshot_source is None or operation_source is None:
+                _fail("target_batch_input_snapshot_mismatch")
+            if (
+                snapshot_source["content_hash"] != operation_source["content_hash"]
+                or snapshot_source["effective_authority_fingerprint"]
+                != operation_source["effective_authority_fingerprint"]
+            ):
+                _fail("target_batch_input_snapshot_mismatch")
+        operation_identities: list[str] = []
+        for operation in plan["planned_candidate_ops"]:
+            operation = _object(operation, "planned_candidate_op")
+            fields = {
+                "candidate_identity",
+                "candidate_ref",
+                "action",
+                "base_content_hash",
+                "expected_revision",
+                "related_preconditions",
+                "operation_id",
+                "planned_content_hash",
+                "planned_payload",
+                "write_request_meta",
+                "confirmed_result",
+            }
+            if set(operation) != fields:
+                _fail("planned_candidate_op_schema_invalid")
+            identity = _text(
+                operation["candidate_identity"], "planned_candidate_identity"
+            )
+            if (
+                not SHA256_RE.fullmatch(identity)
+                or not isinstance(operation["action"], str)
+                or operation["action"]
+                not in {"create", "update", "merge_into", "split_into", "reuse"}
+            ):
+                _fail("planned_candidate_op_identity_or_action_invalid")
+            _validate_ref(
+                operation["candidate_ref"],
+                "context-rule-candidate",
+                identity,
+                "candidate_ref",
+            )
+            operation_identities.append(identity)
+            for key in ("base_content_hash", "planned_content_hash"):
+                if operation[key] is not None and (
+                    not isinstance(operation[key], str)
+                    or not SHA256_RE.fullmatch(operation[key])
+                ):
+                    _fail(f"{key}_invalid")
+            if operation["expected_revision"] is not None:
+                _text(operation["expected_revision"], "expected_revision")
+            if operation["action"] == "reuse":
+                if (
+                    operation["planned_payload"] is not None
+                    or operation["base_content_hash"] is None
+                ):
+                    _fail("reuse_plan_invalid")
+                if operation["planned_content_hash"] != operation["base_content_hash"]:
+                    _fail("reuse_plan_hash_mismatch")
+            else:
+                payload = _object(operation["planned_payload"], "planned_payload")
+                _validate_candidate(payload)
+                if (
+                    payload.get("candidate_identity") != identity
+                    or payload.get("artifact_ref") != operation["candidate_ref"]
+                    or operation["planned_content_hash"]
+                    != hashlib.sha256(canonical_bytes(payload)).hexdigest()
+                ):
+                    _fail("planned_payload_hash_or_identity_mismatch")
+            _text(operation["operation_id"], "provider_operation_id")
+            meta = _object(operation["write_request_meta"], "write_request_meta")
+            if set(meta) != {
+                "source_ref",
+                "source_revision",
+                "approval_ref",
+                "approval_revision",
+                "change_reason",
+            }:
+                _fail("write_request_meta_schema_invalid")
+            for key, value in meta.items():
+                _text(value, f"write_request_meta.{key}")
+            if not isinstance(operation["related_preconditions"], list):
+                _fail("related_preconditions_invalid")
+            precondition_refs: list[str] = []
+            for precondition in operation["related_preconditions"]:
+                precondition = _object(precondition, "related_precondition")
+                if set(precondition) != {
+                    "candidate_ref",
+                    "expected_revision",
+                    "content_hash",
+                }:
+                    _fail("related_precondition_schema_invalid")
+                ref = _validate_kind_ref(
+                    precondition["candidate_ref"],
+                    "context-rule-candidate",
+                    "related_precondition_ref",
+                )
+                precondition_refs.append(ref)
+                _text(
+                    precondition["expected_revision"],
+                    "related_precondition.expected_revision",
+                )
+                if not isinstance(
+                    precondition["content_hash"], str
+                ) or not SHA256_RE.fullmatch(precondition["content_hash"]):
+                    _fail("related_precondition_hash_invalid")
+            if precondition_refs != sorted(set(precondition_refs)):
+                _fail("related_preconditions_not_canonical")
+            result = _object(operation["confirmed_result"], "confirmed_result")
+            if set(result) != {"artifact_ref", "storage_revision", "content_hash"}:
+                _fail("confirmed_result_schema_invalid")
+            if any(result[key] is not None for key in result) and not all(
+                isinstance(result[key], str) and result[key].strip() for key in result
+            ):
+                _fail("confirmed_result_incomplete")
+            if result["artifact_ref"] is not None and (
+                result["artifact_ref"] != operation["candidate_ref"]
+                or result["content_hash"] != operation["planned_content_hash"]
+            ):
+                _fail("confirmed_result_plan_mismatch")
+        if len(operation_identities) != len(set(operation_identities)):
+            _fail("duplicate_planned_candidate_identity")
+    else:
+        plan = _object(run["triage_plan"], "triage_plan")
+        if set(plan) != {"target_batch_refs", "candidate_refs"}:
+            _fail("triage_plan_schema_invalid")
+        if not isinstance(plan["target_batch_refs"], list) or not isinstance(
+            plan["candidate_refs"], list
+        ):
+            _fail("triage_plan_collections_invalid")
+        if plan["target_batch_refs"] != sorted(set(plan["target_batch_refs"])):
+            _fail("target_batch_refs_not_canonical")
+        if plan["candidate_refs"] != sorted(set(plan["candidate_refs"])):
+            _fail("candidate_refs_not_canonical")
+        for ref in plan["target_batch_refs"]:
+            _validate_kind_ref(ref, "context-signal-batch", "target_batch_ref")
+        for ref in plan["candidate_refs"]:
+            _validate_kind_ref(ref, "context-rule-candidate", "candidate_ref")
+            matches = [
                 source
                 for source in snapshot["referenced_sources"]
-                if source["artifact_ref"] == batch_ref
-                and source["source_kind"] == "signal_batch"
-                and operation_source is not None
-                and source["source_revision"] == operation_source["source_revision"]
-            ),
-            None,
-        )
-        if snapshot_source is None or operation_source is None:
-            _fail("target_batch_input_snapshot_mismatch")
-        if (
-            snapshot_source["content_hash"] != operation_source["content_hash"]
-            or snapshot_source["effective_authority_fingerprint"]
-            != operation_source["effective_authority_fingerprint"]
-        ):
-            _fail("target_batch_input_snapshot_mismatch")
-    operation_identities: list[str] = []
-    for operation in plan["planned_candidate_ops"]:
-        operation = _object(operation, "planned_candidate_op")
-        fields = {
-            "candidate_identity",
-            "candidate_ref",
-            "action",
-            "base_content_hash",
-            "expected_revision",
-            "related_preconditions",
-            "operation_id",
-            "planned_content_hash",
-            "planned_payload",
-            "write_request_meta",
-            "confirmed_result",
+                if source["artifact_ref"] == ref
+                and source["source_kind"] == "candidate"
+            ]
+            if len(matches) != 1:
+                _fail("run_candidate_missing_from_snapshot")
+        operation_sources = {
+            source["artifact_ref"]: source
+            for source in run["operation_input"]["input_sources"]
         }
-        if set(operation) != fields:
-            _fail("planned_candidate_op_schema_invalid")
-        identity = _text(operation["candidate_identity"], "planned_candidate_identity")
-        if (
-            not SHA256_RE.fullmatch(identity)
-            or not isinstance(operation["action"], str)
-            or operation["action"]
-            not in {"create", "update", "merge_into", "split_into", "reuse"}
-        ):
-            _fail("planned_candidate_op_identity_or_action_invalid")
-        _validate_ref(
-            operation["candidate_ref"],
-            "context-rule-candidate",
-            identity,
-            "candidate_ref",
-        )
-        operation_identities.append(identity)
-        for key in ("base_content_hash", "planned_content_hash"):
-            if operation[key] is not None and (
-                not isinstance(operation[key], str)
-                or not SHA256_RE.fullmatch(operation[key])
-            ):
-                _fail(f"{key}_invalid")
-        if operation["expected_revision"] is not None:
-            _text(operation["expected_revision"], "expected_revision")
-        if operation["action"] == "reuse":
-            if (
-                operation["planned_payload"] is not None
-                or operation["base_content_hash"] is None
-            ):
-                _fail("reuse_plan_invalid")
-            if operation["planned_content_hash"] != operation["base_content_hash"]:
-                _fail("reuse_plan_hash_mismatch")
-        else:
-            payload = _object(operation["planned_payload"], "planned_payload")
-            _validate_candidate(payload)
-            if (
-                payload.get("candidate_identity") != identity
-                or payload.get("artifact_ref") != operation["candidate_ref"]
-                or operation["planned_content_hash"]
-                != hashlib.sha256(canonical_bytes(payload)).hexdigest()
-            ):
-                _fail("planned_payload_hash_or_identity_mismatch")
-        _text(operation["operation_id"], "provider_operation_id")
-        meta = _object(operation["write_request_meta"], "write_request_meta")
-        if set(meta) != {
-            "source_ref",
-            "source_revision",
-            "approval_ref",
-            "approval_revision",
-            "change_reason",
-        }:
-            _fail("write_request_meta_schema_invalid")
-        for key, value in meta.items():
-            _text(value, f"write_request_meta.{key}")
-        if not isinstance(operation["related_preconditions"], list):
-            _fail("related_preconditions_invalid")
-        precondition_refs: list[str] = []
-        for precondition in operation["related_preconditions"]:
-            precondition = _object(precondition, "related_precondition")
-            if set(precondition) != {
-                "candidate_ref",
-                "expected_revision",
-                "content_hash",
-            }:
-                _fail("related_precondition_schema_invalid")
-            ref = _validate_kind_ref(
-                precondition["candidate_ref"],
-                "context-rule-candidate",
-                "related_precondition_ref",
+        for batch_ref in plan["target_batch_refs"]:
+            operation_source = operation_sources.get(batch_ref)
+            snapshot_source = next(
+                (
+                    source
+                    for source in snapshot["referenced_sources"]
+                    if source["artifact_ref"] == batch_ref
+                    and source["source_kind"] == "signal_batch"
+                    and operation_source is not None
+                    and source["source_revision"] == operation_source["source_revision"]
+                ),
+                None,
             )
-            precondition_refs.append(ref)
-            _text(
-                precondition["expected_revision"],
-                "related_precondition.expected_revision",
-            )
-            if not isinstance(
-                precondition["content_hash"], str
-            ) or not SHA256_RE.fullmatch(precondition["content_hash"]):
-                _fail("related_precondition_hash_invalid")
-        if precondition_refs != sorted(set(precondition_refs)):
-            _fail("related_preconditions_not_canonical")
-        result = _object(operation["confirmed_result"], "confirmed_result")
-        if set(result) != {"artifact_ref", "storage_revision", "content_hash"}:
-            _fail("confirmed_result_schema_invalid")
-        if any(result[key] is not None for key in result) and not all(
-            isinstance(result[key], str) and result[key].strip() for key in result
-        ):
-            _fail("confirmed_result_incomplete")
-        if result["artifact_ref"] is not None and (
-            result["artifact_ref"] != operation["candidate_ref"]
-            or result["content_hash"] != operation["planned_content_hash"]
-        ):
-            _fail("confirmed_result_plan_mismatch")
-    if len(operation_identities) != len(set(operation_identities)):
-        _fail("duplicate_planned_candidate_identity")
+            if snapshot_source is None or operation_source is None:
+                _fail("target_batch_input_snapshot_mismatch")
+            if (
+                snapshot_source["content_hash"] != operation_source["content_hash"]
+                or snapshot_source["effective_authority_fingerprint"]
+                != operation_source["effective_authority_fingerprint"]
+            ):
+                _fail("target_batch_input_snapshot_mismatch")
     summary = _object(run["result_summary"], "result_summary")
     if set(summary) != {"status", "zero_change_reason", "unresolved_and_handoff_refs"}:
         _fail("result_summary_schema_invalid")
@@ -1439,14 +1493,17 @@ def _validate_run(run: dict[str, Any]) -> None:
         if (
             run["scan_completeness"] != "complete"
             or summary["zero_change_reason"] not in ZERO_CHANGE_REASONS
-            or any(op["action"] != "reuse" for op in plan["planned_candidate_ops"])
+        ):
+            _fail("zero_change_reason_invalid")
+        if legacy_run and any(
+            op["action"] != "reuse" for op in plan["planned_candidate_ops"]
         ):
             _fail("zero_change_reason_invalid")
     elif summary["zero_change_reason"] is not None:
         _fail("zero_change_reason_unexpected")
     if summary["status"] == "completed" and run["scan_completeness"] != "complete":
         _fail("incomplete_scan_cannot_complete")
-    if summary["status"] in {"completed", "completed_zero_changes"}:
+    if legacy_run and summary["status"] in {"completed", "completed_zero_changes"}:
         if any(
             not all(
                 operation["confirmed_result"].get(key)
@@ -1468,7 +1525,9 @@ def _validate_run(run: dict[str, Any]) -> None:
                 for handoff in payload["handoff_records"]
             ):
                 _fail("completed_run_has_unresolved_required_handoff")
-    if summary["status"] == "completed" and not plan["planned_candidate_ops"]:
+    if summary["status"] == "completed" and not (
+        plan["planned_candidate_ops"] if legacy_run else plan["candidate_refs"]
+    ):
         _fail("zero_candidate_run_requires_zero_change_status")
     if summary["status"] == "in_progress" and run["scan_completeness"] == "failed":
         _fail("failed_scan_cannot_be_in_progress")
@@ -1602,7 +1661,7 @@ def completion_check(
     run: dict[str, Any],
     *,
     root_binding: str,
-    provider_readbacks: list[dict[str, Any]] | None = None,
+    artifact_readbacks: list[dict[str, Any]] | None = None,
     run_readback_revision: str | None = None,
 ) -> dict[str, Any]:
     """Check persisted evidence against readbacks bound to the supplied root context."""
@@ -1611,20 +1670,21 @@ def completion_check(
         root_binding = _text(root_binding, "root_binding")
     except ContractError as exc:
         return {"complete": False, "status": "invalid", "reason": str(exc)}
+    legacy_run = run["schema_version"] == SCHEMA_VERSION
     summary = run["result_summary"]
     if summary["status"] in {"blocked_incomplete", "in_progress"}:
         return {"complete": False, "status": "incomplete", "reason": summary["status"]}
     if run["scan_completeness"] != "complete":
         return {"complete": False, "status": "incomplete", "reason": "scan_incomplete"}
-    if not isinstance(provider_readbacks, list):
+    if not isinstance(artifact_readbacks, list):
         return {
             "complete": False,
             "status": "unverifiable",
-            "reason": "provider_readbacks_required",
+            "reason": "artifact_readbacks_required",
         }
 
     readback_index: dict[tuple[str, str], dict[str, Any]] = {}
-    for value in provider_readbacks:
+    for value in artifact_readbacks:
         if (
             not isinstance(value, dict)
             or not isinstance(value.get("artifact_ref"), str)
@@ -1638,14 +1698,14 @@ def completion_check(
             return {
                 "complete": False,
                 "status": "unverifiable",
-                "reason": "provider_readback_invalid",
+                "reason": "artifact_readback_invalid",
             }
         key = (value["artifact_ref"], value["revision"])
         if key in readback_index:
             return {
                 "complete": False,
                 "status": "unverifiable",
-                "reason": "provider_readback_revision_duplicated",
+                "reason": "artifact_readback_revision_duplicated",
             }
         try:
             content_hash = hashlib.sha256(value["content"].encode("utf-8")).hexdigest()
@@ -1653,13 +1713,13 @@ def completion_check(
             return {
                 "complete": False,
                 "status": "unverifiable",
-                "reason": "provider_readback_content_invalid",
+                "reason": "artifact_readback_content_invalid",
             }
         if content_hash != value["sha256"]:
             return {
                 "complete": False,
                 "status": "unverifiable",
-                "reason": "provider_readback_hash_mismatch",
+                "reason": "artifact_readback_hash_mismatch",
             }
         readback_index[key] = value
 
@@ -1721,7 +1781,7 @@ def completion_check(
                 "reason": (
                     "target_batch_readback_missing"
                     if source["artifact_ref"] in run["triage_plan"]["target_batch_refs"]
-                    else "snapshot_source_provider_readback_mismatch"
+                    else "snapshot_source_artifact_readback_mismatch"
                 ),
             }
     for source in run["operation_input"]["input_sources"]:
@@ -1794,96 +1854,143 @@ def completion_check(
                 "reason": "target_batch_readback_mismatch",
             }
 
-    for operation in run["triage_plan"]["planned_candidate_ops"]:
-        result = operation["confirmed_result"]
-        if not all(
-            result.get(key)
-            for key in ("artifact_ref", "storage_revision", "content_hash")
-        ):
-            return {
-                "complete": False,
-                "status": "incomplete",
-                "reason": "candidate_readback_missing",
-            }
-        if result["content_hash"] != operation["planned_content_hash"]:
-            return {
-                "complete": False,
-                "status": "incomplete",
-                "reason": "candidate_readback_hash_mismatch",
-            }
-        readback = exact_readback(
-            result["artifact_ref"],
-            result["storage_revision"],
-            result["content_hash"],
-            context_artifact=True,
-            expected_kind="context-rule-candidate",
-        )
-        if readback is None:
-            return {
-                "complete": False,
-                "status": "unverifiable",
-                "reason": "candidate_provider_readback_mismatch",
-            }
-        try:
-            candidate = parse_canonical_json(
-                readback["content"].encode("utf-8", "strict")
-            )
-            validate_artifact(candidate, "context-rule-candidate")
-        except (ContractError, UnicodeError):
-            return {
-                "complete": False,
-                "status": "unverifiable",
-                "reason": "candidate_readback_content_invalid",
-            }
-        if (
-            candidate["artifact_ref"] != operation["candidate_ref"]
-            or candidate["candidate_identity"] != operation["candidate_identity"]
-            or hashlib.sha256(readback["content"].encode("utf-8")).hexdigest()
-            != result["content_hash"]
-        ):
-            return {
-                "complete": False,
-                "status": "unverifiable",
-                "reason": "candidate_readback_content_mismatch",
-            }
-        if operation["expected_revision"] is not None:
-            base_readback = exact_readback(
-                operation["candidate_ref"],
-                operation["expected_revision"],
-                operation["base_content_hash"],
+    candidates_to_verify: list[dict[str, Any]] = []
+    if legacy_run:
+        for operation in run["triage_plan"]["planned_candidate_ops"]:
+            result = operation["confirmed_result"]
+            if not all(
+                result.get(key)
+                for key in ("artifact_ref", "storage_revision", "content_hash")
+            ):
+                return {
+                    "complete": False,
+                    "status": "incomplete",
+                    "reason": "candidate_readback_missing",
+                }
+            if result["content_hash"] != operation["planned_content_hash"]:
+                return {
+                    "complete": False,
+                    "status": "incomplete",
+                    "reason": "candidate_readback_hash_mismatch",
+                }
+            readback = exact_readback(
+                result["artifact_ref"],
+                result["storage_revision"],
+                result["content_hash"],
                 context_artifact=True,
                 expected_kind="context-rule-candidate",
             )
-            if base_readback is None:
+            if readback is None:
                 return {
                     "complete": False,
                     "status": "unverifiable",
-                    "reason": "candidate_base_readback_mismatch",
+                    "reason": "candidate_artifact_readback_mismatch",
                 }
-        for precondition in operation["related_preconditions"]:
-            if (
-                exact_readback(
-                    precondition["candidate_ref"],
-                    precondition["expected_revision"],
-                    precondition["content_hash"],
-                    context_artifact=True,
-                    expected_kind="context-rule-candidate",
+            try:
+                candidate = parse_canonical_json(
+                    readback["content"].encode("utf-8", "strict")
                 )
-                is None
+                validate_artifact(candidate, "context-rule-candidate")
+            except (ContractError, UnicodeError):
+                return {
+                    "complete": False,
+                    "status": "unverifiable",
+                    "reason": "candidate_readback_content_invalid",
+                }
+            if (
+                candidate["artifact_ref"] != operation["candidate_ref"]
+                or candidate["candidate_identity"] != operation["candidate_identity"]
+                or hashlib.sha256(readback["content"].encode("utf-8")).hexdigest()
+                != result["content_hash"]
             ):
                 return {
                     "complete": False,
                     "status": "unverifiable",
-                    "reason": "related_candidate_readback_mismatch",
+                    "reason": "candidate_readback_content_mismatch",
                 }
-        if operation["planned_payload"] is not None and readback[
-            "content"
-        ] != canonical_bytes(operation["planned_payload"]).decode("utf-8"):
-            return {
-                "complete": False,
-                "status": "incomplete",
-                "reason": "candidate_readback_differs_from_plan",
-            }
+            if operation["expected_revision"] is not None:
+                base_readback = exact_readback(
+                    operation["candidate_ref"],
+                    operation["expected_revision"],
+                    operation["base_content_hash"],
+                    context_artifact=True,
+                    expected_kind="context-rule-candidate",
+                )
+                if base_readback is None:
+                    return {
+                        "complete": False,
+                        "status": "unverifiable",
+                        "reason": "candidate_base_readback_mismatch",
+                    }
+            for precondition in operation["related_preconditions"]:
+                if (
+                    exact_readback(
+                        precondition["candidate_ref"],
+                        precondition["expected_revision"],
+                        precondition["content_hash"],
+                        context_artifact=True,
+                        expected_kind="context-rule-candidate",
+                    )
+                    is None
+                ):
+                    return {
+                        "complete": False,
+                        "status": "unverifiable",
+                        "reason": "related_candidate_readback_mismatch",
+                    }
+            if operation["planned_payload"] is not None and readback[
+                "content"
+            ] != canonical_bytes(operation["planned_payload"]).decode("utf-8"):
+                return {
+                    "complete": False,
+                    "status": "incomplete",
+                    "reason": "candidate_readback_differs_from_plan",
+                }
+            candidates_to_verify.append(candidate)
+    else:
+        for candidate_ref in run["triage_plan"]["candidate_refs"]:
+            matching_sources = [
+                source
+                for source in snapshot_sources.get(candidate_ref, [])
+                if source["source_kind"] == "candidate"
+            ]
+            if len(matching_sources) != 1:
+                return {
+                    "complete": False,
+                    "status": "unverifiable",
+                    "reason": "run_candidate_snapshot_missing",
+                }
+            source = matching_sources[0]
+            readback = exact_readback(
+                candidate_ref,
+                source["source_revision"],
+                source["content_hash"],
+                context_artifact=True,
+                expected_kind="context-rule-candidate",
+            )
+            if readback is None:
+                return {
+                    "complete": False,
+                    "status": "unverifiable",
+                    "reason": "candidate_artifact_readback_mismatch",
+                }
+            try:
+                candidate = parse_canonical_json(readback["content"])
+                validate_artifact(candidate, "context-rule-candidate")
+            except ContractError:
+                return {
+                    "complete": False,
+                    "status": "unverifiable",
+                    "reason": "candidate_readback_content_invalid",
+                }
+            if candidate["artifact_ref"] != candidate_ref:
+                return {
+                    "complete": False,
+                    "status": "unverifiable",
+                    "reason": "candidate_readback_content_mismatch",
+                }
+            candidates_to_verify.append(candidate)
+    for candidate in candidates_to_verify:
         for link in candidate["evidence_links"]:
             if link["link_kind"] == "direct_source_ref":
                 if (
@@ -2032,7 +2139,7 @@ def completion_check(
                     return {
                         "complete": False,
                         "status": "unverifiable",
-                        "reason": "handoff_provider_readback_mismatch",
+                        "reason": "handoff_artifact_readback_mismatch",
                     }
     if not isinstance(run_readback_revision, str) or not run_readback_revision:
         return {
@@ -2054,13 +2161,13 @@ def completion_check(
         return {
             "complete": False,
             "status": "unverifiable",
-            "reason": "run_provider_readback_mismatch",
+            "reason": "run_artifact_readback_mismatch",
         }
     return {
         "complete": True,
         "status": "complete",
         "readback_required": True,
-        "reason": "provider_readbacks_verified",
+        "reason": "artifact_readbacks_verified",
     }
 
 
@@ -2161,6 +2268,14 @@ def project_artifact(
         )
     else:
         plan = row["triage_plan"]
+        candidate_refs = (
+            plan["candidate_refs"]
+            if row["schema_version"] == RUN_SCHEMA_VERSION
+            else [
+                operation["candidate_ref"]
+                for operation in plan["planned_candidate_ops"]
+            ]
+        )
         projection.update(
             {
                 "workflow_ref": row["workflow_ref"],
@@ -2169,45 +2284,12 @@ def project_artifact(
                 "scan_completeness": row["scan_completeness"],
                 "snapshot_hash": row["snapshot"]["snapshot_hash"],
                 "target_batch_refs": plan["target_batch_refs"],
-                "planned_candidate_ops": [
-                    {
-                        "candidate_identity": operation["candidate_identity"],
-                        "candidate_ref": operation["candidate_ref"],
-                        "action": operation["action"],
-                        "base_content_hash": operation["base_content_hash"],
-                        "planned_content_hash": operation["planned_content_hash"],
-                        "confirmed_result": operation["confirmed_result"],
-                    }
-                    for operation in plan["planned_candidate_ops"][:item_limit]
-                ],
-                "planned_candidate_ops_omitted": max(
-                    0, len(plan["planned_candidate_ops"]) - item_limit
-                ),
+                "candidate_refs": candidate_refs[:item_limit],
+                "candidate_refs_omitted": max(0, len(candidate_refs) - item_limit),
                 "result_summary": row["result_summary"],
             }
         )
     return projection
-
-
-def select_run_operations(
-    run: dict[str, Any], candidate_identities: Iterable[str]
-) -> list[dict[str, Any]]:
-    """Return only requested planned operations and their payloads from a validated run."""
-    requested = list(candidate_identities)
-    if not requested or not all(
-        isinstance(item, str) and SHA256_RE.fullmatch(item) for item in requested
-    ):
-        _fail("candidate_identities_invalid")
-    if len(requested) != len(set(requested)):
-        _fail("candidate_identities_duplicated")
-    operations = {
-        item["candidate_identity"]: item
-        for item in run.get("triage_plan", {}).get("planned_candidate_ops", [])
-    }
-    missing = sorted(set(requested) - set(operations))
-    if missing:
-        _fail("planned_candidate_operations_missing")
-    return [operations[identity] for identity in requested]
 
 
 def select_batch_signals(
@@ -2311,14 +2393,6 @@ def handle(request: Any) -> dict[str, Any]:
                     excerpt_chars=request.get("excerpt_chars", 240),
                 ),
             }
-        if operation == "select_run_operations":
-            run = validate_artifact(request.get("run"), "context-synthesis-run")
-            return {
-                "status": "ok",
-                "operations": select_run_operations(
-                    run, request.get("candidate_identities", [])
-                ),
-            }
         if operation == "select_batch_signals":
             batch = validate_artifact(request.get("batch"), "context-signal-batch")
             return {
@@ -2331,7 +2405,7 @@ def handle(request: Any) -> dict[str, Any]:
             return completion_check(
                 request.get("run"),
                 root_binding=request.get("root_binding"),
-                provider_readbacks=request.get("provider_readbacks"),
+                artifact_readbacks=request.get("artifact_readbacks"),
                 run_readback_revision=request.get("run_readback_revision"),
             )
         _fail("operation_invalid")

@@ -9,6 +9,7 @@ const { spawnSync } = require("node:child_process");
 const { test } = require("node:test");
 
 const ROOT = path.resolve(__dirname, "..");
+const PYTHON = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
 const JS = fs.readFileSync(path.join(ROOT, "assets", "form.js"), "utf8");
 const end = "  setup();\n})();";
 assert.ok(JS.endsWith(end + "\n"), "production code shape changed");
@@ -49,7 +50,7 @@ function generatedForm(source) {
     const input = path.join(dir, "questions.json");
     const output = path.join(dir, "questions.html");
     fs.writeFileSync(input, JSON.stringify(source), "utf8");
-    const run = spawnSync("python", [
+    const run = spawnSync(PYTHON, [
       path.join(ROOT, "scripts", "build_form.py"),
       "--input",
       input,

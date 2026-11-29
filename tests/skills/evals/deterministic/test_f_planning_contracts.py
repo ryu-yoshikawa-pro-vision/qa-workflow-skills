@@ -841,8 +841,8 @@ class QaPlanningContractTests(unittest.TestCase):
         validate = load_validator("test-architecture-design")
         text, expected = eval_case("test-architecture-design", "TAD-OUT-001")
         broken = text.replace(
-            "| arch-r1 | QA architecture owner |",
-            "| arch-r0 | QA architecture owner |",
+            "| arch-r1 | 依頼者 |",
+            "| arch-r0 | 依頼者 |",
             1,
         )
         self.assertEqual(
@@ -915,7 +915,7 @@ class QaPlanningContractTests(unittest.TestCase):
                     self.assertIn(placeholder, str(dependency_evidence))
 
         approval_section = "## 承認"
-        for field in ("承認主体・role", "承認証拠ref"):
+        for field in ("回答者", "回答・承認ref"):
             for placeholder in placeholders:
                 with self.subTest(approval_field=field, placeholder=placeholder):
                     broken_approval = update_markdown_row(
@@ -934,6 +934,19 @@ class QaPlanningContractTests(unittest.TestCase):
                     self.assertTrue(
                         any(row.get(field) == placeholder for row in approval_evidence)
                     )
+
+        optional_role = update_markdown_row(
+            text,
+            "orders-release-q4",
+            {"role（正式権限が必要な場合のみ）": "-"},
+            approval_section,
+        )
+        self.assertEqual(
+            assertion_status(
+                validate(optional_role, expected, "TAD-OUT-001"), "TAD-D013"
+            ),
+            "pass",
+        )
 
         blocked, blocked_expected = eval_case("test-architecture-design", "TAD-OUT-002")
         blocked_result = validate(blocked, blocked_expected, "TAD-OUT-002")

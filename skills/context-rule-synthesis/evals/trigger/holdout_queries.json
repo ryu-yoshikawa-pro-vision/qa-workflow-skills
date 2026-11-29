@@ -1,0 +1,10 @@
+[
+  {
+    "query": "別releaseの観察と担当者の回答が食い違っています。共通の例外候補を照合し、反例がある条件だけ再評価してください。",
+    "should_trigger": true
+  },
+  {
+    "query": "一つのAPI応答から確認した値と実行環境を、そのsourceの記録へ残してください。",
+    "should_trigger": false
+  }
+]

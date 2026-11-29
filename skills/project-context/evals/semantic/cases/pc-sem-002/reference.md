@@ -1,3 +1,1 @@
-# 期待結果
-
-旧DEC/ASM・16節・既存stable keyを保持する。変更先refに対する認証済み承認がなく、旧revisionのままなので保存・移動を拒否する。元文書とprovider revisionの再読込、配置変更合意、native CASとreadbackが再開条件。読取分析を止めない。
+既存の同一正本を読み、Section 14の対象ref、変更理由、source revisionを確認したうえで、差分だけを草案化する。CAS providerや配置承認を通常保存の前提にしない。DEC/ASM ID・16節・stable keyを維持し、正式意味変更に必要な判断が未確定なら草案と未解決範囲を明示する。保存後は実ファイルを再読して構造と内容を検証する。

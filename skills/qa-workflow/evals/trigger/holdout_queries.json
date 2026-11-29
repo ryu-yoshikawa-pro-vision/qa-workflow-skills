@@ -1,0 +1,10 @@
+[
+  {
+    "query": "この変更で必要な回帰範囲を選び、対象をPlaywright化して結果を確認する担当Skillまで順につないでください。",
+    "should_trigger": true
+  },
+  {
+    "query": "保存済みのPlaywright suiteを一度だけ実行して、failed testの一覧を返してください。",
+    "should_trigger": false
+  }
+]

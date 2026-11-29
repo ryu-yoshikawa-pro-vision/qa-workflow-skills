@@ -32,7 +32,7 @@ def owner_scope(content: str, *, skill: str = "context-rule-synthesis") -> dict:
             "owner_verification": {
                 "stored_content": content,
                 "readback": {"content": content},
-                "provider_readbacks": [
+                "artifact_readbacks": [
                     {
                         "artifact_ref": "context-rule-candidate/" + "b" * 64 + ".json",
                         "revision": "r1",
@@ -184,31 +184,8 @@ def _sized_run(
             "effective_authority_fingerprint": None,
         },
     ]
-    operation = {
-        "candidate_identity": candidate["candidate_identity"],
-        "candidate_ref": candidate["artifact_ref"],
-        "action": "reuse",
-        "base_content_hash": candidate_readback["sha256"],
-        "expected_revision": candidate_readback["revision"],
-        "related_preconditions": [],
-        "operation_id": f"reuse-{candidate['candidate_identity']}",
-        "planned_content_hash": candidate_readback["sha256"],
-        "planned_payload": None,
-        "write_request_meta": {
-            "source_ref": candidate["artifact_ref"],
-            "source_revision": candidate_readback["revision"],
-            "approval_ref": "no-change",
-            "approval_revision": "no-change",
-            "change_reason": "verified unchanged candidate",
-        },
-        "confirmed_result": {
-            "artifact_ref": candidate["artifact_ref"],
-            "storage_revision": candidate_readback["revision"],
-            "content_hash": candidate_readback["sha256"],
-        },
-    }
     run["triage_plan"]["target_batch_refs"] = [signal_batch["artifact_ref"]]
-    run["triage_plan"]["planned_candidate_ops"] = [operation]
+    run["triage_plan"]["candidate_refs"] = [candidate["artifact_ref"]]
     run["result_summary"] = {
         "status": "completed_zero_changes",
         "zero_change_reason": "no_related_candidates",
@@ -299,7 +276,7 @@ def _run_scope(
         "readback": run_readback,
         "expected_revision": run_readback["revision"],
         "root_binding": root_binding,
-        "provider_readbacks": [
+        "artifact_readbacks": [
             candidate_readback,
             signal_batch_readback,
             run_readback,
@@ -481,7 +458,6 @@ class ContextRuntimeTransportTests(unittest.TestCase):
                 }
             )
             self.assertEqual(initialized["status"], "created")
-            state_revision = initialized["state_revision"]
             for index, (target_bytes, item) in enumerate(
                 zip(sizes, prepared, strict=True), start=1
             ):
@@ -500,7 +476,6 @@ class ContextRuntimeTransportTests(unittest.TestCase):
                         "operation": "record-signal-attempt",
                         "workflow_state_root": workflow_state_root,
                         "workflow_ref": workflow_ref,
-                        "expected_revision": state_revision,
                         "artifact_root": str(root),
                         "record": {
                             "attempt_id": hashlib.sha256(
@@ -537,7 +512,6 @@ class ContextRuntimeTransportTests(unittest.TestCase):
                     }
                 )
                 self.assertEqual(signal_state["status"], "written", signal_state)
-                state_revision = signal_state["state_revision"]
                 scopes.append(
                     _signal_scope(
                         batch,
@@ -575,7 +549,6 @@ class ContextRuntimeTransportTests(unittest.TestCase):
                         "operation": "record-synthesis-run",
                         "workflow_state_root": workflow_state_root,
                         "workflow_ref": workflow_ref,
-                        "expected_revision": state_revision,
                         "artifact_root": str(root),
                         "run_ref": run["artifact_ref"],
                         "run_revision": run_readback["revision"],
@@ -585,7 +558,6 @@ class ContextRuntimeTransportTests(unittest.TestCase):
                     }
                 )
                 self.assertEqual(state_result["status"], "written", state_result)
-                state_revision = state_result["state_revision"]
                 scopes.append(
                     _run_scope(
                         run,

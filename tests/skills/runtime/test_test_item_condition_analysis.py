@@ -17,7 +17,6 @@ sys.path.insert(0, str(ITEM_SCRIPTS))
 sys.path.insert(0, str(CONDITION_SCRIPTS))
 sys.path.insert(0, str(QA_WORKFLOW_SCRIPTS))
 
-from artifact_graph import _validate_claim_details  # noqa: E402
 from candidate_support import (  # noqa: E402
     MAX_INPUT_BYTES,
     ContractError,
@@ -48,27 +47,13 @@ def _refresh_artifact_fingerprint(artifact):
     return artifact
 
 
-def _stored_readback(artifact, *, owner, artifact_ref, revision=None):
-    """Simulate a provider that stores bytes and reports the hash of what it reads back.
-
-    Mirrors A's local baseline: content_hash is the SHA-256 of the stored bytes and
-    the provider revision is a separate "sha256:"-prefixed provider-owned value.
-    """
-    stored = json.dumps(
-        artifact, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
+def _saved_json(artifact):
+    """Round-trip one ordinary JSON artifact and return the parsed file."""
+    stored = canonical_bytes(artifact)
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "artifact.json"
         path.write_bytes(stored)
-        read_back = path.read_bytes()
-    digest = hashlib.sha256(read_back).hexdigest()
-    return {
-        "owner": owner,
-        "scope": artifact["scope"],
-        "artifact_ref": artifact_ref,
-        "revision": revision or f"sha256:{digest}",
-        "content_hash": digest,
-    }
+        return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _feature_analysis(snapshot, status):
@@ -396,8 +381,6 @@ def item_request(
     feature_snapshot=None,
     sources=None,
     previous=None,
-    expected=None,
-    current=None,
     retirements=None,
     artifact_ref="item-candidates:shop",
 ):
@@ -405,20 +388,17 @@ def item_request(
     source_rows = sources or [_feature_ref_for(snapshot), spec_ref()]
     if not any(row["owner"] == "feature-analysis" for row in source_rows):
         source_rows = [*source_rows, feature_ref()]
-    return {
+    request = {
         "operation": "materialize",
         "scope": "project:shop",
         "artifact_ref": artifact_ref,
         "feature_inventory": snapshot,
         "source_refs": source_rows,
-        "expected_revision": expected,
-        "current_revision": current,
-        "approval_ref": None,
-        "required_permission": "owner_artifact_write",
         "previous_artifact": previous,
         "candidates": candidates or [],
         "retirements": retirements or [],
     }
+    return request
 
 
 def condition_candidate(
@@ -470,8 +450,6 @@ def condition_request(
     feature_snapshot=None,
     sources=None,
     previous=None,
-    expected=None,
-    current=None,
     retirements=None,
     artifact_ref="condition-candidates:shop",
 ):
@@ -479,20 +457,17 @@ def condition_request(
     source_rows = sources or [_feature_ref_for(snapshot), spec_ref()]
     if not any(row["owner"] == "feature-analysis" for row in source_rows):
         source_rows = [*source_rows, feature_ref()]
-    return {
+    request = {
         "operation": "materialize",
         "scope": "project:shop",
         "artifact_ref": artifact_ref,
         "feature_inventory": snapshot,
         "source_refs": source_rows,
-        "expected_revision": expected,
-        "current_revision": current,
-        "approval_ref": None,
-        "required_permission": "owner_artifact_write",
         "previous_artifact": previous,
         "candidates": candidates or [],
         "retirements": retirements or [],
     }
+    return request
 
 
 def _materialize_item(request):
@@ -545,8 +520,7 @@ class TestItemAnalysisContract(unittest.TestCase):
         self.assertEqual(rows["ITEM-001"]["name"], rows["ITEM-002"]["name"])
         self.assertEqual(len(artifact["id_history"]), 2)
         self.assertEqual(result["status"], "candidate_ready_unpersisted")
-        self.assertFalse(result["write_precondition"]["performed"])
-        self.assertTrue(result["write_precondition"]["requires_provider_native_cas"])
+        self.assertNotIn("write_precondition", result)
 
     def test_cycle_unknown_parent_missing_source_and_manual_id_are_rejected(self):
         cyclic = item_request(
@@ -622,8 +596,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                     )
                 ],
                 previous=item_first["candidate"],
-                expected="provider-r1",
-                current="provider-r1",
             )
         )
         self.assertEqual(item_replay["status"], "no_change")
@@ -647,10 +619,6 @@ class TestItemAnalysisContract(unittest.TestCase):
             "not_measurable_incomplete_population",
         )
         self.assertIsNone(item_replay["item_candidate_coverage"]["rate"])
-        self.assertEqual(
-            item_replay["write_precondition"],
-            {"performed": False, "provider_selected": False},
-        )
         self.assertEqual(item_replay["candidate"], item_first["candidate"])
 
         condition_first = _materialize_condition(
@@ -691,17 +659,11 @@ class TestItemAnalysisContract(unittest.TestCase):
                     )
                 ],
                 previous=condition_first["candidate"],
-                expected="provider-r1",
-                current="provider-r1",
             )
         )
         self.assertEqual(condition_replay["status"], "no_change")
         self.assertEqual(condition_replay["analysis_status"], "incomplete")
         self.assertEqual(condition_replay["issues"], condition_first["issues"])
-        self.assertEqual(
-            condition_replay["write_precondition"],
-            {"performed": False, "provider_selected": False},
-        )
         self.assertEqual(condition_replay["candidate"], condition_first["candidate"])
 
         crosscheck_first = run_conditions(
@@ -760,8 +722,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                             )
                         ],
                         previous=item_first["candidate"],
-                        expected="provider-r1",
-                        current="provider-r1",
                     )
                 )
                 self.assertEqual(item_replay["status"], "no_change")
@@ -794,8 +754,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                             )
                         ],
                         previous=condition_first["candidate"],
-                        expected="provider-r1",
-                        current="provider-r1",
                     )
                 )
                 self.assertEqual(condition_replay["status"], "no_change")
@@ -826,8 +784,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                 )
             ],
             previous=item["candidate"],
-            expected="provider-r1",
-            current="provider-r1",
         )
         item_replay = run_items(item_request_again)
         item_second_replay = run_items(
@@ -841,8 +797,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                     )
                 ],
                 previous=item_replay["candidate"],
-                expected="provider-r2",
-                current="provider-r2",
             )
         )
         self.assertEqual(item_replay["status"], "no_change")
@@ -858,10 +812,6 @@ class TestItemAnalysisContract(unittest.TestCase):
             item_replay["candidate"]["history"], item["candidate"]["history"]
         )
         self.assertEqual(item_replay, item_second_replay)
-        self.assertEqual(
-            item_replay["write_precondition"],
-            {"performed": False, "provider_selected": False},
-        )
 
         condition = _materialize_condition(
             condition_request(candidates=[condition_candidate("stable")])
@@ -874,8 +824,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                     )
                 ],
                 previous=condition["candidate"],
-                expected="provider-r1",
-                current="provider-r1",
             )
         )
         self.assertEqual(condition_replay["status"], "no_change")
@@ -900,15 +848,9 @@ class TestItemAnalysisContract(unittest.TestCase):
                     )
                 ],
                 previous=condition_replay["candidate"],
-                expected="provider-r2",
-                current="provider-r2",
             )
         )
         self.assertEqual(condition_replay, condition_second_replay)
-        self.assertEqual(
-            condition_replay["write_precondition"],
-            {"performed": False, "provider_selected": False},
-        )
 
     def test_no_change_keeps_unconfirmed_and_blocked_conditions_unresolved(self):
         candidates = [
@@ -941,8 +883,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                     for row in candidates
                 ],
                 previous=first["candidate"],
-                expected="provider-r1",
-                current="provider-r1",
             )
         )
         self.assertEqual(first["status"], "incomplete")
@@ -971,8 +911,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                 item_request(
                     candidates=[],
                     previous=invalid_item,
-                    expected="provider-r1",
-                    current="provider-r1",
                 )
             ),
         )
@@ -990,20 +928,16 @@ class TestItemAnalysisContract(unittest.TestCase):
                 condition_request(
                     candidates=[],
                     previous=invalid_condition,
-                    expected="provider-r1",
-                    current="provider-r1",
                 )
             ),
         )
 
-    def test_revision_conflict_blocks_without_allocating_ids(self):
-        request = item_request(
-            candidates=[item_candidate("new")], expected="rev-a", current="rev-b"
-        )
-        result = run_items(request)
-        self.assertEqual(result["status"], "blocked")
-        self.assertIsNone(result["candidate"])
-        self.assertEqual(result["issues"][0]["code"], "cas_conflict")
+    def test_provider_revision_metadata_is_rejected_by_materialization(self):
+        request = item_request(candidates=[item_candidate("new")])
+        request["expected_revision"] = "rev-a"
+        with self.assertRaises(ContractError) as caught:
+            run_items(request)
+        self.assertEqual(caught.exception.code, "request_schema")
 
     def test_reuse_split_retirement_and_nonreuse_history(self):
         first = _materialize_item(
@@ -1020,8 +954,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                     )
                 ],
                 previous=first,
-                expected="storage-r1",
-                current="storage-r1",
             )
         )["candidate"]
         self.assertEqual(reused["items"][0]["item_id"], "ITEM-001")
@@ -1032,8 +964,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                     item_candidate("split", action="split", related=["ITEM-001"])
                 ],
                 previous=reused,
-                expected="storage-r2",
-                current="storage-r2",
             )
         )["candidate"]
         self.assertEqual(split["id_history"], ["ITEM-001", "ITEM-002"])
@@ -1049,8 +979,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                     }
                 ],
                 previous=split,
-                expected="storage-r3",
-                current="storage-r3",
             )
         )["candidate"]
         retired_row = next(
@@ -1067,8 +995,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                         item_candidate("bad-reuse", action="reuse", item_id="ITEM-001")
                     ],
                     previous=retired,
-                    expected="storage-r4",
-                    current="storage-r4",
                 )
             ),
         )
@@ -1076,8 +1002,6 @@ class TestItemAnalysisContract(unittest.TestCase):
             item_request(
                 candidates=[item_candidate("after-retire")],
                 previous=retired,
-                expected="storage-r4",
-                current="storage-r4",
             )
         )["candidate"]
         self.assertIn("ITEM-003", next_item["id_history"])
@@ -1096,8 +1020,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                 item_candidate("merge-one", action="merge", related=["ITEM-001"])
             ],
             previous=first,
-            expected="storage-r1",
-            current="storage-r1",
         )
         _assert_contract_code(
             self, "merge_source_invalid", lambda: run_items(bad_identity)
@@ -1109,8 +1031,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                 )
             ],
             previous=first,
-            expected="storage-r1",
-            current="storage-r1",
         )
         _assert_contract_code(
             self, "merge_sources_not_retired", lambda: run_items(invalid)
@@ -1135,8 +1055,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                     },
                 ],
                 previous=first,
-                expected="storage-r1",
-                current="storage-r1",
             )
         )["candidate"]
         self.assertEqual(merged["id_history"], ["ITEM-001", "ITEM-002", "ITEM-003"])
@@ -1215,8 +1133,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                     }
                 ],
                 previous=first["candidate"],
-                expected="provider-r1",
-                current="provider-r1",
             )
         )["candidate"]
         changed_sources = [
@@ -1252,8 +1168,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                     )
                 ],
                 previous=retired,
-                expected="provider-r2",
-                current="provider-r2",
             )
         )
         self.assertEqual(updated["status"], "candidate_ready_unpersisted")
@@ -1280,8 +1194,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                 sources=changed_sources,
                 candidates=[],
                 previous=first["candidate"],
-                expected="provider-r2",
-                current="provider-r2",
             )
         )
         self.assertEqual(live["status"], "incomplete")
@@ -1337,8 +1249,6 @@ class TestItemAnalysisContract(unittest.TestCase):
                     )
                 ],
                 previous=first["candidate"],
-                expected="provider-r1",
-                current="provider-r1",
             )
         )
         self.assertEqual(replay["status"], "no_change")
@@ -1365,106 +1275,50 @@ class TestItemAnalysisContract(unittest.TestCase):
         self.assertEqual(confirmed["item_candidate_coverage"]["numerator"], 2)
         self.assertEqual(confirmed["item_candidate_coverage"]["denominator"], 2)
 
-    def test_readback_accepts_hash_of_stored_content_not_candidate_fingerprint(self):
+    def test_saved_json_is_validated_without_provider_metadata(self):
         result = _materialize_item(item_request(candidates=[item_candidate("item")]))
         candidate = result["candidate"]
-        readback = _stored_readback(
-            candidate, owner="test-item-analysis", artifact_ref="item-candidates:shop"
-        )
-        # The provider hash covers the whole stored artifact, so it can never equal
-        # the fingerprint that excludes content_fingerprint, nor the provider revision.
-        self.assertNotEqual(readback["content_hash"], candidate["content_fingerprint"])
-        self.assertNotEqual(readback["revision"], candidate["content_fingerprint"])
-        self.assertEqual(
-            readback["content_hash"],
-            result["write_precondition"]["storage_content_sha256"],
-        )
-        self.assertEqual(
-            result["write_precondition"]["storage_content_encoding"],
-            "canonical-json-utf8",
-        )
+        saved = _saved_json(candidate)
         good = run_items(
             {
-                "operation": "validate_readback",
+                "operation": "validate_saved_artifact",
                 "candidate_artifact": candidate,
-                "readback": readback,
-                "expected_revision": readback["revision"],
+                "saved_artifact": saved,
             }
         )
-        self.assertTrue(good["valid"])
-        self.assertEqual(good["issues"], [])
+        self.assertTrue(good["valid"], good)
+        self.assertEqual(good["status"], "saved_artifact_matches")
+        self.assertEqual(good["content_fingerprint"], candidate["content_fingerprint"])
         self.assertEqual(
-            good["candidate_fingerprint"], candidate["content_fingerprint"]
+            good["content_sha256"], hashlib.sha256(canonical_bytes(saved)).hexdigest()
         )
-        self.assertEqual(good["storage_content_sha256"], readback["content_hash"])
-        self.assertEqual(
-            good["provider_authenticity"], "not_established_by_this_validator"
-        )
-        self.assertEqual(good["provider_cas"], "not_established_by_this_validator")
+        self.assertNotIn("write_precondition", result)
 
-    def test_readback_rejects_fingerprint_tamper_and_revision_mismatch(self):
-        candidate = _materialize_item(
-            item_request(candidates=[item_candidate("item")])
-        )["candidate"]
-        readback = _stored_readback(
-            candidate, owner="test-item-analysis", artifact_ref="item-candidates:shop"
+        changed = copy.deepcopy(saved)
+        changed["items"][0]["description"] = "edited saved content"
+        _refresh_artifact_fingerprint(changed)
+        mismatch = run_items(
+            {
+                "operation": "validate_saved_artifact",
+                "candidate_artifact": candidate,
+                "saved_artifact": changed,
+            }
         )
+        self.assertFalse(mismatch["valid"])
+        self.assertEqual(mismatch["issues"][0]["code"], "saved_artifact_mismatch")
 
-        def check(rb, **extra):
-            return run_items(
-                {
-                    "operation": "validate_readback",
-                    "candidate_artifact": candidate,
-                    "readback": rb,
-                    **extra,
-                }
-            )
-
-        # Reporting the candidate fingerprint as the stored hash is the old confusion.
-        confused = check({**readback, "content_hash": candidate["content_fingerprint"]})
-        self.assertFalse(confused["valid"])
-        self.assertEqual(confused["issues"][0]["code"], "readback_hash_mismatch")
-
-        tampered = copy.deepcopy(candidate)
-        tampered["items"][0]["description"] = "tampered after save"
-        tampered_rb = _stored_readback(
-            tampered, owner="test-item-analysis", artifact_ref="item-candidates:shop"
-        )
-        self.assertEqual(
-            check(tampered_rb)["issues"][0]["code"], "readback_hash_mismatch"
-        )
+        invalid = copy.deepcopy(saved)
+        invalid["items"][0]["description"] = "tampered without fingerprint update"
         _assert_contract_code(
             self,
             "item_fingerprint_mismatch",
             lambda: run_items(
                 {
-                    "operation": "validate_readback",
-                    "candidate_artifact": tampered,
-                    "readback": tampered_rb,
+                    "operation": "validate_saved_artifact",
+                    "candidate_artifact": candidate,
+                    "saved_artifact": invalid,
                 }
             ),
-        )
-
-        wrong_revision = check(readback, expected_revision="sha256:" + "0" * 64)
-        self.assertFalse(wrong_revision["valid"])
-        self.assertEqual(
-            [row["code"] for row in wrong_revision["issues"]],
-            ["readback_revision_mismatch"],
-        )
-        # Without an expected revision the provider revision stays opaque.
-        self.assertTrue(check({**readback, "revision": "provider-r9"})["valid"])
-        _assert_contract_code(
-            self,
-            "readback_identity_mismatch",
-            lambda: check({**readback, "scope": "project:other"}),
-        )
-        _assert_contract_code(
-            self,
-            "readback_hash_invalid",
-            lambda: check({**readback, "content_hash": "ABC"}),
-        )
-        _assert_contract_code(
-            self, "request_schema", lambda: check(readback, unexpected=True)
         )
 
 
@@ -1514,41 +1368,12 @@ class TestConditionAnalysisContract(unittest.TestCase):
             lambda: run_conditions(condition_request(candidates=[manual])),
         )
 
-    def test_condition_source_impact_and_cas_conflict(self):
-        result = _materialize_condition(
-            condition_request(
-                candidates=[
-                    condition_candidate(
-                        "source-a",
-                        evidence_refs=[feature_ref()],
-                        authorities=[],
-                        state="unconfirmed",
-                        unknowns=["Authority evidence pending"],
-                    ),
-                    condition_candidate("source-b", evidence_refs=[spec_ref()]),
-                ]
-            )
-        )
-        impact = run_conditions(
-            {
-                "operation": "impact",
-                "artifact": result["candidate"],
-                "current_source_refs": [
-                    feature_ref(),
-                    spec_ref(revision="spec-r2", content_hash="c" * 64),
-                ],
-            }
-        )
-        self.assertEqual(impact["impacted_condition_ids"], ["COND-002"])
-        conflict = run_conditions(
-            condition_request(
-                candidates=[condition_candidate("new")],
-                expected="rev-1",
-                current="rev-2",
-            )
-        )
-        self.assertEqual(conflict["status"], "blocked")
-        self.assertIsNone(conflict["candidate"])
+    def test_provider_revision_metadata_is_rejected_by_condition_materialization(self):
+        request = condition_request(candidates=[condition_candidate("new")])
+        request["current_revision"] = "rev-2"
+        with self.assertRaises(ContractError) as caught:
+            run_conditions(request)
+        self.assertEqual(caught.exception.code, "request_schema")
 
     def test_split_merge_retirement_preserve_ids(self):
         first = _materialize_condition(
@@ -1560,8 +1385,6 @@ class TestConditionAnalysisContract(unittest.TestCase):
                     condition_candidate("split", action="split", related=["COND-001"])
                 ],
                 previous=first,
-                expected="store-r1",
-                current="store-r1",
             )
         )["candidate"]
         self.assertEqual(split["id_history"], ["COND-001", "COND-002"])
@@ -1577,8 +1400,6 @@ class TestConditionAnalysisContract(unittest.TestCase):
                     }
                 ],
                 previous=split,
-                expected="store-r2",
-                current="store-r2",
             )
         )["candidate"]
         self.assertEqual(retired["id_history"], ["COND-001", "COND-002"])
@@ -1593,8 +1414,6 @@ class TestConditionAnalysisContract(unittest.TestCase):
                         )
                     ],
                     previous=retired,
-                    expected="store-r3",
-                    current="store-r3",
                 )
             ),
         )
@@ -1613,8 +1432,6 @@ class TestConditionAnalysisContract(unittest.TestCase):
                 condition_candidate("merge-one", action="merge", related=["COND-001"])
             ],
             previous=first,
-            expected="store-r1",
-            current="store-r1",
         )
         _assert_contract_code(
             self, "merge_source_invalid", lambda: run_conditions(bad_identity)
@@ -1626,8 +1443,6 @@ class TestConditionAnalysisContract(unittest.TestCase):
                 )
             ],
             previous=first,
-            expected="store-r1",
-            current="store-r1",
         )
         _assert_contract_code(
             self, "merge_sources_not_retired", lambda: run_conditions(invalid)
@@ -1652,8 +1467,6 @@ class TestConditionAnalysisContract(unittest.TestCase):
                     },
                 ],
                 previous=first,
-                expected="store-r1",
-                current="store-r1",
             )
         )["candidate"]
         self.assertEqual(merged["id_history"], ["COND-001", "COND-002", "COND-003"])
@@ -1871,57 +1684,35 @@ class TestConditionAnalysisContract(unittest.TestCase):
         self.assertIsNone(result["metrics"]["formal_tcn_ci_design"]["count"])
         self.assertIsNone(result["metrics"]["execution"]["count"])
 
-    def test_provider_readback_uses_stored_content_hash_not_fingerprint(self):
+    def test_condition_saved_json_is_validated_without_provider_metadata(self):
         result = _materialize_condition(
             condition_request(candidates=[condition_candidate("one")])
         )
         candidate = result["candidate"]
-        readback = _stored_readback(
-            candidate,
-            owner="test-condition-analysis",
-            artifact_ref="condition-candidates:shop",
+        saved = _saved_json(candidate)
+        checked = run_conditions(
+            {
+                "operation": "validate_saved_artifact",
+                "candidate_artifact": candidate,
+                "saved_artifact": saved,
+            }
         )
-        self.assertNotEqual(readback["content_hash"], candidate["content_fingerprint"])
+        self.assertTrue(checked["valid"], checked)
         self.assertEqual(
-            readback["content_hash"],
-            result["write_precondition"]["storage_content_sha256"],
+            checked["content_fingerprint"], candidate["content_fingerprint"]
         )
-
-        def check(rb, **extra):
-            return run_conditions(
-                {
-                    "operation": "validate_readback",
-                    "candidate_artifact": candidate,
-                    "readback": rb,
-                    **extra,
-                }
-            )
-
-        good = check(readback, expected_revision=readback["revision"])
-        self.assertTrue(good["valid"])
-        self.assertEqual(
-            good["candidate_fingerprint"], candidate["content_fingerprint"]
+        tampered = copy.deepcopy(saved)
+        tampered["conditions"][0]["intent"] = "changed saved text"
+        _refresh_artifact_fingerprint(tampered)
+        mismatch = run_conditions(
+            {
+                "operation": "validate_saved_artifact",
+                "candidate_artifact": candidate,
+                "saved_artifact": tampered,
+            }
         )
-        self.assertEqual(good["provider_cas"], "not_established_by_this_validator")
-        confused = check({**readback, "content_hash": candidate["content_fingerprint"]})
-        self.assertEqual(confused["issues"][0]["code"], "readback_hash_mismatch")
-        tampered = copy.deepcopy(candidate)
-        tampered["conditions"][0]["intent"] = "tampered after save"
-        tampered_rb = _stored_readback(
-            tampered,
-            owner="test-condition-analysis",
-            artifact_ref="condition-candidates:shop",
-        )
-        self.assertEqual(
-            check(tampered_rb)["issues"][0]["code"], "readback_hash_mismatch"
-        )
-        self.assertEqual(
-            [
-                row["code"]
-                for row in check(readback, expected_revision="provider-r9")["issues"]
-            ],
-            ["readback_revision_mismatch"],
-        )
+        self.assertFalse(mismatch["valid"])
+        self.assertEqual(mismatch["issues"][0]["code"], "saved_artifact_mismatch")
 
     def test_unknown_feature_status_keeps_condition_materialize_incomplete(self):
         unknown_snapshot = feature_inventory(
@@ -1970,8 +1761,6 @@ class TestConditionAnalysisContract(unittest.TestCase):
                     )
                 ],
                 previous=first["candidate"],
-                expected="provider-r1",
-                current="provider-r1",
             )
         )
         self.assertEqual(replay["status"], "no_change")
@@ -2194,8 +1983,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                 ],
                 sources=[feature_ref(), changed_spec],
                 previous=initial_item,
-                expected="storage-r1",
-                current="storage-r1",
             )
         )["candidate"]
         self.assertEqual(current_item["items"][0]["currentness"], "current")
@@ -2206,8 +1993,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                     candidates=[],
                     sources=sources,
                     previous=initial,
-                    expected="storage-r1",
-                    current="storage-r1",
                 )
             )["candidate"]
 
@@ -2322,8 +2107,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                     candidates=candidates or [],
                     sources=sources,
                     previous=initial_item,
-                    expected="storage-r1",
-                    current="storage-r1",
                 )
             )["candidate"]
 
@@ -2333,8 +2116,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                     candidates=[],
                     sources=sources,
                     previous=initial_condition,
-                    expected="storage-r1",
-                    current="storage-r1",
                 )
             )["candidate"]
 
@@ -2505,8 +2286,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                     candidates=[],
                     sources=sources,
                     previous=initial_item,
-                    expected="storage-r1",
-                    current="storage-r1",
                 )
             )["candidate"]
 
@@ -2908,8 +2687,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                     )
                 ],
                 previous=first_item,
-                expected="storage-r1",
-                current="storage-r1",
             )
         )["candidate"]
         third_item = _materialize_item(
@@ -2924,8 +2701,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                     )
                 ],
                 previous=second_item,
-                expected="storage-r2",
-                current="storage-r2",
             )
         )["candidate"]
         item_event_ids = [row["event_id"] for row in third_item["history"]]
@@ -2943,8 +2718,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                     )
                 ],
                 previous=third_item,
-                expected="storage-r3",
-                current="storage-r3",
             )
         )
         self.assertEqual(item_replay["status"], "no_change")
@@ -2967,8 +2740,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                     )
                 ],
                 previous=first_condition,
-                expected="storage-r1",
-                current="storage-r1",
             )
         )["candidate"]
         third_condition = _materialize_condition(
@@ -2983,8 +2754,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                     )
                 ],
                 previous=second_condition,
-                expected="storage-r2",
-                current="storage-r2",
             )
         )["candidate"]
         condition_event_ids = [row["event_id"] for row in third_condition["history"]]
@@ -3002,8 +2771,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                     )
                 ],
                 previous=third_condition,
-                expected="storage-r3",
-                current="storage-r3",
             )
         )
         self.assertEqual(condition_replay["status"], "no_change")
@@ -3029,8 +2796,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                     )
                 ],
                 previous=legacy_item,
-                expected="legacy-r1",
-                current="legacy-r1",
             )
         )["candidate"]
         self.assertEqual(
@@ -3064,8 +2829,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                     )
                 ],
                 previous=legacy_condition,
-                expected="legacy-r1",
-                current="legacy-r1",
             )
         )["candidate"]
         self.assertEqual(
@@ -3199,8 +2962,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                     candidates=[],
                     sources=current_sources,
                     previous=item_previous,
-                    expected=f"storage-r{index}",
-                    current=f"storage-r{index}",
                 )
             )
             condition_update = _materialize_condition(
@@ -3208,8 +2969,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                     candidates=[],
                     sources=current_sources,
                     previous=condition_previous,
-                    expected=f"storage-r{index}",
-                    current=f"storage-r{index}",
                 )
             )
             item_previous = item_update["candidate"]
@@ -3239,8 +2998,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                 candidates=[],
                 sources=[feature_ref(), revisions[-1]],
                 previous=item_previous,
-                expected="storage-r2",
-                current="storage-r2",
             )
         )
         condition_replay = run_conditions(
@@ -3248,8 +3005,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                 candidates=[],
                 sources=[feature_ref(), revisions[-1]],
                 previous=condition_previous,
-                expected="storage-r2",
-                current="storage-r2",
             )
         )
         self.assertEqual(item_replay["status"], "no_change")
@@ -3299,8 +3054,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                 feature_snapshot=snapshot,
                 sources=available_sources,
                 previous=initial_item,
-                expected="provider-r1",
-                current="provider-r1",
             )
         )
         condition_unknown = _materialize_condition(
@@ -3309,8 +3062,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                 feature_snapshot=snapshot,
                 sources=available_sources,
                 previous=initial_condition,
-                expected="provider-r1",
-                current="provider-r1",
             )
         )
         self.assertEqual(item_unknown["unknown_item_ids"], ["ITEM-001"])
@@ -3322,8 +3073,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                 feature_snapshot=snapshot,
                 sources=available_sources,
                 previous=item_unknown["candidate"],
-                expected="provider-r2",
-                current="provider-r2",
             )
         )
         condition_replay = run_conditions(
@@ -3332,8 +3081,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                 feature_snapshot=snapshot,
                 sources=available_sources,
                 previous=condition_unknown["candidate"],
-                expected="provider-r2",
-                current="provider-r2",
             )
         )
         self.assertEqual(item_replay["status"], "no_change")
@@ -3410,8 +3157,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
             item_request(
                 candidates=[],
                 previous=active_item,
-                expected="storage-r1",
-                current="storage-r1",
                 retirements=[
                     {
                         "item_id": "ITEM-001",
@@ -3461,8 +3206,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                 ],
                 sources=changed_sources,
                 previous=initial_item,
-                expected="storage-r1",
-                current="storage-r1",
             )
         )["candidate"]
         stale_condition = _materialize_condition(
@@ -3470,8 +3213,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
                 candidates=[],
                 sources=changed_sources,
                 previous=initial_condition,
-                expected="storage-r1",
-                current="storage-r1",
             )
         )["candidate"]
         stale_result = self.crosscheck(current_item, stale_condition)
@@ -3604,8 +3345,6 @@ class TestReviewRegressionFindings(unittest.TestCase):
             condition_request(
                 candidates=[],
                 previous=base_condition,
-                expected="storage-r1",
-                current="storage-r1",
                 retirements=[
                     {
                         "condition_id": "COND-001",
@@ -3623,18 +3362,12 @@ class TestReviewRegressionFindings(unittest.TestCase):
         self.assertEqual(retired["conditions_without_pair_proposal"], [])
         self.assertEqual(retired["metrics"]["condition_candidate_count"], 0)
 
-    def test_write_precondition_matches_current_a_operation_claim(self):
-        result = _materialize_item(item_request(candidates=[item_candidate("claim")]))
-        precondition = result["write_precondition"]
-        claim = precondition["operation_claim_details"]
-        self.assertEqual(_validate_claim_details(claim), claim)
-        self.assertFalse(precondition["performed"])
-        self.assertFalse(precondition["provider_selected"])
-        self.assertEqual(
-            precondition["approval_state"], "not_resolved_by_candidate_helper"
+    def test_candidate_preparation_has_no_generic_storage_gate(self):
+        result = _materialize_item(
+            item_request(candidates=[item_candidate("candidate")])
         )
-        self.assertTrue(precondition["requires_provider_native_cas"])
-        self.assertTrue(precondition["requires_independent_readback"])
+        self.assertNotIn("write_precondition", result)
+        self.assertNotIn("provider", json.dumps(result).lower())
         self.assertNotEqual(
             result["candidate"]["content_fingerprint"],
             result["candidate"]["feature_inventory_context"]["artifact_revision"],
@@ -3676,16 +3409,12 @@ class TestReviewRegressionFindings(unittest.TestCase):
             item_request(
                 candidates=[],
                 previous=legacy_item,
-                expected="provider-r1",
-                current="provider-r1",
             )
         )["candidate"]
         migrated_condition = _materialize_condition(
             condition_request(
                 candidates=[],
                 previous=legacy_condition,
-                expected="provider-r1",
-                current="provider-r1",
             )
         )["candidate"]
         self.assertEqual(migrated_item["history"], item_history)

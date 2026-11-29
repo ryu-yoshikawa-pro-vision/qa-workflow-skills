@@ -140,7 +140,7 @@
 
 ## 14. 既存QA成果物
 
-既存成果物や履歴を固定root scanする場合は、そのrootまたはdirect refを「場所」に記録し、対象範囲と鮮度 / revisionを併記します。Regression baseline / ActivityやExploration Sessionのrootを専用stable keyとして推測追加しません。workflow stateのrootは下記`qa.workflow_state_root`を使います。
+既存成果物や履歴を固定root scanする場合は、そのrootまたはdirect refを「場所」に記録し、対象範囲と鮮度 / revisionを併記します。Regression baseline / ActivityやExploration Sessionのrootを専用stable keyとして推測追加しません。通常のworkflow保存は許可済みQA root内の標準pathを使い、このContextの作成を前提にしません。
 
 | 成果物 | 場所 | 範囲 | 鮮度 / バージョン | 備考 |
 | ------ | ---- | ---- | ----------------- | ---- |
@@ -152,7 +152,7 @@
 
 ## 16. QA artifact graphの固定rootとcurrentness項目
 
-各fieldのstable keyは表示文言・heading・行番号から独立しています。workflowが依存するfieldは、このkeyと正規化値をsnapshotへ記録します。値を未設定のまま利用できると推測しません。`qa.reservation_root`は予約保存先のroot候補であって、providerの選択やatomic conditional releaseの保証ではありません。共有resourceを使用する案件では、利用するprovider、認証されたowner、revisionとcleanup・解放方法をSection 4の環境・resource条件で決めます。未選定の場合は予約をblockし、SQLiteや旧JSONへ暗黙に作成しません。旧予約データを削除・自動移行しません。
+各fieldのstable keyは表示文言・heading・行番号から独立しています。依頼に必要なfieldだけを読み、その値とcurrentnessを確認します。未設定fieldを推測で補いません。`qa.workflow_state_root`と`qa.reservation_root`は旧Contextの読取互換用です。新規Contextでは設定を要求せず、既存値を無断削除しません。実際に共有資源を利用する場合はSection 4に既存の安全な実行・cleanup条件を記録します。
 
 <!-- qa-context-field:start key=qa.regression_scope type=ordered_text -->
 

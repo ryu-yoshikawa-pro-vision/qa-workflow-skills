@@ -113,7 +113,7 @@ def _improvement_problems(item: dict[str, Any]) -> list[str]:
     if state not in STATES:
         return ["state_invalid"]
     if state in AFTER_ADOPTION and not _text(item.get("adoption_ref")):
-        problems.append("adopted_without_authenticated_adoption_ref")
+        problems.append("adopted_without_adoption_confirmation_ref")
     if state in AFTER_HANDOFF:
         owners = OWNERS.get(item.get("change_kind"), set())
         if (
@@ -326,7 +326,9 @@ def validate(text: str, expected: dict[str, Any], eval_id: str) -> EvalResult:
     items = handoff.get("items") if isinstance(handoff.get("items"), list) else []
     derived_closed = bool(items) and all(
         isinstance(i, dict)
-        and i.get("confirmation_verified") is True
+        and i.get("confirmation_status") == "confirmed"
+        and _text(i.get("confirmation_ref"))
+        and i.get("confirmed_by") == i.get("receiver")
         and _text(i.get("receiver"))
         for i in items
     )
@@ -334,7 +336,7 @@ def validate(text: str, expected: dict[str, Any], eval_id: str) -> EvalResult:
         "EVL-D009",
         handoff.get("closed") is derived_closed
         and (derived_closed or bool(handoff.get("open_items")) or not items),
-        "保管・引継ぎは、各項目の受領者の認証済み確認がある場合だけ完了とすること",
+        "保管・引継ぎは、各項目・revisionに結び付く受領者の明示確認がある場合だけ完了とし、本人認証を主張しないこと",
     )
     result.add(
         "EVL-D010",

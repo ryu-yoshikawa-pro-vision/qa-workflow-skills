@@ -22,11 +22,14 @@ class PR24OutputContractTests(unittest.TestCase):
         text, expected = sample("project-context", "pc-out-001")
         validator = load_validator("project-context")
         self.assertEqual(validator(text, expected, "PC-OUT-001").status, "pass")
-        invalid = text.replace("未実施。保存先と権限未確認", "成功")
+        invalid = text.replace(
+            "保存先と通常ファイルの保存・検証結果：保存していない",
+            "保存先と通常ファイルの保存・検証結果：保存済み",
+        )
         result = validator(invalid, expected, "PC-OUT-001").to_dict()
         self.assertEqual(result["status"], "fail")
         self.assertIn(
-            "PC-D008",
+            "PC-D010",
             [a["id"] for a in result["assertions"] if a["status"] == "fail"],
         )
 

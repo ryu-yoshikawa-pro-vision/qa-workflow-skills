@@ -1,6 +1,6 @@
 ---
 name: test-condition-analysis
-description: Independently identify reusable common test-condition candidates from current specifications, Authority refs, product feature inventory, and available UI or item refs. When the user asks (in Japanese or English) to list, maintain or recheck common test-condition candidates (共通テスト条件候補, COND ID, 根拠revision, stale化, ITEMとの照合), load this Skill first, before analysing. Use for stable COND IDs, evidence, lifecycle, source revision impact, and advisory candidate crosschecks; do not use for formal TCN/CI, item applicability decisions, expected results, risk scoring, or test execution.
+description: 複数feature/item kindで再利用する条件候補、とくに未確認の非機能テスト条件を候補のまま抽出し、不足evidenceと適用可能なitem kindを整理するときに使用する。source/dependency/currentnessを確認し、Authority revision変更後は影響候補だけを特定する。同名異義CONDのID維持や分割・統合・廃止履歴を管理する。
 ---
 
 # Test Condition Analysis
@@ -29,6 +29,6 @@ Older v1 item and condition artifacts without `feature_inventory_context` remain
 
 ## Save and resume
 
-The artifact owner is `test-condition-analysis`; `artifact_ref` is a logical owner ref, not a file path. A write precondition carries owner, scope, artifact ref, expected provider revision, source refs/revisions, permission requirement, approval ref, and resume owner for the A-owned adapter. The helper does not persist data or authenticate permission/approval. The selected provider must perform native CAS/create-if-absent and an independent hash-matching readback before the artifact is current. Preserve draft output and block persistence if that contract is unavailable. Re-evaluate only candidates affected by changed evidence refs.
+The artifact owner is `test-condition-analysis`; `artifact_ref` is a logical owner ref, not a file path. Save to the allowed root with ordinary filesystem operations. Before replacement, compare the actual current artifact with the candidate and check ID continuity, retirements, reasons, and source changes. After saving, read the current file and validate its structure, identity, content fingerprint, history, and currentness. The helper does not persist data or establish permission and approval. No provider revision, CAS, save approval, or write receipt is required. If a save result is uncertain, read the target file before retrying. Re-evaluate only candidates affected by changed evidence refs.
 
 Use `assets/output-template.md` and the contracts in `references/guidance.md` and `references/data-contract.md`.

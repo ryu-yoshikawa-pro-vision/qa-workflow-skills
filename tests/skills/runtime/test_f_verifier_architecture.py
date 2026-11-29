@@ -28,6 +28,13 @@ SCRIPT = (
 EXAMPLE = (
     REPO_ROOT / "skills" / "test-architecture-design" / "assets" / "packet-example.json"
 )
+EXAMPLE_V2 = (
+    REPO_ROOT
+    / "skills"
+    / "test-architecture-design"
+    / "assets"
+    / "packet-example-v2.json"
+)
 
 OWNER = "test-architecture-design"
 SCOPE = "orders-release-q4"
@@ -264,6 +271,40 @@ def payment_packet(*, levels=("API", "システム")) -> dict:
     return seal(packet)
 
 
+def base_packet_v2() -> dict:
+    packet = base_packet()
+    packet["schema"] = "test-architecture-v2"
+    packet.pop("history")
+    for row in packet["assignments"]:
+        row["selection_reason"] = None
+    for row in packet["level_priority"]:
+        row["specialist_levels"] = []
+        row["specialist_reason"] = None
+    return seal(packet)
+
+
+def payment_packet_v2(*, levels=("API", "システム")) -> dict:
+    packet = base_packet_v2()
+    approval_ids = {"API": "APR-001", "システム": "APR-002"}
+    packet["assignments"].extend(
+        assignment(
+            f"ARCH-00{index + 2}",
+            TARGET_PAYMENT,
+            level,
+            "承認済みarchitecture",
+            basis_sources=("SRC-001",),
+            approval_id=approval_ids[level],
+        )
+        | {"selection_reason": None}
+        for index, level in enumerate(levels)
+    )
+    row = priority(TARGET_PAYMENT, approved=list(levels), default=["システム"])
+    row.update({"specialist_levels": [], "specialist_reason": None})
+    packet["level_priority"].append(row)
+    coverage_for(packet)
+    return seal(packet)
+
+
 def evidence_for(
     packet: dict, *, revision: str = REV, ids: dict | None = None
 ) -> list[dict]:
@@ -279,7 +320,7 @@ def evidence_for(
                 "revision": revision,
                 "assignment_ids": assignment_ids,
                 "approver": "品質責任者",
-                "approver_role": "approver",
+                "approver_role": "qa_manager",
                 "evidence_ref": f"evidence:{approval_id.lower()}",
                 "state": "承認済み",
             }
@@ -287,15 +328,66 @@ def evidence_for(
     return rows
 
 
-def readback_for(
-    packet: dict, *, revision: str = REV, stored: str | None = None
-) -> dict:
+def approval_target(row: dict) -> dict:
+    keys = (
+        "assignment_id",
+        "target_ref",
+        "target_kind",
+        "qa_requirement_ref",
+        "level",
+        "test_type",
+        "method",
+        "verification_responsibility",
+        "environment",
+        "data",
+        "runner_tool",
+        "automation",
+        "measurement",
+        "selection_basis",
+        "selection_reason",
+        "basis_source_ids",
+        "source_ids",
+    )
+    return {key: row[key] for key in keys}
+
+
+def evidence_v2(packet: dict, *, ids: dict | None = None) -> list[dict]:
+    pairs = ids or {"APR-001": ["ARCH-002"], "APR-002": ["ARCH-003"]}
+    rows = []
+    for approval_id, assignment_ids in pairs.items():
+        assignments = [
+            row
+            for row in packet["assignments"]
+            if row["assignment_id"] in assignment_ids
+        ]
+        rows.append(
+            {
+                "approval_id": approval_id,
+                "artifact_ref": packet["artifact_ref"],
+                "scope": packet["scope"],
+                "assignment_ids": assignment_ids,
+                "approved_assignments": [
+                    {
+                        "assignment_id": row["assignment_id"],
+                        "approved_target": approval_target(row),
+                    }
+                    for row in assignments
+                ],
+                "approver": "依頼者",
+                "approver_role": None,
+                "evidence_ref": f"evidence:{approval_id.lower()}",
+                "state": "承認済み",
+            }
+        )
+    return rows
+
+
+def readback_for(packet: dict, *, stored: str | None = None) -> dict:
     text = stored if stored is not None else canon(packet).decode("utf-8")
     return {
         "owner": OWNER,
         "scope": packet["scope"],
         "artifact_ref": packet["artifact_ref"],
-        "revision": revision,
         "content_hash": sha(text),
     }
 
@@ -337,6 +429,76 @@ class ValidateTests(unittest.TestCase):
         result = call(completion(packet))
         self.assertFalse(result["complete"])
         self.assertIn("approval_missing", codes(result))
+
+    def test_v2_example_validates_and_v1_remains_readable(self) -> None:
+        legacy = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        current = json.loads(EXAMPLE_V2.read_text(encoding="utf-8"))
+        self.assertEqual(legacy["schema"], "test-architecture-v1")
+        self.assertEqual(current["schema"], "test-architecture-v2")
+        self.assertTrue(call(validate_request(legacy))["valid"])
+        self.assertTrue(call(validate_request(current))["valid"])
+
+    def test_specialist_level_uses_reason_and_actual_sources_before_default(
+        self,
+    ) -> None:
+        packet = base_packet_v2()
+        row = packet["assignments"][0]
+        row.update(
+            {
+                "level": "API",
+                "selection_basis": "QA専門判断",
+                "selection_reason": "API契約と応答検証がQA目的に必要",
+                "basis_source_ids": ["SRC-002"],
+                "source_ids": ["SRC-001", "SRC-002"],
+            }
+        )
+        priority_row = packet["level_priority"][0]
+        priority_row.update(
+            {
+                "specialist_levels": ["API"],
+                "specialist_reason": "API契約と応答検証がQA目的に必要",
+                "levels": ["API"],
+                "decision": "QA専門判断",
+            }
+        )
+        packet = seal(packet)
+        self.assertTrue(call(validate_request(packet))["valid"])
+        result = call(completion(packet))
+        self.assertTrue(result["complete"], result)
+        self.assertEqual(result["approved_assignment_ids"], [])
+
+    def test_specialist_basis_requires_reason_source_and_matching_assignment(
+        self,
+    ) -> None:
+        valid = base_packet_v2()
+        row = valid["assignments"][0]
+        row.update(
+            {
+                "level": "API",
+                "selection_basis": "QA専門判断",
+                "selection_reason": "API契約を検証する",
+                "basis_source_ids": ["SRC-002"],
+                "source_ids": ["SRC-001", "SRC-002"],
+            }
+        )
+        valid["level_priority"][0].update(
+            {
+                "specialist_levels": ["API"],
+                "specialist_reason": "API契約を検証する",
+                "levels": ["API"],
+                "decision": "QA専門判断",
+            }
+        )
+        for mutate in (
+            lambda p: p["assignments"][0].update({"selection_reason": None}),
+            lambda p: p["assignments"][0].update({"basis_source_ids": []}),
+            lambda p: p["level_priority"][0].update({"specialist_reason": None}),
+            lambda p: p["assignments"][0].update({"level": "システム"}),
+        ):
+            with self.subTest(mutate=mutate):
+                changed = copy.deepcopy(valid)
+                mutate(changed)
+                self.assertFalse(call(validate_request(seal(changed)))["valid"])
 
     def test_missing_required_field_is_rejected(self) -> None:
         packet = base_packet()
@@ -479,14 +641,13 @@ class ReadbackTests(unittest.TestCase):
                 "operation": "validate_readback",
                 "candidate_artifact": packet,
                 "readback": readback_for(packet),
-                "expected_revision": REV,
             }
         )
         self.assertEqual(
             (result["status"], result["valid"]), ("readback_matches", True)
         )
         self.assertEqual(
-            result["provider_authenticity"], "not_established_by_this_validator"
+            result["readback_authenticity"], "not_established_by_this_validator"
         )
         self.assertEqual(result["storage_content_sha256"], sha(canon(packet).decode()))
         self.assertEqual(result["candidate_fingerprint"], packet["content_fingerprint"])
@@ -500,7 +661,6 @@ class ReadbackTests(unittest.TestCase):
                 "operation": "validate_readback",
                 "candidate_artifact": packet,
                 "readback": readback_for(packet, stored=tampered),
-                "expected_revision": REV,
             }
         )
         self.assertFalse(result["valid"])
@@ -514,28 +674,19 @@ class ReadbackTests(unittest.TestCase):
                 "operation": "validate_readback",
                 "candidate_artifact": packet,
                 "readback": readback_for(packet, stored=pretty),
-                "expected_revision": REV,
             }
         )
         self.assertIn("readback_hash_mismatch", codes(result))
 
-    def test_expected_revision_must_be_present_and_match(self) -> None:
+    def test_readback_uses_current_content_hash_without_storage_revision(self) -> None:
         packet = base_packet()
         base = {
             "operation": "validate_readback",
             "candidate_artifact": packet,
             "readback": readback_for(packet),
         }
-        for value in (None, "", "   "):
-            with self.subTest(value=value):
-                code, out, _ = run_raw(
-                    json.dumps({**base, "expected_revision": value}).encode()
-                )
-                self.assertEqual(json.loads(out)["valid"], False)
-        result = call({**base, "expected_revision": "arch-r0"})
-        self.assertEqual((result["status"], result["valid"]), ("blocked", False))
-        self.assertIn("readback_revision_mismatch", codes(result))
-        self.assertFalse(call(base)["valid"])
+        self.assertTrue(call(base)["valid"])
+        self.assertFalse(call({**base, "expected_revision": REV})["valid"])
 
     def test_other_scope_or_artifact_or_owner_is_rejected(self) -> None:
         packet = base_packet()
@@ -552,7 +703,6 @@ class ReadbackTests(unittest.TestCase):
                         "operation": "validate_readback",
                         "candidate_artifact": packet,
                         "readback": readback,
-                        "expected_revision": REV,
                     }
                 )
                 self.assertIn("readback_identity_mismatch", codes(result))
@@ -567,7 +717,6 @@ class ReadbackTests(unittest.TestCase):
                 "operation": "validate_readback",
                 "candidate_artifact": other,
                 "readback": readback_for(packet),
-                "expected_revision": REV,
             }
         )
         self.assertIn("readback_identity_mismatch", codes(result))
@@ -675,6 +824,60 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(
             result["approval_authenticity"], "not_established_by_this_validator"
         )
+
+    def test_v2_approval_is_targeted_to_meaning_not_the_whole_packet_hash(self) -> None:
+        packet = payment_packet_v2()
+        evidence = evidence_v2(packet)
+        unrelated_change = copy.deepcopy(packet)
+        unrelated_change["assignments"][0]["measurement"] = "注文受付状態を観測"
+        seal(unrelated_change)
+        result = call(completion(unrelated_change, approval_evidence=evidence))
+        self.assertTrue(result["complete"], result)
+
+        approved_change = copy.deepcopy(packet)
+        approved_change["assignments"][1]["method"] = "contract test"
+        seal(approved_change)
+        result = call(completion(approved_change, approval_evidence=evidence))
+        self.assertFalse(result["complete"])
+        self.assertIn("approval_target_changed", codes(result))
+
+    def test_v2_requires_requester_and_response_ref_but_not_role(self) -> None:
+        packet = payment_packet_v2()
+        evidence = evidence_v2(packet)
+        self.assertIsNone(evidence[0]["approver_role"])
+        self.assertTrue(
+            call(completion(packet, approval_evidence=evidence))["complete"]
+        )
+        for field in ("approver", "evidence_ref"):
+            broken = copy.deepcopy(evidence)
+            broken[0][field] = "未設定"
+            result = call(completion(packet, approval_evidence=broken))
+            self.assertFalse(result["complete"])
+            self.assertIn("approval_identity_missing", codes(result))
+
+    def test_v2_explicit_level_outside_default_needs_no_extra_approval(self) -> None:
+        packet = base_packet_v2()
+        row = packet["assignments"][0]
+        row.update(
+            {
+                "level": "API",
+                "selection_basis": "明示指定",
+                "basis_source_ids": ["SRC-001"],
+                "source_ids": ["SRC-001"],
+            }
+        )
+        packet["level_priority"][0].update(
+            {
+                "explicit_levels": ["API"],
+                "levels": ["API"],
+                "decision": "明示指定",
+            }
+        )
+        packet = seal(packet)
+        self.assertTrue(call(validate_request(packet))["valid"])
+        result = call(completion(packet))
+        self.assertTrue(result["complete"], result)
+        self.assertNotIn("approval_missing", codes(result))
 
     def test_approval_missing_or_unapproved_or_expired_is_incomplete(self) -> None:
         packet = payment_packet()

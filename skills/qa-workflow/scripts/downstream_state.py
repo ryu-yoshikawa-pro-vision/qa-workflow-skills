@@ -66,14 +66,30 @@ _V2_PAYLOAD_KEYS = frozenset(
 def _v2_scope_declaration_complete(
     payload: dict[str, Any], input_value: dict[str, Any]
 ) -> bool:
-    """v2の完了は要求集合が宣言され、欠落がなく、入力と一致していることが条件。"""
+    """Compare the declared machine request set with its source in the input.
+
+    Semantic-only requests remain in the saved input and semantic projection, but
+    are judged by qa-workflow and their owning Skills rather than this runtime.
+    """
+    requested = input_value.get("requested_scopes")
+    machine_skills = OWNER_VERIFIED_SKILLS | RUNTIME_V2_SKILL_ROOTS
+    expected = (
+        [
+            row
+            for row in requested
+            if isinstance(row, dict) and row.get("skill") in machine_skills
+        ]
+        if isinstance(requested, list)
+        else None
+    )
     return (
         payload.get("scope_set_declared") is True
         and payload.get("missing_requested_scopes") == []
         and isinstance(payload.get("requested_scopes"), list)
         and payload["requested_scopes"] != []
+        and expected is not None
         and canonical_json_text(payload["requested_scopes"])
-        == canonical_json_text(input_value.get("requested_scopes"))
+        == canonical_json_text(expected)
     )
 
 
@@ -436,6 +452,7 @@ def _validate_frozen_pair(
         raise InvalidInput("historical workflow scopes are missing")
     seen_scopes: set[tuple[str, str | None, str | None]] = set()
     owner_rows: list[dict[str, Any]] = []
+    semantic_rows: list[dict[str, Any]] = []
     for row in scopes:
         if not isinstance(row, dict) or set(row) != {
             "skill",
@@ -446,6 +463,13 @@ def _validate_frozen_pair(
             "current_structure_state",
         }:
             raise InvalidInput("historical workflow scope schema is invalid")
+        if not isinstance(row["skill"], str) or not row["skill"].strip():
+            raise InvalidInput("historical workflow scope skill is invalid")
+        if any(
+            value is not None and (not isinstance(value, str) or not value.strip())
+            for value in (row["target"], row["execution_range"])
+        ):
+            raise InvalidInput("historical workflow scope identity is invalid")
         identity = (row["skill"], row["target"], row["execution_range"])
         if identity in seen_scopes or not isinstance(row["normalized_input"], dict):
             raise InvalidInput("historical workflow scope is duplicated or invalid")
@@ -458,16 +482,51 @@ def _validate_frozen_pair(
                 raise InvalidInput(
                     "historical owner scope current_structure_state must be null"
                 )
-            if row["skill"] not in OWNER_VERIFIED_SKILLS:
-                raise InvalidInput("historical unregistered owner scope is not allowed")
-            owner_rows.append(row)
+            if row["skill"] in OWNER_VERIFIED_SKILLS:
+                owner_rows.append(row)
+            else:
+                semantic_rows.append(row)
             continue
         _validate_structure_state(row["skill"], row["current_structure_state"])
     if version == _V2:
         _validate_owner_verification_records(
             result["payload"].get("verified_owner_scopes"), owner_rows
         )
+        _validate_semantic_scope_projection(
+            result["payload"].get("semantic_scopes"), semantic_rows
+        )
     return input_value, result["payload"]
+
+
+def _validate_semantic_scope_projection(
+    records: Any, semantic_rows: list[dict[str, Any]]
+) -> None:
+    """Keep semantic-only scopes visible without requiring a generic verifier."""
+    if not isinstance(records, list):
+        raise InvalidInput("historical semantic scopes are invalid")
+    expected = [
+        (row["skill"], row["target"], row["execution_range"]) for row in semantic_rows
+    ]
+    expected.sort(key=lambda value: (value[0], value[1] or "", value[2] or ""))
+    actual: list[tuple[str, str | None, str | None]] = []
+    for row in records:
+        if not isinstance(row, dict) or set(row) != {
+            "skill",
+            "target",
+            "execution_range",
+        }:
+            raise InvalidInput("historical semantic scope record is invalid")
+        if not isinstance(row["skill"], str) or not row["skill"].strip():
+            raise InvalidInput("historical semantic scope skill is invalid")
+        if any(
+            value is not None and (not isinstance(value, str) or not value.strip())
+            for value in (row["target"], row["execution_range"])
+        ):
+            raise InvalidInput("historical semantic scope identity is invalid")
+        actual.append((row["skill"], row["target"], row["execution_range"]))
+    actual.sort(key=lambda value: (value[0], value[1] or "", value[2] or ""))
+    if len(actual) != len(set(actual)) or actual != expected:
+        raise InvalidInput("historical semantic scope projection mismatch")
 
 
 def _validate_owner_verification_records(
@@ -505,9 +564,21 @@ def _validate_owner_verification_records(
         artifact = by_identity[(row["skill"], row["target"], row["execution_range"])][
             "verified_artifact"
         ]
-        for key in ("artifact_ref", "artifact_revision", "content_hash"):
-            if not isinstance(artifact.get(key), str) or not artifact[key].strip():
-                raise InvalidInput("historical owner verification identity is invalid")
+        artifact_revision = artifact.get("artifact_revision")
+        revision_valid = (
+            isinstance(artifact_revision, str) and bool(artifact_revision.strip())
+        ) or (
+            isinstance(artifact_revision, int)
+            and not isinstance(artifact_revision, bool)
+        )
+        if (
+            not isinstance(artifact.get("artifact_ref"), str)
+            or not artifact["artifact_ref"].strip()
+            or not revision_valid
+            or not isinstance(artifact.get("content_hash"), str)
+            or not artifact["content_hash"].strip()
+        ):
+            raise InvalidInput("historical owner verification identity is invalid")
         if artifact["artifact_ref"] != row["target"]:
             raise InvalidInput("historical owner verification target mismatch")
         evidence = row["normalized_input"].get("owner_verification")

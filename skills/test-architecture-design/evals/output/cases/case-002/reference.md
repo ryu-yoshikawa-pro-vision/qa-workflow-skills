@@ -38,9 +38,9 @@
 
 ## 承認
 
-| 対象scope             | artifact_ref                               | revision | 承認主体・role | 承認証拠ref | 状態   | 失効条件                 |
-| --------------------- | ------------------------------------------ | -------- | -------------- | ----------- | ------ | ------------------------ |
-| billing.authorization | fixture://qa/architecture/billing-conflict | arch-r2  | -              | -           | 未承認 | sourceと指定が解決した後 |
+| 対象scope             | artifact_ref                               | revision | 回答者 | role（正式権限が必要な場合のみ） | 回答・承認ref | 状態   | 失効条件                 |
+| --------------------- | ------------------------------------------ | -------- | ------ | -------------------------------- | ------------- | ------ | ------------------------ |
+| billing.authorization | fixture://qa/architecture/billing-conflict | arch-r2  | -      | -                                | -             | 未承認 | sourceと指定が解決した後 |
 
 ## 変更影響・handoff
 

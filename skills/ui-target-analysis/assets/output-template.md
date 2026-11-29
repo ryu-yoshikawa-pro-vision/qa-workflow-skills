@@ -33,4 +33,4 @@
 
 - blocked / 未確認:
 - 編集copy・baselineの保全先:
-- 再開に必要なsource、承認、CAS、readback:
+- 再開に必要なsource、ownerの内容判断、許可範囲、current package snapshot、保存後readback:

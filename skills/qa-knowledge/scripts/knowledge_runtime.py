@@ -284,7 +284,6 @@ def plan_create(
     applicability_known: bool,
     dependencies_known: bool,
     root_snapshot_complete: bool,
-    native_atomic_create_if_absent: bool,
 ) -> dict[str, Any]:
     missing = [
         name
@@ -303,19 +302,43 @@ def plan_create(
             "reason": "entry_activation_prerequisites_missing",
             "missing": missing,
         }
-    if not native_atomic_create_if_absent:
-        return {"status": "blocked", "reason": "atomic_create_if_absent_unavailable"}
     return {
-        "status": "create_if_absent_required",
+        "status": "create_or_review_existing",
         "entry_ref": canonical_entry_ref(identity),
         "root_snapshot_complete": True,
     }
 
 
-def _atomic_create(path: Path, content: bytes) -> dict[str, Any]:
-    temporary: str | None = None
+def _create_file(path: Path, content: bytes) -> dict[str, Any]:
+    """Create one canonical entry file without a provider or CAS contract."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        return {"status": "created", "path": str(path)}
+    except FileExistsError:
+        if path.is_file() and not path.is_symlink():
+            return {"status": "exists", "path": str(path)}
+        return {
+            "status": "blocked",
+            "path": str(path),
+            "reason": "target_parent_unavailable",
+        }
+    except OSError as exc:
+        return {
+            "status": "blocked",
+            "path": str(path),
+            "reason": f"file_create_failed:{type(exc).__name__}",
+        }
+
+
+def _replace_file(path: Path, content: bytes) -> None:
+    """Replace one current file through a temporary file in the same directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: str | None = None
+    try:
         with tempfile.NamedTemporaryFile(
             mode="wb", dir=path.parent, prefix=f".{path.name}.", delete=False
         ) as stream:
@@ -323,26 +346,9 @@ def _atomic_create(path: Path, content: bytes) -> dict[str, Any]:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        os.link(temporary, path, follow_symlinks=False)
-        return {"status": "created", "path": str(path), "atomic": True}
-    except FileExistsError:
-        if path.exists() and path.is_file() and not path.is_symlink():
-            return {"status": "conflict", "path": str(path), "atomic": True}
-        return {
-            "status": "blocked",
-            "path": str(path),
-            "atomic": False,
-            "reason": "target_parent_unavailable",
-        }
-    except OSError as exc:
-        return {
-            "status": "blocked",
-            "path": str(path),
-            "atomic": False,
-            "reason": f"atomic_create_unavailable:{type(exc).__name__}",
-        }
+        os.replace(temporary, path)
     finally:
-        if temporary:
+        if temporary and os.path.exists(temporary):
             try:
                 os.unlink(temporary)
             except OSError:
@@ -369,16 +375,13 @@ def create_entry(
     entry: dict[str, Any],
     *,
     complete_root_snapshot: bool,
-    atomic_create_if_absent_available: bool,
     current_dependencies: dict[str, str] | None,
 ) -> dict[str, Any]:
-    """Create at the canonical identity path; a conflict is re-read, never forked."""
+    """Create at the canonical identity path; an existing entry is read, never forked."""
     if not isinstance(entry, dict):
         return {"status": "blocked", "reason": "semantic_identity_missing"}
     if not complete_root_snapshot:
         return {"status": "blocked", "reason": "identity_snapshot_incomplete"}
-    if not atomic_create_if_absent_available:
-        return {"status": "blocked", "reason": "atomic_create_if_absent_unavailable"}
     try:
         entry_ref = canonical_entry_ref(entry.get("identity"))
     except (TypeError, ValueError):
@@ -418,7 +421,7 @@ def create_entry(
             "reason": "entry_dependencies_not_current",
             "currentness": validation["currentness"],
         }
-    result = _atomic_create(path, raw)
+    result = _create_file(path, raw)
     if result["status"] == "created":
         # Independent readback: the returned revision is the one actually stored.
         readback = read_entry(root, entry_ref)
@@ -438,9 +441,11 @@ def create_entry(
             "entry_ref": entry_ref,
             "entry_revision": readback["entry_revision"],
             "readback_verified": True,
-            "revision_kind": "local_exact_content_token_not_a_cas_condition",
+            "revision_kind": "current_file_content_hash",
         }
-    if result["status"] == "conflict":
+    if result["status"] == "exists":
+        if path.is_symlink():
+            return {"status": "blocked", "reason": "entry_symlink_not_allowed"}
         try:
             existing = _parse_entry(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
@@ -466,7 +471,7 @@ def create_entry(
                 "entry_ref": entry_ref,
                 "entry_revision": existing_revision,
                 "existing_entry": existing,
-                "next": "revalidation_or_expected_revision_update",
+                "next": "review_and_update_same_entry",
             }
         return {
             "status": "blocked",
@@ -476,9 +481,7 @@ def create_entry(
     return result
 
 
-def read_entry(
-    root: str | Path, entry_ref: str, *, expected_revision: str | None = None
-) -> dict[str, Any]:
+def read_entry(root: str | Path, entry_ref: str) -> dict[str, Any]:
     if not isinstance(entry_ref, str) or not _ENTRY_REF.fullmatch(entry_ref):
         return {"status": "blocked", "reason": "invalid_entry_ref"}
     path = Path(root) / f"{entry_ref}.md"
@@ -503,25 +506,15 @@ def read_entry(
             "issues": identity_problems,
         }
     revision = "sha256:" + hashlib.sha256(raw).hexdigest()
-    if expected_revision and expected_revision != revision:
-        return {
-            "status": "blocked",
-            "reason": "historical_revision_unavailable",
-            "current_revision": revision,
-        }
     return {
         "status": "current",
         "entry": entry,
         "entry_revision": revision,
-        "historical_revision_available": False,
     }
 
 
 def plan_update(
     *,
-    expected_entry_revision: str | None,
-    native_atomic_conditional_write: bool,
-    target_entry_identity_unchanged: bool = True,
     current_entry: dict[str, Any] | None = None,
     updated_entry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -545,49 +538,20 @@ def plan_update(
     ):
         return {"status": "blocked", "reason": "entry_ref_does_not_match_identity"}
     if current_entry.get("identity") != updated_entry.get("identity"):
-        target_entry_identity_unchanged = False
-    if not isinstance(expected_entry_revision, str) or not expected_entry_revision:
-        return {"status": "blocked", "reason": "entry_revision_unavailable"}
-    if not target_entry_identity_unchanged:
         return {"status": "replacement_required", "reason": "semantic_identity_changed"}
-    if not native_atomic_conditional_write:
-        return {"status": "blocked", "reason": "atomic_conditional_write_unavailable"}
     return {
-        "status": "conditional_write_required",
-        "expected_revision": expected_entry_revision,
+        "status": "same_entry_update_ready",
+        "entry_ref": current_entry["entry_ref"],
     }
-
-
-def handle_update_conflict(
-    *, target_entry_revision_changed: bool, different_entry_only_changed: bool
-) -> dict[str, Any]:
-    if target_entry_revision_changed:
-        return {"status": "reread_and_semantic_reevaluation", "auto_merge": False}
-    if different_entry_only_changed:
-        return {"status": "target_revision_recheck_required", "auto_merge": False}
-    return {"status": "unresolved", "auto_merge": False}
 
 
 def update_entry(
     root: str | Path,
     updated_entry: dict[str, Any],
     *,
-    expected_entry_revision: str,
-    conditional_write: Any,
     current_dependencies: dict[str, str] | None,
 ) -> dict[str, Any]:
-    """Update one entry through a storage-native conditional write.
-
-    ``conditional_write(path, content, expected_revision)`` must be the storage
-    provider's own atomic compare-and-set and return ``{"status": "written"}``,
-    ``{"status": "conflict"}`` or ``{"status": "blocked", "reason": ...}``. This
-    helper never performs its own compare-then-write: without a provider the
-    update is blocked, and the provider's condition decides. The revision check
-    done here is only an early exit. The stored result is read back and its
-    revision returned.
-    """
-    if not callable(conditional_write):
-        return {"status": "blocked", "reason": "atomic_conditional_write_unavailable"}
+    """Update one current entry file and confirm the saved contents by reading it."""
     if not isinstance(updated_entry, dict) or "entry_revision" in updated_entry:
         return {"status": "blocked", "reason": "entry_revision_must_not_be_in_body"}
     entry_ref = updated_entry.get("entry_ref")
@@ -598,23 +562,9 @@ def update_entry(
             "reason": "stored_entry_unreadable",
             "stored_reason": stored.get("reason"),
         }
-    plan = plan_update(
-        expected_entry_revision=expected_entry_revision,
-        native_atomic_conditional_write=True,
-        current_entry=stored["entry"],
-        updated_entry=updated_entry,
-    )
-    if plan["status"] != "conditional_write_required":
+    plan = plan_update(current_entry=stored["entry"], updated_entry=updated_entry)
+    if plan["status"] != "same_entry_update_ready":
         return plan
-    if stored["entry_revision"] != expected_entry_revision:
-        return {
-            **handle_update_conflict(
-                target_entry_revision_changed=True,
-                different_entry_only_changed=False,
-            ),
-            "status": "conflict",
-            "current_revision": stored["entry_revision"],
-        }
     raw = render_entry(updated_entry)
     new_revision = "sha256:" + hashlib.sha256(raw).hexdigest()
     validation = validate_entry(
@@ -638,23 +588,14 @@ def update_entry(
             "currentness": validation["currentness"],
         }
     path = Path(root) / f"{entry_ref}.md"
-    outcome = conditional_write(path, raw, expected_entry_revision)
-    status = outcome.get("status") if isinstance(outcome, dict) else None
-    if status == "conflict":
-        return {
-            **handle_update_conflict(
-                target_entry_revision_changed=True,
-                different_entry_only_changed=False,
-            ),
-            "status": "conflict",
-        }
-    if status != "written":
+    try:
+        if path.is_symlink():
+            return {"status": "blocked", "reason": "entry_symlink_not_allowed"}
+        _replace_file(path, raw)
+    except OSError as exc:
         return {
             "status": "blocked",
-            "reason": "conditional_write_not_confirmed",
-            "provider_reason": outcome.get("reason")
-            if isinstance(outcome, dict)
-            else None,
+            "reason": f"file_update_failed:{type(exc).__name__}",
         }
     readback = read_entry(root, entry_ref)
     if (
@@ -670,10 +611,8 @@ def update_entry(
     return {
         "status": "updated",
         "entry_ref": entry_ref,
-        "previous_revision": expected_entry_revision,
         "entry_revision": new_revision,
         "readback_verified": True,
-        "historical_revision_available": False,
     }
 
 
@@ -681,7 +620,6 @@ def plan_replacement(
     *,
     old_entry_ref: str,
     new_entry_ref: str,
-    native_atomic_multi_entry_update: bool,
     old_entry: dict[str, Any] | None = None,
     new_entry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -704,15 +642,19 @@ def plan_replacement(
                 "entry_ref": ref,
                 "issues": problems or ["entry_ref_differs_from_replacement_ref"],
             }
-    if not native_atomic_multi_entry_update:
-        return {
-            "status": "blocked",
-            "reason": "replacement_requires_atomic_old_new_update",
-        }
     return {
-        "status": "conditional_multi_entry_update_required",
+        "status": "replacement_steps_required",
         "old_entry_ref": old_entry_ref,
         "new_entry_ref": new_entry_ref,
+        "steps": [
+            {
+                "action": "mark_old_superseded",
+                "entry_ref": old_entry_ref,
+                "replacement_ref": new_entry_ref,
+            },
+            {"action": "create_or_reuse_new", "entry_ref": new_entry_ref},
+        ],
+        "resume_rule": "read_both_current_entries_and_continue_only_missing_steps",
     }
 
 
@@ -947,8 +889,8 @@ def plan_revalidation(
     outside ``scope_refs`` and entries with unchanged dependencies are left alone;
     a repository HEAD change alone selects nothing. ``changed_refs`` limits the
     selection to entries depending on those refs. Each target carries the stored
-    revision read from storage, which is the expected revision of the conditional
-    update. An input that cannot be decided (not an object, broken identity,
+    current file hash for review and handoff, not a write condition. An input
+    that cannot be decided (not an object, broken identity,
     invalid stored dependency records of an in-scope entry, or a target without a
     stored revision) is
     reported in ``rejected`` and makes the plan ``incomplete``; it is never
@@ -1003,7 +945,7 @@ def plan_revalidation(
         targets.append(
             {
                 "entry_ref": entry_ref,
-                "expected_entry_revision": revision,
+                "current_entry_hash": revision,
                 "reason": "dependency_changed"
                 if currentness["status"] == "stale"
                 else "dependency_unresolved",
@@ -1095,7 +1037,7 @@ def _handoff_state(
             "resume": {
                 "owner_skill": "qa-knowledge",
                 "action": "revalidation",
-                "expected_entry_revision": entry.get("entry_revision"),
+                "current_entry_hash": entry.get("entry_revision"),
                 "changed_refs": currentness["changed_refs"],
             },
         }
@@ -1151,7 +1093,7 @@ def improvement_reference(
             "entry_ref": entry["entry_ref"],
             "entry_revision": entry["entry_revision"],
             "content_hash": entry["entry_revision"],
-            "revision_kind": "local_exact_content_token_not_a_cas_condition",
+            "revision_kind": "current_file_content_hash",
             "entry_kind": entry["kind"],
             "scope_refs": list(entry["scope_refs"]),
             "applicability": entry.get("applicability"),
@@ -1178,7 +1120,6 @@ def plan_approved_improvement_update(
     *,
     current_entry: dict[str, Any],
     updated_entry: dict[str, Any],
-    native_atomic_conditional_write: bool,
 ) -> dict[str, Any]:
     """Accept a reusable-knowledge update only when an owner approved the improvement.
 
@@ -1198,8 +1139,6 @@ def plan_approved_improvement_update(
     ):
         return {"status": "blocked", "reason": "improvement_source_requires_revision"}
     plan = plan_update(
-        expected_entry_revision=request.get("expected_entry_revision"),
-        native_atomic_conditional_write=native_atomic_conditional_write,
         current_entry=current_entry,
         updated_entry=updated_entry,
     )

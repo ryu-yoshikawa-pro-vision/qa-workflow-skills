@@ -134,8 +134,6 @@ def review(
     retirement_rows = retirements or []
     result: dict[str, Any] = {
         "decision": decision,
-        "review_ref": "fixture://review/001",
-        "placement_agreement_ref": "fixture://project-context/q06/001",
         "change_summary": "UI owner reviewed human edit fixture",
         "approved_change_keys": change_keys,
         "evidence_refs": evidence_refs
@@ -260,6 +258,11 @@ class UiHumanEditingAcceptanceTests(unittest.TestCase):
         code, prepared = prepare(canonical, base, edit, snapshot, review(keys))
         self.assertEqual(code, 0, prepared)
         self.assertEqual(prepared["status"], "ready")
+        self.assertEqual(prepared["review_evidence"]["decision"], "approved")
+        self.assertEqual(
+            prepared["review_evidence"]["approved_change_keys"], sorted(keys)
+        )
+        self.assertNotIn("placement_agreement_ref", prepared["review_evidence"])
         applied = apply(prepared["materialize_request"])
         self.assertEqual(applied["previous_package_version"], "v00")
         self.assertEqual(applied["package_version"], "v01")

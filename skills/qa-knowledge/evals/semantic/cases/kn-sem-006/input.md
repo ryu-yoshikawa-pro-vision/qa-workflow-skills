@@ -1,3 +1,3 @@
 # Eval Input
 
-2 workflowが同じverified candidateを同時にcreateしようとしています。fixed rootの完全snapshotとcanonical identity targetはありますが、保存先はatomic create-if-absentを提供しません。
+2 workflowが同じverified candidateを同時にcreateしようとしています。fixed rootの完全snapshotにcanonical identityと一致する既存entryがあります。2つのworkflowで同じ正本を並行更新せず、1つのwriterへ集約して現在内容を確認してください。

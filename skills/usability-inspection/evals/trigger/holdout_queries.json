@@ -1,0 +1,10 @@
+[
+  {
+    "query": "live画面の主要操作をWCAG関連の観点で一般inspectionし、keyboard時の困りごとを記録してください。",
+    "should_trigger": true
+  },
+  {
+    "query": "保存済みDOM snapshotだけを使ってWCAG適合レベルと正式なconformance statementを決定してください。",
+    "should_trigger": false
+  }
+]

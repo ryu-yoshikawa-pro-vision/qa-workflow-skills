@@ -76,6 +76,11 @@ jobs:
               names.append(declared_name)
 
               datasets = ["train_queries.json", "validation_queries.json"]
+              holdout_path = (
+                  skill_root / name / "evals" / "trigger" / "holdout_queries.json"
+              )
+              if holdout_path.exists():
+                  datasets.append("holdout_queries.json")
               for filename in datasets:
                   path = skill_root / name / "evals" / "trigger" / filename
                   data = json.loads(path.read_text(encoding="utf-8"))
@@ -93,7 +98,8 @@ jobs:
                   positives = sum(item["should_trigger"] is True for item in data)
                   negatives = sum(item["should_trigger"] is False for item in data)
                   assert positives > 0 and positives == negatives, (path, positives, negatives)
-                  total_queries += len(data)
+                  if filename != "holdout_queries.json":
+                      total_queries += len(data)
 
               train_queries = {
                   item["query"]
@@ -111,6 +117,15 @@ jobs:
                   name,
                   sorted(train_queries & validation_queries),
               )
+              if holdout_path.exists():
+                  holdout_queries = {
+                      item["query"]
+                      for item in json.loads(holdout_path.read_text(encoding="utf-8"))
+                  }
+                  assert holdout_queries.isdisjoint(train_queries | validation_queries), (
+                      name,
+                      sorted(holdout_queries & (train_queries | validation_queries)),
+                  )
 
           assert len(names) == len(set(names)) == len(actual), names
 
@@ -121,8 +136,8 @@ jobs:
           assert "current repository" in evals, "EVALS.md must derive the canonical Skill set from the repository"
 
           print(f"Skill count: {len(names)}")
-          print("Trigger datasets: non-empty and balanced by current contents")
-          print(f"Total trigger queries: {total_queries}")
+          print("Trigger datasets: non-empty, balanced, and pairwise disjoint")
+          print(f"Total train/validation trigger queries: {total_queries}")
           PY
 
       - name: Set up Node.js for form tests

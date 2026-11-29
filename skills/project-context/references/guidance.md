@@ -1,21 +1,25 @@
-# Project Contextの発見・初期化・更新
+# Project Contextの整理・更新
 
-初回確認では、案件固有の許可された探索範囲、既存候補ref、read権限、案件識別子、保存先の正本を確認します。全候補の列挙が終わって初めて「不存在確認済み」とします。アクセス不能・重複・案件不一致は候補を失わず再開条件を示します。
+Project Contextは案件固有のQA意味情報を持つMarkdown文書です。通常のQA依頼では、必要な資料を直接参照し、このSkillやContext文書の作成を前提にしません。
 
-初回作成には既存16節templateを使用し、情報源の優先順位、正式用語、テスト範囲、環境条件、DEC/ASM、既存QA成果物への参照をそのまま残します。未確定欄を推測せず、必要な項目だけ収集します。案件名が不明な場合は作成せずに確認します。
+## 情報の確認
 
-更新は元文書の参照とexpected revision、変更項目、根拠source ref/revision、理由を記録します。stable field更新だけでその他の章・表・DEC/ASMを再生成しません。DEC/ASMを編集する必要がある場合は既存project_context_ids.pyのmaterializeを正本ownerの場合だけ使用します。Section 14の正本参照・配置方針の更新は人間合意と対象schemaの整合確認の後に行います。
+- 指定されたrefと許可された作業範囲を使います。重複候補や読取不能を「不存在」と扱わず、曖昧な正本の上書きだけを止めます。
+- 依頼に必要な目的、仕様Authority、用語、環境条件、テスト範囲、既存決定だけを確認します。全Sectionを毎回読む必要はありません。
+- 現行のSPEC、適用範囲が合うDEC、明示承認済みASMを優先します。適用範囲外、失効、競合、根拠不明は解決済みとせず、該当ownerへ引き継ぎます。
+- secret値、個人情報、推測したrevisionや承認を本文へ記録しません。
 
-既存配置の維持を第一候補にし、編集対象の正式owner、場所、編集可能範囲、生成専用ファイル、共通条件の配置、機能別参照入口を調べます。保存場所変更、正本owner移管、生成一覧の手編集は既存合意の対象変更として検出します。承認refがあるだけでは真正性を保証せず、外部認証と権限・scope・revision・有効期間を保存直前に照合します。
+## 作成・更新
 
-prepare-create / prepare-updateの戻り値はdraftです。保存provider固有の原子的条件付き操作とreadbackが確認されるまでcurrentと報告しません。保存・外部認可がblockされても、案件資料の読取・機能候補の分析を継続できます。
+- 新規文書の標準配置はQA root内の`context/PROJECT_CONTEXT.md`です。通常のQA成果物はQA root直下のSkill別既定pathを使います。Project Contextの作成や登録が未完でも通常作業を続けます。
+- 利用者が指定したroot、形式、命名、履歴、運用規則を優先します。指定がなく保存が必要な場合は、書込み許可のある作業rootの`qa/`を使います。読取許可だけのrepoや外部情報源を保存先にしません。
+- 既存文書は同じpathとIDで更新します。既存内容を統合・移動・改名せず、変更前の差分を見て必要な箇所だけ修正します。意味変更に承認が必要な場合は草案を保存し、正式反映を保留します。
+- 保存後は実ファイルを読み、Markdown構造、更新したstable key、DEC/ASM履歴、参照、内容の現在性を確認します。通常の保存にCAS、provider選定、独立認証callback、全履歴保存は求めません。
+- 中断時に再開情報が既存成果物から復元できる場合は重複記録しません。再開情報がなければ、元依頼、完了済み、未解決、再開先だけを通常Markdown/JSONへ保存します。
 
-Section 12/13がDEC/ASMの正本である案件では、`prepare-ids`で既存のID helperにID採番を委譲します。元の表の前後にある自由記述を残し、表以外の節を更新しません。元IDの消失や正本owner不一致は拒否します。新たに作ったdraftは保存済みの正本ではありません。
+## SectionとID
 
-既存成果物の配置方針を新規に記録するには`prepare-placement`でDECのID履歴とSection 14の正本参照を同じ更新候補に含めます。正本の現在revision、合意の対象scope・editable_scope・feature_index_ref、承認元参照が一致しない場合は別の方針として扱い、無承認移動をしません。旧Section 12/13の行はexisting_decisions／existing_assumptionsで維持し、未確認の既存IDを削除せずにblockedとします。
-
-Section 1〜11・15の既存の説明や環境資料を根拠付きで改版するときは`prepare-sections`を使います。Section 12/13は`prepare-ids`、14は`prepare-placement`、16は`prepare-update`を使い、互いの正本領域を無断で上書きしません。初回案件では`prepare-create`の`section_updates`に確認済み資料のみ指定できます。
-
-Section 12に既存の有効配置DECがあれば、`prepare-placement`は`existing_policy.decision_id`とSection 14の参照を照合します。変更は旧DECを置換済みにしたうえで新DECを追加し、置換先IDを記録します。旧DECを正本に残したまま新方針を同時に有効化しません。Git管理の既存Markdownは同一Git branch／pathを正本として`GitArtifactStore`で条件付き保存でき、SQLite正本への無断移行はしません。
-
-既存配置方針の再利用は、呼出し元が提示した`existing_policy`に依存せず、Section 12／14に保存済みのDEC ID、決定根拠、承認revision、保存先、編集可能範囲、機能別参照を相互照合して決定します。欠落・不一致はblockedとし、承認revisionのみの差し替えで既存合意を再利用しません。
+- Sections 1〜11、15は案件の意味情報・環境・QA条件です。確認済みの事実だけを記録します。
+- Sections 12/13はDEC/ASMの正本である場合のみ更新します。stable IDの割当と履歴検証には`project_context_ids.py`を使い、既存IDを再利用・削除しません。
+- Section 14/16は既存参照・stable keyの読取互換を保ちます。旧`qa.workflow_state_root`と`qa.reservation_root`を新規設定として要求しません。未設定rootは呼出し元の明示値またはPlan所定のQA rootから解決します。
+- 文章の更新ではDEC/ASM表やstable keyを再生成せず、Section 16の空欄は未設定として扱います。
