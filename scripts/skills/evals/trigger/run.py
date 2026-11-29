@@ -136,7 +136,11 @@ def make_codex_home(attempt_root: Path) -> Path:
     source_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
     source_auth = source_home.expanduser() / "auth.json"
     isolated_auth = codex_home / "auth.json"
-    if source_auth.is_file() and not isolated_auth.exists() and not isolated_auth.is_symlink():
+    if (
+        source_auth.is_file()
+        and not isolated_auth.exists()
+        and not isolated_auth.is_symlink()
+    ):
         isolated_auth.symlink_to(source_auth.resolve())
     if (codex_home / "skills").exists():
         raise RuntimeError("attempt-local CODEX_HOME must not contain global Skills")
