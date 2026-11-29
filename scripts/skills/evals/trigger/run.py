@@ -126,11 +126,38 @@ def clean_environment(config_dir: Path) -> dict[str, str]:
     return env
 
 
-def clean_codex_environment() -> dict[str, str]:
-    """Remove inherited Codex session identity while retaining safety settings."""
+def make_codex_home(attempt_root: Path) -> Path:
+    """Make an attempt-local Codex home without loading the user's Skills."""
+    codex_home = attempt_root / ".codex"
+    codex_home.mkdir(parents=True, exist_ok=True)
+
+    # Keep the active CLI login available without copying credentials or the
+    # user's config, plugins, memory, or global Skill catalog into the attempt.
+    source_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    source_auth = source_home.expanduser() / "auth.json"
+    isolated_auth = codex_home / "auth.json"
+    if source_auth.is_file() and not isolated_auth.exists() and not isolated_auth.is_symlink():
+        isolated_auth.symlink_to(source_auth.resolve())
+    if (codex_home / "skills").exists():
+        raise RuntimeError("attempt-local CODEX_HOME must not contain global Skills")
+    return codex_home
+
+
+def clean_codex_environment(codex_home: Path | None = None) -> dict[str, str]:
+    """Remove parent session identity and point Codex at an isolated home."""
     env = dict(os.environ)
     for name in CODEX_PARENT_SESSION_ENV:
         env.pop(name, None)
+    env.pop("CODEX_HOME", None)
+    for name in (
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+    ):
+        env.pop(name, None)
+    if codex_home is not None:
+        env["HOME"] = str(codex_home.parent)
     return env
 
 
@@ -443,10 +470,11 @@ def run_codex_attempt(
     log_path = log_dir / f"{safe_id}-attempt-{attempt}.jsonl"
     stderr_path = log_dir / f"{safe_id}-attempt-{attempt}.stderr.txt"
     stderr_file = stderr_path.open("w", encoding="utf-8")
+    codex_home = make_codex_home(workdir.parent)
     process = subprocess.Popen(
         command,
         cwd=workdir,
-        env=clean_codex_environment(),
+        env=clean_codex_environment(codex_home),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=stderr_file,

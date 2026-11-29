@@ -502,6 +502,7 @@ class CodexObservationTests(unittest.TestCase):
     def test_parent_session_identity_is_removed_without_dropping_safety_env(
         self,
     ) -> None:
+        codex_home = Path("/tmp/attempt/.codex")
         with mock.patch.dict(
             os.environ,
             {
@@ -512,11 +513,40 @@ class CodexObservationTests(unittest.TestCase):
                 "KEEP_ME": "yes",
             },
         ):
-            env = run.clean_codex_environment()
+            env = run.clean_codex_environment(codex_home)
         for name in ("CODEX_SESSION_ID", "CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID"):
             self.assertNotIn(name, env)
         self.assertEqual(env["CODEX_SANDBOX_NETWORK_DISABLED"], "1")
         self.assertEqual(env["KEEP_ME"], "yes")
+        self.assertEqual(env["HOME"], str(codex_home.parent))
+        self.assertNotIn("CODEX_HOME", env)
+        for name in (
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+        ):
+            self.assertNotIn(name, env)
+
+    def test_attempt_codex_home_contains_auth_link_but_no_user_skills(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source_home = root / "user-codex-home"
+            source_home.mkdir()
+            source_auth = source_home / "auth.json"
+            source_auth.write_text("credentials", encoding="utf-8")
+            attempt_root = root / "attempt"
+
+            with mock.patch.dict(os.environ, {"CODEX_HOME": str(source_home)}):
+                codex_home = run.make_codex_home(attempt_root)
+
+            self.assertEqual(codex_home, attempt_root / ".codex")
+            self.assertTrue((codex_home / "auth.json").is_symlink())
+            self.assertEqual(
+                (codex_home / "auth.json").resolve(), source_auth.resolve()
+            )
+            self.assertFalse((codex_home / "skills").exists())
+            self.assertFalse((codex_home / "config.toml").exists())
 
     def test_early_skill_read_terminates_and_reaps_codex_process(self) -> None:
         started = json.dumps({"type": "thread.started"})
@@ -547,9 +577,11 @@ class CodexObservationTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as temporary,
             mock.patch.object(run.subprocess, "Popen", return_value=process) as popen,
         ):
+            workdir = Path(temporary) / "workspace"
+            workdir.mkdir()
             event = json.dumps(
                 self.completed_read(
-                    f"cat {temporary}/.agents/skills/test-case-design/SKILL.md"
+                    f"cat {workdir}/.agents/skills/test-case-design/SKILL.md"
                 )
             )
             process.stdout = io.StringIO(started + "\n" + event + "\n")
@@ -561,7 +593,7 @@ class CodexObservationTests(unittest.TestCase):
                     "query": "Use test-case-design.",
                 },
                 1,
-                workdir=Path(temporary),
+                workdir=workdir,
                 model="gpt-6-luna",
                 timeout=30,
                 log_dir=Path(temporary) / "logs",
