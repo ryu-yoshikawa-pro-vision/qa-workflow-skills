@@ -126,42 +126,11 @@ def clean_environment(config_dir: Path) -> dict[str, str]:
     return env
 
 
-def make_codex_home(attempt_root: Path) -> Path:
-    """Make an attempt-local Codex home without loading the user's Skills."""
-    codex_home = attempt_root / ".codex"
-    codex_home.mkdir(parents=True, exist_ok=True)
-
-    # Keep the active CLI login available without copying credentials or the
-    # user's config, plugins, memory, or global Skill catalog into the attempt.
-    source_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
-    source_auth = source_home.expanduser() / "auth.json"
-    isolated_auth = codex_home / "auth.json"
-    if (
-        source_auth.is_file()
-        and not isolated_auth.exists()
-        and not isolated_auth.is_symlink()
-    ):
-        isolated_auth.symlink_to(source_auth.resolve())
-    if (codex_home / "skills").exists():
-        raise RuntimeError("attempt-local CODEX_HOME must not contain global Skills")
-    return codex_home
-
-
-def clean_codex_environment(codex_home: Path | None = None) -> dict[str, str]:
-    """Remove parent session identity and point Codex at an isolated home."""
+def clean_codex_environment() -> dict[str, str]:
+    """Remove inherited Codex session identity while retaining safety settings."""
     env = dict(os.environ)
     for name in CODEX_PARENT_SESSION_ENV:
         env.pop(name, None)
-    env.pop("CODEX_HOME", None)
-    for name in (
-        "XDG_CACHE_HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-    ):
-        env.pop(name, None)
-    if codex_home is not None:
-        env["HOME"] = str(codex_home.parent)
     return env
 
 
@@ -450,8 +419,7 @@ def run_codex_attempt(
         "exec",
         "--json",
         "--sandbox",
-        # Codex initializes its embedded client inside the sandbox. Keep its only
-        # writable area to the disposable, isolated query workspace.
+        # Use the established Codex CLI sandbox for write isolation.
         "workspace-write",
         "--ephemeral",
         "--ignore-user-config",
@@ -474,20 +442,41 @@ def run_codex_attempt(
     log_path = log_dir / f"{safe_id}-attempt-{attempt}.jsonl"
     stderr_path = log_dir / f"{safe_id}-attempt-{attempt}.stderr.txt"
     stderr_file = stderr_path.open("w", encoding="utf-8")
-    codex_home = make_codex_home(workdir.parent)
-    process = subprocess.Popen(
-        command,
-        cwd=workdir,
-        env=clean_codex_environment(codex_home),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=stderr_file,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        start_new_session=True,
-        bufsize=1,
-    )
+    try:
+        process = subprocess.Popen(
+            command,
+            cwd=workdir,
+            env=clean_codex_environment(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+            bufsize=1,
+        )
+    except OSError as exc:
+        stderr_file.write(f"{exc}\n")
+        stderr_file.close()
+        log_path.write_text("", encoding="utf-8")
+        empty_log_hash = hashlib.sha256(b"").hexdigest()
+        return {
+            "query_id": entry["query_id"],
+            "skill": entry["skill"],
+            "should_trigger": entry["should_trigger"],
+            "attempt": attempt,
+            "status": "invalid_no_result",
+            "invoked_skills": [],
+            "load_methods": [],
+            "target_triggered": False,
+            "stopped_at_first_skill_call": False,
+            "seconds": round(time.monotonic() - started, 1),
+            "event_log_ref": str(log_path),
+            "event_log_sha256": empty_log_hash,
+            "stderr_ref": str(stderr_path),
+            "stream_tail": "",
+        }
     assert process.stdin is not None and process.stdout is not None
     try:
         process.stdin.write(entry["query"])
@@ -750,6 +739,57 @@ def aggregate(
     return summary
 
 
+def run_codex_jobs(
+    jobs: list[tuple[dict[str, Any], int]],
+    runner: Any,
+    *,
+    concurrency: int,
+) -> tuple[list[dict[str, Any]], str, str | None]:
+    """Preflight positive and negative cases, then stop on invalid scope/runtime."""
+    representatives: list[tuple[dict[str, Any], int]] = []
+    for should_trigger in (True, False):
+        representative = next(
+            (job for job in jobs if job[0]["should_trigger"] is should_trigger),
+            None,
+        )
+        if representative is not None and representative not in representatives:
+            representatives.append(representative)
+
+    attempts: list[dict[str, Any]] = []
+    previous_invalid_status: str | None = None
+    repeated_invalid_status: str | None = None
+    for job in representatives:
+        row = runner(job)
+        attempts.append(row)
+        if row["status"] != "valid":
+            return attempts, "aborted_preflight", row["status"]
+
+    remaining = [job for job in jobs if job not in representatives]
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        for start in range(0, len(remaining), concurrency):
+            batch = remaining[start : start + concurrency]
+            rows = list(pool.map(runner, batch))
+            attempts.extend(rows)
+            for row in rows:
+                status = row["status"]
+                if status == "valid":
+                    previous_invalid_status = None
+                    continue
+                if status in {
+                    "invalid_external_tool",
+                    "invalid_no_result",
+                    "invalid_out_of_workspace",
+                }:
+                    return attempts, "aborted_environment_or_scope", status
+                if status == previous_invalid_status:
+                    repeated_invalid_status = status
+                    break
+                previous_invalid_status = status
+            if repeated_invalid_status is not None:
+                return attempts, "aborted_repeated_invalid", repeated_invalid_status
+    return attempts, "complete", None
+
+
 def estimate(
     entries: list[dict[str, Any]], repeat: int, concurrency: int
 ) -> dict[str, Any]:
@@ -769,6 +809,12 @@ def main() -> int:
     cli = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     cli.add_argument(
         "--skills", nargs="+", required=True, help="Skills whose queries run"
+    )
+    cli.add_argument(
+        "--skills-root",
+        type=Path,
+        default=SKILLS_ROOT,
+        help="directory containing Skill snapshots (defaults to this repository)",
     )
     cli.add_argument("--client", choices=("claude", "codex"), default="claude")
     cli.add_argument("--queries-per-class", type=int, default=2)
@@ -802,11 +848,16 @@ def main() -> int:
         DEFAULT_MODEL if args.client == "claude" else DEFAULT_CODEX_MODEL
     )
 
-    unknown = sorted(set(args.skills) - set(repository_skills()))
+    unknown = sorted(set(args.skills) - set(repository_skills(args.skills_root)))
     if unknown:
         print(f"unknown skills: {unknown}", file=sys.stderr)
         return 2
-    entries = select_queries(args.skills, args.queries_per_class, dataset=args.dataset)
+    entries = select_queries(
+        args.skills,
+        args.queries_per_class,
+        skills_root=args.skills_root,
+        dataset=args.dataset,
+    )
     plan = estimate(entries, args.repeat, args.concurrency)
     if args.client == "codex":
         plan["assumed_seconds_per_run"] = None
@@ -821,7 +872,7 @@ def main() -> int:
         base = Path(temp)
         workdir = base / "workspace"
         workdir.mkdir()
-        loaded = build_workspace(workdir, client=args.client)
+        loaded = build_workspace(workdir, args.skills_root, client=args.client)
         if args.product_archive is not None:
             product = workdir / "product"
             product.mkdir()
@@ -862,8 +913,15 @@ def main() -> int:
                         log_dir=log_dir,
                     )
 
-        with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-            attempts = list(pool.map(runner, jobs))
+        execution_status = "complete"
+        stop_reason = None
+        if args.client == "codex":
+            attempts, execution_status, stop_reason = run_codex_jobs(
+                jobs, runner, concurrency=args.concurrency
+            )
+        else:
+            with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+                attempts = list(pool.map(runner, jobs))
     summary = aggregate(attempts)
     result = {
         "model": args.model,
@@ -871,6 +929,9 @@ def main() -> int:
         "product_archive": str(args.product_archive) if args.product_archive else None,
         "skills_available": loaded,
         "plan": plan,
+        "execution_status": execution_status,
+        "stop_reason": stop_reason,
+        "unexecuted_attempts": max(0, plan["runs"] - len(attempts)),
         "attempts": attempts,
         "summary": summary,
     }
@@ -881,6 +942,14 @@ def main() -> int:
         json.dumps(result, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    if execution_status != "complete":
+        print(
+            f"Codex run stopped: status={execution_status} reason={stop_reason} "
+            f"planned={plan['runs']} recorded={len(attempts)} "
+            f"unexecuted={result['unexecuted_attempts']}",
+            file=sys.stderr,
+        )
+        return 2
     failed = [s for s in summary if s["verdict"] != "pass"]
     print(f"queries={len(summary)} not_passed={len(failed)}")
     return 0 if not failed else 1

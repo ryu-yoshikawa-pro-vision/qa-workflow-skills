@@ -477,3 +477,64 @@ raw result `/tmp/qa-operating-evaluations/safe-trigger-candidate-snapshot-cf990c
 trigger runnerの監査で、Codexの`item.started` command executionを受け取ってもworkspace外の絶対pathやHOME/TMP参照を検知せず、さらにmainが同じworkspaceを全attemptへ渡していることを確認した。Codex実行ではtemplateからattemptごとに独立workspaceをcopyし、workspace外path参照・親directory traversal・外部cwdを検出した`item.started`でprocessを停止し`invalid_out_of_workspace`として除外する。glob pattern・system executable・`/dev/null`は誤検出を避けて許可する。これはevent監視と停止でありOS-levelのread denialではないため、その制約を受入記録に残す。独立workspace copy、外部path検出と早期停止のunit testを加えた。対象trigger suite 27/27、pinned `skills-ref` 39/39、Ruff 0.16.8 / dprint 0.55.2のtracked format/lint 321 files、description上限39/39（最大727文字）、`git diff --check HEAD`はPASS。
 
 修正後のSkill payloadは319 files、SHA-256 `e34f8e569bcf666fee017511dac82386abb0ee1b8b12220cd42174c9b75e2604`。canonical trigger datasetは変更せず、既存query record SHA-256 `b8cf6357914bd54847f66008d11ad6790f46f3a1952bb582ab926b4e37de6556`を維持する。このcandidateのruntime preflightと正式full trigger評価は未実施である。holdoutは引き続き未使用。
+
+### 2026-11-29 PR #42 方針見直し・評価監査
+
+#### 最新状態と受入証拠
+
+GitHub上のPR #42はDraft/openで、base `main` は `003bbc7a32bf5b4605696564a9254dd5053ccf5f`、remote headは `b9bfb4ed707f2c4c91c2b5b4fc8c97ee75f7312d`。remote headに対するCode Quality、Validate Agent Skills、Validate Semantic Output Evals、Validate Deterministic Output Evals、Codex Harnessの5 workflowは成功している。ローカルHEAD `0b5490f8b155bc6b6f367e422e10d87bdf9a2baa`とは共通祖先が`main`でfast-forward関係にない。remote headとlocal HEADのtree差はtrigger runnerとtestの2ファイルであり、作業treeにはさらに`EVALS.md`、Plan 00/05の未commit変更がある。通常push、merge、force push、履歴差替えは行っていない。評価processは動いていない。以前のPR bodyにあった「正式Trigger評価を実行中」はGitHub上で現在状態へ訂正済みである。
+
+現行runnerと同じquery selection関数へ、直近の記録済みbaseline結果が使った25 target Skillを渡してreadonly estimateしたところ、全39 Skillを同時に利用可能とする構成で246 query、3 repeatで738 attempts、concurrency 4になった。formal実行前の件数指定漏れはこの確認で検出できる。validation dataset SHA-256は `b8cf6357914bd54847f66008d11ad6790f46f3a1952bb582ab926b4e37de6556`。query・期待label・holdoutは変更していない。
+
+ただし、これまでのTrigger結果はformal acceptanceに再利用できない。baseline logの84 unique attempt、candidate `c24346f4` logの56 unique attemptでuser global Codex Skill pathへのreadが確認されている。改修candidate snapshot `e34f8e56`では738 attempts中658 valid / 80 `invalid_out_of_workspace`、query判定は220 pass・12 fail・14 insufficient validで、正式結果ではない。全attempt JSONL/stderrは保存済みで、実時間は約39分10秒。完了turn 40件のtoken記録はinput 2,908,341 / output 46,933 / reasoning 29,978に限られ、全runの消費量・金額は不明である。
+
+後続candidate `09dc24af` の実行は利用者中断時点で738予定中530 JSONL・530 stderr、result JSONなし。9件のworkspace外参照eventが7 query attemptに含まれ、27 turn完了までの経過は約25分1秒。正式集計へ含めず、再開・再実行もしていない。baseline・candidate raw log、event hash、過去のFAILを保持し、診断値を後からPASSへ読み替えない。
+
+#### 実行隔離・認証に関する判断
+
+旧runnerはattempt-local `CODEX_HOME/auth.json`から現在のuser `auth.json`へsymlinkしていた。credential内容は読まず、ログにも直接のauth file accessやcredential文字列を確認していない。一方で、workspace-write中にuser global Skill tree等のworkspace外readが記録されており、attempt homeと同一OS userのreadをOS sandboxが遮断する証明はない。このため「ログにtokenが見つからない」ことを認証情報の隔離証明とは扱わない。
+
+初回の再評価中、一時的にattempt-local `CODEX_HOME`、auth symlink、環境変数whitelist、生成permission profile、sandbox preflightをrunnerへ加えた。しかし実runtimeで検証できず、既存のCodex CLI実行経路も置き換えていた。今回の優先順位変更を受け、これらを作業treeから削除し、従来の`codex --no-daemon --strict-config exec --json --sandbox workspace-write --ephemeral --ignore-user-config`へ戻した。実行予定内のpositive/negative代表queryを追加試行せず先頭batchで順に確認し、無効なら後続を開始しない制御と、外部tool・workspace外参照・Codex結果なしを確認したbatch後に止める制御は維持する。attemptごとのworkspace copyも維持する。これらは無駄な追加試行を抑制するための監視・停止処理であり、workspace外readのOS-level拒否や認証file隔離を保証しない。
+
+このprofileの実runtime確認は未達である。当初の`codex sandbox --permission-profile qa_trigger_eval`は2回、`codex --no-daemon --strict-config sandbox`は未対応optionで、修正後の`codex --no-daemon sandbox --permission-profile qa_trigger_eval`もprobe開始前に停止した（最後のstderr SHA-256 `845a29e990749610925bde46951af679192c45d88df87ff047e06398e6fcffff`）。固定daemon socket pathのowner/modeを調べたりsystem directoryを変更したりせず、同じsandbox起動は再試行しない。最後の試行はplanned query 2、recorded attempt 0で、positive/negative queryもauth denyも確認していない。これは実施済みの失敗記録として保持し、現在のrunner契約または受入証拠には使わない。experimental profileのresult/evidence保存testもそのrunner機構とともに削除した。過去に一時追加したtest 34/34、mock/lint/formatは当時のsnapshotの記録であり、今回の整理後差分の検証ではない。
+
+#### Trigger thresholdとQA品質評価
+
+既存trigger規則（positive `>0.5`、negative `<0.5`、3試行、最低2 valid）を維持する。3試行で1票の差はrate 1/3であり、全246 queryを個別に通す条件は境界付近の非決定性や1 queryの偶発失敗に敏感で、validationへの反復修正による過適合も起き得る。しかし現在のbaselineとcandidateはglobal path read等で無効なので、実務上の合格率・ばらつき・候補間改善を根拠に受入条件の変更を提案できる状態ではない。閾値変更、query削除、label変更はせず、clean baseline/candidateの有効な比較後にのみ、変更の必要性と保証範囲を評価し利用者合意を得る。
+
+このrunnerの正式Trigger観測は最初に確認したSkill readで終了するため、最初のroute/selectionの評価であり、全QA活動の品質評価ではない。要求充足、専門判断、成果物品質、安全性、質問、再利用、再開、効率はAgent出力と既存rubricによる独立Judgeで別に判定する。初回QAでは最初のSkillが異なったcandidate試行もJudge passだった既存記録があり、selection failと全活動failを同一視しない。古いcandidateのQA/Judge結果はそのcandidateだけの証拠とし、最新candidateの受入へ移さない。
+
+validation上の同原因に対するdescription修正は、無効なrunのPASS差分を根拠に続けない。global Skill参照がない環境とsandbox境界を証明し、未達queryの原因をowner仕様、description選択条件、Skill間競合、Agent変動、dataset期待、runner解析、環境に分けてから局所positive/negativeと競合Skillを確認する。同じ原因に対して局所修正・評価を2 cycle行っても明確な改善がなければ、同じdescription調整を追加せず原因と別の方法を再評価する。独立holdout `11b22b6f...`は未使用のまま固定し、最終candidate確定後の一度限りの評価に限定する。
+
+#### 効率比較の原因と再利用条件
+
+Planにある以前のwall-time中央値は参考値に留める。`unchanged_request`でcandidateにbaseline生成artifactを与えた試行はcandidate側generation fingerprintが古く、保存物のcurrentness確認と一部runtime evidence再計算はcandidate切替後に必要だった可能性がある。これはcandidate安定状態での不要再生成を示さない。正式比較ではbaseline初回artifactをbaseline unchanged trialへ、candidate初回artifactをcandidate unchanged trialへそれぞれ渡す。同一内容を変更せず再利用できるかを同一snapshot内で測る。
+
+`interrupted_resume`の旧candidate trialでは中断時artifactがmachine evidenceを欠き、再開後に不足部分を補完した。この補完を不要処理として削らない。再開効率の正式fixtureは完全なartifactを保存した後に新sessionを開始し、同一artifactを再利用するcaseとする。途中保存の完全性・部分再開はATおよび既存semantic/runtime regressionで別に維持する。
+
+5 scenario、各baseline/candidate 2 independent trials、`human_review_seconds` / `human_approval_seconds`除外、質問・回答・承認数記録、`workflow_efficiency.py`と利用者承認済み`FA-SEM-002`代替fixtureは変更しない。旧trialは必須product/source revision、test_set_ref、agent/environment、complete artifact、全phase timing、token、質問等回数、runtime/Judge、同一条件を満たすと個別確認できたものだけ再利用する。candidate trialは旧snapshotのため現candidate比較へ移さない。baseline trialも現時点ではこの確認が完了しておらず、正式比較の再利用数に算入しない。従ってbaseline/candidate各2回以上の必要件数は最大20回で見積もり、根拠が通ったbaseline試行だけ減算する。人手時間は引き続き除外し、Agentから推定しない。
+
+#### 残作業の順序・費用見積り
+
+1. Plan 00〜06・既存実装/調査・関連test/CI記録の差分を再利用し、未確認の実装不整合、安全/互換性、OPS/ATの未確認受入、不要処理に限定して独立reviewする。実施可能な決定論的回帰、Skill構造、配布/移植性、文書整合を先に検証・修正する。
+2. Codex sandbox原因の調査や独自runtime機構の追加に再拘束されず、現行workspace-writeがread isolationを保証しない点を未解決の制約として残す。標準runnerの実行が短時間で安全に確認できる環境が得られた場合だけ、全39 Skill配布、代表positive/negative、JSONL/stderr、認証非露出、query数を先に確認する。同じ失敗を再試行せず、未確認のまま正式値へ使わない。
+3. 安全で独立したruntimeが使える場合、正式Triggerは25 Skill・246 query・3 repeats・738 attempts、同一query/dataset/model/settingsを固定したclean baseline/final candidate比較として行う。原因分類・局所回帰後に開始し、判定後は未使用holdoutを最終candidateへ一度だけ適用する。実Agent/Judgeと5-scenario効率比較はTriggerと混同せず、旧snapshot evidenceを移さない。
+4. branch/PR historyは読み取り確認を維持する。fast-forwardでないlocal/remoteを安全に統合できる既存手順が明確でなければ現在の変更を保持して止める。remote CIは公開HEADの結果と、変更後HEADを別々に扱う。
+
+既知の実行時間から、738 attemptのfull Triggerは過去に約39分10秒を要した。汚染済みbaselineも再評価が必要なため、runtimeが解消した場合のbaseline+candidate 2 runは約78分を目安とする。positive/negative代表caseは各runの738件に含め、別枠の追加試行にしない。holdoutとJudge時間は別途未測定である。tokenは部分ログしかなく費用は不明。効率scenarioは旧candidate中央値の5 scenario合計が1回分約40分で、candidate 2試行の再実行目安は約80分、baseline再利用可否によって最大約80分増える。independent Judge時間と現在のcost/token rateは測定・取得できず不明とする。追加の738-attempt反復は、安全条件が通り、final candidateで全体合否を決める時に限る。
+
+現時点で、OPS-01〜18とAT-01〜25の実装済みコード/既存test記録は保持するが、最新candidateのTrigger受入、独立holdout、実Agent/Judge、効率比較、変更後HEADのremote CI、最終cross-acceptance reviewは未達である。必要な条件をPASS扱いせず、Plan完了・merge可とはしない。
+
+### 2026-11-29 方針再確認後の作業状況
+
+評価processは動いていない。今turnでは独自Codex home・credential symlink・whitelist environment・custom profile・`codex sandbox` preflightを作業treeから削除し、通常の`codex exec --sandbox workspace-write`実行形式とEVALSの説明を復元した。独立attempt workspace、event上のworkspace外参照検出、代表query前半と失敗batch後の早期停止、部分result statusは保持する。起動失敗をinvalid resultとstderr/empty JSONL hashで保存する経路も追加し、予定attempt数・記録数・未実行数を結果へ明記する。同一のtimeout/error statusが連続した場合は後続batchを止める。path detectorはcommand eventの範囲に限られ、OS read boundaryではない。実際に外部Skill treeへのreadがあった履歴を踏まえ、legacy runnerを正式受入に使わない。
+
+この再整理後に実Agent queryは実行していない。runnerの起動失敗保存、early-stop orchestration、代替snapshot query選択を含む更新suiteは33/33 PASS。Ruff checkとformat check、`git diff --check HEAD`もPASS。dprint binaryはこの環境に見つからず、変更Markdownのdprint checkは未検証。Codex CLIを起動するtestはmockでありruntime safety証明ではない。確認済み5 CIは公開PR HEAD `b9bfb4e`のみである。作業再開では既存のPlan 01〜04 test/CI結果を基準として再利用し、現在変更したrunner/test、Plan、EVALSに関係する決定論test・validatorと文書差分reviewを先に行う。追加のsandbox/認証方式調査、full Trigger、holdout、Agent/Judge、効率comparisonは未実施・保留のまま扱う。代表queryを安全に起動できるruntime条件を確認できない限り、formal acceptanceには使用しない。今turnはAgent queryを使っておらず、API消費・費用は発生していない。
+
+2026-11-29のQA Skill本体レビューでは、`qa-workflow/SKILL.md`の出力前自己検証が`references/guidance.md`の正本と重複していたため、初回案では同referenceを読む短い契約へ置換した。その後の負荷確認で、項目13が通常利用ごとに最大46,515 bytesのreference読込を追加し得ることが分かったため、PRN-08に従って必須の自己検証契約を短く本文へ残し、詳細referenceは既存項目6の条件どおり必要時のみ読む形へ修正した。現行`SKILL.md`はHEAD比757 bytes減だが、実行時間・token削減は測定していない。移植性・routingテスト13件（33 subtests）とqa-workflow deterministic contract tests 37件（58 subtests）はPASS。全Skill repository structure checksは4件PASS、1件FAIL（45 subtests PASS）で、FAILは`.agents/skills`に期待される3開発Skill以外の3 directoryが存在したためだった。これらは`git ls-files`に含まれず`.gitignore` 43行目によりignoreされるuser-local Skillであり、テスト対象との環境差と確認した。公開PR HEAD `b9bfb4e`のclean GitHub Actionsでは5 workflowが成功し、`Validate Agent Skills`もPASSしている。これは公開snapshotのclean checkout証拠で、現在のdirty worktree CIではない。user-local fileは変更・削除していない。AT-07/08/17/22/25のうち再利用・要求scope・workflow完了判定の実装/テスト経路を静的に照合し、新しいRuntime不具合は確認しなかった。`skills-ref`と`dprint`は現環境にないため、現行worktreeのschema/Markdown formatter validationは未検証。
+
+追加の公開反映確認では、PR #42を`b9bfb4ed707f2c4c91c2b5b4fc8c97ee75f7312d`で再確認し、Code Quality、Validate Agent Skills、Validate Semantic Output Evals、Validate Deterministic Output Evals、Codex Harnessの5 workflow成功を確認した。local HEADとの差は履歴数だけではなくtree内容も比較した。HEAD tree間の2ファイル差はrunnerのattempt-local `CODEX_HOME`/auth symlinkと対応testで、current worktreeの公開HEADとの差は6ファイル（上記2ファイルに`EVALS.md`、Plan 00/05、`qa-workflow/SKILL.md`を含む）に限られる。auth symlinkは旧runner差分として認識し、現在の安全・評価方針に従い公開反映候補から除いた。PreToolUseはpush destinationを現在branchに限定する。現local branchが公開headの子孫でなく、同名local branchも現在の作業treeで保持されているため、public起点worktreeから既存headへ通常pushする際にこの条件を満たせない。branch/refの付替えやguard変更はせず、6ファイルのlocal差分と未commit内容を保持した。従って公開PR head・CIは変更されておらず、5件のCIはlocal差分を検証していない。PR本文はこの状態と静的review終了、未完了の正式評価を反映する。AT-21正式Trigger、holdout、実Agent/Judge、AT-22正式効率比較、最終受入は未完了のまま維持する。
+
+#### 2026-11-29 公開HEAD起点の変更反映
+
+利用者の再開許可後、最新origin head `b9bfb4ed707f2c4c91c2b5b4fc8c97ee75f7312d`を取得した。元の作業branchを`backup/qa42-local-history-0b5490f8`へ退避し、別途既存`backup/qa42-preserve-0b5490f8`も維持した。同名作業branchを公開HEADから作成した。stash `2b2f3fc2ec97deb4ddac4ff81350799f6b2560bd`の変更patchだけではなくstash最終tree全体を公開HEADと比較し、6ファイルをstashの最終内容へ合わせて反映した。復元直後は公開treeとの差分が6 modified files、382 additions / 89 deletionsで、6ファイルすべてstash最終treeと一致した。これにより公開HEAD側にのみあったattempt-local `CODEX_HOME`と`auth.json` symlink機構および関連testも除去し、`workspace-write --ephemeral --ignore-user-config`経路を残した。本記録の追記後も変更pathは当該6ファイルのみである。trigger test discoveryは34/34 PASS、Ruff check/formatと`git diff --check` PASS。初回`python` entrypointは存在しなかったが`python3`のCI既定commandで実行して成功した。commit/push後のGitHub Actionsは未実施であり、正式Trigger・holdout・実Agent/Judge・効率比較・最終受入は未完了のまま維持する。

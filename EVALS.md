@@ -38,7 +38,9 @@
 
 ### Codexでの発火観測
 
-`scripts/skills/evals/trigger/run.py --client codex`は、各queryを独立した`codex --no-daemon --strict-config exec --json`で実行します。全39 Skillの`SKILL.md`と同梱supporting filesを使い捨てworkspaceの`.agents/skills/`へ置き、`evals/`と`tests/`はAgentから見えないようにします。`--skills`は評価対象queryを選びますが、Agentが利用できるSkillは限定しません。`--sandbox workspace-write`の書込範囲は各queryの使い捨てworkspaceだけです。利用中Codex CLI version・model・実行条件を評価結果へ記録します。
+`scripts/skills/evals/trigger/run.py --client codex`は、各queryを独立した`codex --no-daemon --strict-config exec --json --sandbox workspace-write --ephemeral --ignore-user-config`で実行します。全39 Skillの`SKILL.md`と同梱supporting filesを使い捨てworkspaceの`.agents/skills/`へ置き、`evals/`と`tests/`はAgentから見えないようにします。各attemptには独立したworkspace copyを渡します。`--skills`は評価対象queryを選びますが、Agentが利用できるSkillは限定しません。`--skills-root`は既定の`skills/`以外の固定snapshotを使う場合に指定します。baseline/candidateで同じ評価queryを使うときは、query datasetを両方へ揃えた一時snapshotを用意します。
+
+既存のCodex CLI `workspace-write`はworkspace外のreadを防ぐ保証ではありません。runnerは`item.started`の外部path/cwd参照を検出したらcommand完了前に試行を停止し、invalidとして扱いますが、これはOS-levelのread denialではありません。以前の評価でユーザーSkill pathへのreadが観測されたため、この方法のままでは隔離と認証情報の非読取を正式評価として証明できません。外部path検出・独立workspace・代表queryの早期確認は問題検出と無駄な追加試行の抑制に使い、security boundaryの証拠とは扱いません。代表positive/negative attemptは正式runの予定件数に含め、環境・scope・結果観測の失敗なら後続batchを止めます。同一のその他のinvalid statusが連続した場合も、停止statusと`unexecuted_attempts`をresultへ残します。Codexの起動自体が失敗した場合もinvalid result、空JSONLのhash、stderr referenceを保存します。attempt JSONL/stderrはstatusにかかわらず保存します。Codex CLI version・model・実行条件を評価結果へ記録します。
 
 Codexの発火証拠はJSONLの`item.completed`にある`command_execution`で、読取commandと`.agents/skills/<skill>/SKILL.md`の完全一致を確認します。event全体がnonzeroでも、出力に対象Skillのfrontmatterがあり、後続のcompound shell commandだけが失敗した場合は先行readを数えます。missing file・読取内容が確認できない失敗は発火に数えません。`SKILL.md`以外の読取や回答文中のSkill名も発火に数えません。最初の確認済みSkill読取を保存して実行を停止します。Skill読取がない試行は`thread.started`と正常終了した`turn.completed`を確認できる場合だけ有効です。timeout・error・終了証拠なし・外部tool使用は無効試行として別に記録し、発火率の分母から除きます。Codex評価ではAppsをdisableし、現行CLIの`web_search="disabled"`設定を渡します。MCP eventはinternal `codex` inventoryのみ許容し、不明または他serverのMCP eventも外部tool使用として無効です。各試行のJSONL・SHA-256・stderrを`event_log_ref`等から追跡できるよう保存します。
 

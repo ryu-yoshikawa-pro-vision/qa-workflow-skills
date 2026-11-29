@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -127,6 +129,126 @@ class AggregationTests(unittest.TestCase):
         self.assertEqual(summary["other_skills_loaded"], ["test-reporting"])
 
 
+class CodexOrchestrationTests(unittest.TestCase):
+    @staticmethod
+    def jobs() -> list[tuple[dict, int]]:
+        positive = {"query_id": "positive", "should_trigger": True}
+        negative = {"query_id": "negative", "should_trigger": False}
+        return [(positive, 1), (negative, 1), (positive, 2), (negative, 2)]
+
+    def test_invalid_representative_stops_before_remaining_queries(self) -> None:
+        jobs = self.jobs()
+        called: list[str] = []
+
+        def runner(job: tuple[dict, int]) -> dict:
+            query_id = job[0]["query_id"]
+            called.append(query_id)
+            return {
+                "query_id": query_id,
+                "status": "invalid_no_result" if query_id == "positive" else "valid",
+            }
+
+        attempts, status, reason = run.run_codex_jobs(jobs, runner, concurrency=2)
+
+        self.assertEqual(called, ["positive"])
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(status, "aborted_preflight")
+        self.assertEqual(reason, "invalid_no_result")
+
+    def test_out_of_workspace_failure_stops_later_batches(self) -> None:
+        jobs = self.jobs() + [({"query_id": "later", "should_trigger": True}, 1)]
+        called: list[str] = []
+
+        def runner(job: tuple[dict, int]) -> dict:
+            query_id = job[0]["query_id"]
+            called.append(query_id)
+            status = (
+                "invalid_out_of_workspace"
+                if query_id == "positive" and job[1] == 2
+                else "valid"
+            )
+            return {"query_id": query_id, "status": status}
+
+        attempts, status, reason = run.run_codex_jobs(jobs, runner, concurrency=2)
+
+        self.assertEqual(called[:2], ["positive", "negative"])
+        self.assertEqual(len(called), 4)
+        self.assertEqual(len(attempts), 4)
+        self.assertEqual(status, "aborted_environment_or_scope")
+        self.assertEqual(reason, "invalid_out_of_workspace")
+
+    def test_repeated_same_invalid_status_stops_later_batches(self) -> None:
+        jobs = self.jobs() + [({"query_id": "later", "should_trigger": True}, 1)]
+        called: list[str] = []
+
+        def runner(job: tuple[dict, int]) -> dict:
+            query_id, attempt_number = job[0]["query_id"], job[1]
+            called.append(query_id)
+            status = "invalid_timeout" if attempt_number == 2 else "valid"
+            return {"query_id": query_id, "status": status}
+
+        attempts, status, reason = run.run_codex_jobs(jobs, runner, concurrency=2)
+
+        self.assertEqual(len(called), 4)
+        self.assertNotIn("later", called)
+        self.assertEqual(len(attempts), 4)
+        self.assertEqual(status, "aborted_repeated_invalid")
+        self.assertEqual(reason, "invalid_timeout")
+
+    def test_aborted_run_records_unexecuted_attempt_count(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            skill = root / "skills" / "example"
+            trigger = skill / "evals" / "trigger"
+            trigger.mkdir(parents=True)
+            (skill / "SKILL.md").write_text("---\nname: example\n---\n")
+            (trigger / "validation_queries.json").write_text(
+                json.dumps(
+                    [
+                        {"query": "positive", "should_trigger": True},
+                        {"query": "negative", "should_trigger": False},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            output = root / "result.json"
+            argv = [
+                "run.py",
+                "--skills",
+                "example",
+                "--skills-root",
+                str(root / "skills"),
+                "--client",
+                "codex",
+                "--queries-per-class",
+                "1",
+                "--repeat",
+                "1",
+                "--out",
+                str(output),
+            ]
+            invalid = {
+                "query_id": "example:validation:pos:0",
+                "skill": "example",
+                "should_trigger": True,
+                "attempt": 1,
+                "status": "invalid_no_result",
+                "invoked_skills": [],
+            }
+            with (
+                mock.patch.object(run.sys, "argv", argv),
+                mock.patch.object(run, "run_codex_attempt", return_value=invalid),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(run.main(), 2)
+
+            result = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(result["execution_status"], "aborted_preflight")
+            self.assertEqual(result["plan"]["runs"], 2)
+            self.assertEqual(len(result["attempts"]), 1)
+            self.assertEqual(result["unexecuted_attempts"], 1)
+
+
 class SelectionAndIsolationTests(unittest.TestCase):
     def test_queries_are_selected_by_class_in_file_order(self) -> None:
         picked = run.select_queries(["defect-management"], 2)
@@ -150,6 +272,36 @@ class SelectionAndIsolationTests(unittest.TestCase):
         plan = run.estimate([{}] * 8, 3, 4)
         self.assertEqual((plan["queries"], plan["runs"]), (8, 24))
 
+    def test_estimate_accepts_an_alternate_skill_snapshot_root(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "skills"
+            skill = root / "defect-management"
+            (skill / "evals" / "trigger").mkdir(parents=True)
+            (skill / "SKILL.md").write_text("---\nname: defect-management\n---\n")
+            queries = [
+                {"query": "positive", "should_trigger": True},
+                {"query": "negative", "should_trigger": False},
+            ]
+            (skill / "evals" / "trigger" / "validation_queries.json").write_text(
+                json.dumps(queries), encoding="utf-8"
+            )
+            output = io.StringIO()
+            argv = [
+                "run.py",
+                "--skills",
+                "defect-management",
+                "--skills-root",
+                str(root),
+                "--client",
+                "codex",
+                "--queries-per-class",
+                "1",
+                "--estimate",
+            ]
+            with mock.patch.object(run.sys, "argv", argv), redirect_stdout(output):
+                self.assertEqual(run.main(), 0)
+            self.assertEqual(json.loads(output.getvalue())["queries"], 2)
+
     def test_every_repository_skill_is_available_without_eval_data(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             names = run.build_workspace(Path(temp))
@@ -162,6 +314,7 @@ class SelectionAndIsolationTests(unittest.TestCase):
             self.assertEqual(codex_names, names)
             self.assertTrue(all((codex_root / n / "SKILL.md").is_file() for n in names))
             self.assertFalse(any((codex_root / n / "evals").exists() for n in names))
+            self.assertFalse((Path(temp) / "CLAUDE.md").exists())
 
     def test_attempt_workspaces_are_independent_copies(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -499,54 +652,49 @@ class CodexObservationTests(unittest.TestCase):
             "invalid_out_of_workspace",
         )
 
-    def test_parent_session_identity_is_removed_without_dropping_safety_env(
-        self,
-    ) -> None:
-        codex_home = Path("/tmp/attempt/.codex")
+    def test_parent_session_identity_is_removed(self) -> None:
         with mock.patch.dict(
             os.environ,
             {
                 "CODEX_SESSION_ID": "parent-session",
                 "CODEX_THREAD_ID": "parent-thread",
                 "CODEX_TOOL_CALL_ID": "parent-tool",
-                "CODEX_SANDBOX_NETWORK_DISABLED": "1",
                 "KEEP_ME": "yes",
             },
         ):
-            env = run.clean_codex_environment(codex_home)
+            env = run.clean_codex_environment()
         for name in ("CODEX_SESSION_ID", "CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID"):
             self.assertNotIn(name, env)
-        self.assertEqual(env["CODEX_SANDBOX_NETWORK_DISABLED"], "1")
-        self.assertEqual(env["KEEP_ME"], "yes")
-        self.assertEqual(env["HOME"], str(codex_home.parent))
-        self.assertNotIn("CODEX_HOME", env)
-        for name in (
-            "XDG_CACHE_HOME",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-            "XDG_STATE_HOME",
-        ):
-            self.assertNotIn(name, env)
 
-    def test_attempt_codex_home_contains_auth_link_but_no_user_skills(self) -> None:
+    def test_codex_start_failure_is_invalid_and_preserves_empty_logs(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            source_home = root / "user-codex-home"
-            source_home.mkdir()
-            source_auth = source_home / "auth.json"
-            source_auth.write_text("credentials", encoding="utf-8")
-            attempt_root = root / "attempt"
+            workdir = Path(temporary) / "workspace"
+            workdir.mkdir()
+            with mock.patch.object(
+                run.subprocess, "Popen", side_effect=FileNotFoundError("codex missing")
+            ):
+                result = run.run_codex_attempt(
+                    {
+                        "query_id": "example:validation:pos:0",
+                        "skill": "example",
+                        "should_trigger": True,
+                        "query": "Run the representative query.",
+                    },
+                    1,
+                    workdir=workdir,
+                    model="gpt-6-luna",
+                    timeout=30,
+                    log_dir=Path(temporary) / "logs",
+                )
 
-            with mock.patch.dict(os.environ, {"CODEX_HOME": str(source_home)}):
-                codex_home = run.make_codex_home(attempt_root)
-
-            self.assertEqual(codex_home, attempt_root / ".codex")
-            self.assertTrue((codex_home / "auth.json").is_symlink())
+            event_log = Path(result["event_log_ref"])
+            stderr_log = Path(result["stderr_ref"])
+            self.assertEqual(result["status"], "invalid_no_result")
+            self.assertEqual(event_log.read_text(encoding="utf-8"), "")
+            self.assertIn("codex missing", stderr_log.read_text(encoding="utf-8"))
             self.assertEqual(
-                (codex_home / "auth.json").resolve(), source_auth.resolve()
+                result["event_log_sha256"], hashlib.sha256(b"").hexdigest()
             )
-            self.assertFalse((codex_home / "skills").exists())
-            self.assertFalse((codex_home / "config.toml").exists())
 
     def test_early_skill_read_terminates_and_reaps_codex_process(self) -> None:
         started = json.dumps({"type": "thread.started"})
@@ -606,6 +754,9 @@ class CodexObservationTests(unittest.TestCase):
         self.assertNotIn("web_search_request", command)
         self.assertIn("--ignore-user-config", command)
         self.assertEqual(command[command.index("--sandbox") + 1], "workspace-write")
+        env = popen.call_args.kwargs["env"]
+        for name in ("CODEX_SESSION_ID", "CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID"):
+            self.assertNotIn(name, env)
         self.assertTrue(process.killed)
         self.assertTrue(process.waited)
         self.assertEqual(result["status"], "valid")
@@ -656,6 +807,8 @@ class CodexObservationTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as temporary,
             mock.patch.object(run.subprocess, "Popen", return_value=process),
         ):
+            workdir = Path(temporary) / "workspace"
+            workdir.mkdir()
             result = run.run_codex_attempt(
                 {
                     "query_id": "test-case-design:validation:pos:0",
@@ -664,7 +817,7 @@ class CodexObservationTests(unittest.TestCase):
                     "query": "Use test-case-design.",
                 },
                 1,
-                workdir=Path(temporary) / "workspace",
+                workdir=workdir,
                 model="gpt-6-luna",
                 timeout=30,
                 log_dir=Path(temporary) / "logs",
