@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
 
@@ -16,7 +17,11 @@ for skill in ("feature-analysis", "test-item-analysis", "test-condition-analysis
 sys.path.insert(0, str(ROOT / "tests" / "skills" / "runtime"))
 
 from condition_candidates import run as run_conditions  # noqa: E402
-from feature_registry import candidate_handoff, persist_snapshot  # noqa: E402
+from feature_registry import (  # noqa: E402
+    _artifact_path,
+    candidate_handoff,
+    persist_snapshot,
+)
 from item_candidates import run as run_items  # noqa: E402
 from test_feature_registry import fixture  # noqa: E402
 
@@ -93,6 +98,10 @@ class FeatureToCandidateHandoffTests(unittest.TestCase):
             artifact_ref=ARTIFACT_REF,
             git_inventory_requests=evidence,
         )
+        if saved["status"] == "stored":
+            request["snapshot"] = json.loads(
+                (self.root / ARTIFACT_REF).read_text(encoding="utf-8")
+            )
         return saved, request
 
     def test_snapshot_write_does_not_follow_predictable_temporary_symlink(self) -> None:
@@ -190,6 +199,200 @@ class FeatureToCandidateHandoffTests(unittest.TestCase):
         )
         self.assertTrue(conditions["valid"], conditions)
 
+        relabeled = copy.deepcopy(handoff)
+        relabeled["feature_ref"]["content_hash"] = "0" * 64
+        with self.assertRaises(ValueError):
+            run_items(self.item_request(relabeled))
+
+        mismatched_revision = copy.deepcopy(handoff)
+        mismatched_revision["feature_ref"]["revision"] = "art-old"
+        with self.assertRaises(ValueError):
+            run_conditions(
+                {
+                    **{
+                        key: value
+                        for key, value in request.items()
+                        if key != "candidates"
+                    },
+                    "artifact_ref": "qa/conditions/candidates.json",
+                    "feature_inventory": mismatched_revision["feature_inventory"],
+                    "source_refs": [mismatched_revision["feature_ref"]],
+                    "candidates": request["candidates"],
+                }
+            )
+
+    def test_updated_snapshot_reuses_one_current_change_population_downstream(
+        self,
+    ) -> None:
+        first, request = self._save_and_read()
+        self.assertEqual(first["status"], "stored", first)
+        previous = copy.deepcopy(request["snapshot"])
+        previous_head = self.head
+
+        source = self.root / "src" / "auth.py"
+        source.write_text(
+            source.read_text(encoding="utf-8") + "def refresh(): return True\n",
+            encoding="utf-8",
+        )
+        git(self.root, "add", "src/auth.py")
+        git(self.root, "commit", "-qm", "refresh authorization behavior")
+        head = git(self.root, "rev-parse", "HEAD")
+        self.head = head
+
+        update = copy.deepcopy(request)
+        update["previous_snapshot"] = previous
+        snapshot = update["snapshot"]
+        snapshot.update(
+            event="pr_update",
+            source_revision=head,
+            artifact_revision="art-v2",
+            previous_artifact_revision=previous["artifact_revision"],
+            operation_id="op-v2",
+            event_basis={
+                "base_sha": previous_head,
+                "head_sha": head,
+                "previous_head_sha": previous_head,
+            },
+        )
+        snapshot["sources"][0]["revision"] = head
+        latest_change = copy.deepcopy(snapshot["changes"][0])
+        latest_change.update(
+            id="DIF-002",
+            before_revision=previous_head,
+            after_revision=head,
+            evidence_ref="evidence/diff-current",
+        )
+        snapshot["changes"].append(latest_change)
+        update["observed_head_revision"] = head
+        git_evidence = [
+            {
+                "source_id": "SRC-001",
+                "repository_root": str(self.root),
+                "authorized_root": str(self.root),
+                "base_sha": previous_head,
+                "head_sha": head,
+                "previous_head_base_sha": previous_head,
+            }
+        ]
+        saved = persist_snapshot(
+            update,
+            root=self.root,
+            artifact_ref=ARTIFACT_REF,
+            git_inventory_requests=git_evidence,
+        )
+        self.assertEqual(saved["status"], "stored", saved)
+        stored = json.loads((self.root / ARTIFACT_REF).read_text(encoding="utf-8"))
+        self.assertEqual(stored["event_change_ids"], ["DIF-002"])
+        self.assertEqual(
+            [row["id"] for row in stored["changes"]], ["DIF-001", "DIF-002"]
+        )
+
+        handoff = candidate_handoff(
+            root=self.root,
+            artifact_ref=ARTIFACT_REF,
+            previous_snapshot=None,
+            observed_head_revision=head,
+        )
+        self.assertIn(handoff["status"], {"complete", "incomplete"}, handoff)
+        analysis = handoff["feature_inventory"]["analysis"]
+        self.assertEqual(
+            analysis["metrics"]["change_classification"]["denominator_ids"],
+            ["DIF-002"],
+        )
+        self.assertEqual(analysis["handoff"]["current_change_ids"], ["DIF-002"])
+        self.assertEqual(analysis["handoff"]["impacted_feature_ids"], ["FEAT-001"])
+
+        item_request = self.item_request(handoff)
+        self.assertTrue(run_items(item_request)["valid"])
+        feature_id = item_request["candidates"][0]["feature_refs"][0]
+        condition_request = {
+            **{
+                key: value for key, value in item_request.items() if key != "candidates"
+            },
+            "artifact_ref": "qa/conditions/candidates.json",
+            "candidates": [
+                {
+                    "candidate_key": "auth-refresh",
+                    "identity_action": "new",
+                    "condition_id": None,
+                    "related_condition_ids": [],
+                    "reason": "current feature change",
+                    "name": "authorization refresh",
+                    "intent": "verify the updated authorization behavior",
+                    "kind": "authorization",
+                    "applicable_item_kinds": ["api"],
+                    "feature_refs": [feature_id],
+                    "item_refs": [],
+                    "authority_refs": [],
+                    "evidence_refs": [handoff["feature_ref"]],
+                    "candidate_state": "unconfirmed",
+                    "unknowns": ["acceptance authority not yet resolved"],
+                }
+            ],
+        }
+        self.assertTrue(run_conditions(condition_request)["valid"])
+
+    def test_current_handoff_rejects_a_dangling_supersession_reference(self) -> None:
+        saved, request = self._save_and_read()
+        self.assertEqual(saved["status"], "stored", saved)
+        previous = copy.deepcopy(request["snapshot"])
+        update = copy.deepcopy(request)
+        update["previous_snapshot"] = previous
+        snapshot = update["snapshot"]
+        snapshot.update(
+            event="analysis_update",
+            artifact_revision="art-v2",
+            previous_artifact_revision=previous["artifact_revision"],
+            operation_id="op-v2",
+            event_basis={
+                "source_revision": self.head,
+                "evidence_ref": "review/current-reclassification",
+            },
+        )
+        correction = copy.deepcopy(snapshot["changes"][0])
+        correction.update(
+            id="DIF-002",
+            supersedes_id="DIF-001",
+            classification="no_impact",
+            feature_ids=[],
+            reason="Reviewed current classification",
+            evidence_ref="review/current-classification",
+            approval_ref="approval/reclassification",
+            approval_revision="approval-v2",
+        )
+        snapshot["changes"].append(correction)
+        saved_update = persist_snapshot(
+            update,
+            root=self.root,
+            artifact_ref=ARTIFACT_REF,
+            git_inventory_requests=self._code_registry()[1],
+        )
+        self.assertEqual(saved_update["status"], "stored", saved_update)
+
+        target = self.root / ARTIFACT_REF
+        persisted = json.loads(target.read_text(encoding="utf-8"))
+        persisted["changes"] = [
+            row for row in persisted["changes"] if row["id"] != "DIF-001"
+        ]
+        target.write_text(
+            json.dumps(
+                persisted, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ),
+            encoding="utf-8",
+        )
+
+        handoff = candidate_handoff(
+            root=self.root,
+            artifact_ref=ARTIFACT_REF,
+            previous_snapshot=None,
+            observed_head_revision=self.head,
+        )
+        self.assertEqual(handoff["status"], "blocked", handoff)
+        self.assertIn(
+            "change_supersession_target_missing:DIF-002:DIF-001",
+            handoff["reasons"],
+        )
+
     def test_handoff_revalidates_source_revision_and_inventory(self) -> None:
         saved, _ = self._save_and_read()
         self.assertEqual(saved["status"], "stored", saved)
@@ -203,6 +406,7 @@ class FeatureToCandidateHandoffTests(unittest.TestCase):
         self.assertIn("analysis_stale", stale["reasons"])
 
         request, evidence = self._code_registry(extra_file=True)
+        request["snapshot"]["artifact_ref"] = "qa/features/unmapped.json"
         blocked = persist_snapshot(
             request,
             root=self.root,
@@ -214,6 +418,81 @@ class FeatureToCandidateHandoffTests(unittest.TestCase):
             any("git_coverage_not_verified" in reason for reason in blocked["reasons"])
         )
         self.assertFalse((self.root / "qa/features/unmapped.json").exists())
+
+    def test_artifact_ref_mismatch_cannot_overwrite_or_relabel_saved_inventory(
+        self,
+    ) -> None:
+        saved, request = self._save_and_read()
+        self.assertEqual(saved["status"], "stored", saved)
+        target = self.root / ARTIFACT_REF
+        original_bytes = target.read_bytes()
+
+        wrong_target = copy.deepcopy(request)
+        wrong_target["snapshot"]["artifact_ref"] = "qa/features/other-registry.json"
+        blocked = persist_snapshot(
+            wrong_target,
+            root=self.root,
+            artifact_ref=ARTIFACT_REF,
+            git_inventory_requests=self._code_registry()[1],
+        )
+        self.assertEqual(blocked["status"], "blocked", blocked)
+        self.assertIn("artifact_identity_mismatch", blocked["reasons"])
+        self.assertEqual(target.read_bytes(), original_bytes)
+
+        alternate_path = self.root / "qa/features/copied-registry.json"
+        alternate_path.parent.mkdir(parents=True, exist_ok=True)
+        alternate_path.write_bytes(original_bytes)
+        copied = candidate_handoff(
+            root=self.root,
+            artifact_ref="qa/features/copied-registry.json",
+            previous_snapshot=None,
+            observed_head_revision=self.head,
+        )
+        self.assertEqual(copied["status"], "blocked", copied)
+        self.assertIn("artifact_identity_mismatch", copied["reasons"])
+
+    def test_project_identity_change_is_rejected_before_update_and_downstream(
+        self,
+    ) -> None:
+        saved, request = self._save_and_read()
+        self.assertEqual(saved["status"], "stored", saved)
+        previous = copy.deepcopy(request["snapshot"])
+        update = copy.deepcopy(request)
+        update["previous_snapshot"] = previous
+        update["snapshot"].update(
+            project_ref="DifferentProject",
+            event="analysis_update",
+            artifact_revision="art-v2",
+            previous_artifact_revision=previous["artifact_revision"],
+            operation_id="op-v2",
+            event_basis={
+                "source_revision": self.head,
+                "evidence_ref": "review/project-mismatch",
+            },
+        )
+        target = self.root / ARTIFACT_REF
+        original_bytes = target.read_bytes()
+        blocked = persist_snapshot(
+            update,
+            root=self.root,
+            artifact_ref=ARTIFACT_REF,
+            git_inventory_requests=self._code_registry()[1],
+        )
+        self.assertEqual(blocked["status"], "blocked", blocked)
+        self.assertIn("project_changed", blocked["reasons"])
+        self.assertEqual(target.read_bytes(), original_bytes)
+
+        handoff = candidate_handoff(
+            root=self.root,
+            artifact_ref=ARTIFACT_REF,
+            previous_snapshot=None,
+            observed_head_revision=self.head,
+        )
+        item_request = self.item_request(handoff)
+        bad = copy.deepcopy(handoff["feature_inventory"])
+        bad["snapshot"]["project_ref"] = "DifferentProject"
+        with self.assertRaises(ValueError):
+            run_items({**item_request, "feature_inventory": bad})
 
     def test_update_compares_real_previous_file_and_rejects_unsafe_ref(self) -> None:
         saved, request = self._save_and_read()
@@ -255,6 +534,104 @@ class FeatureToCandidateHandoffTests(unittest.TestCase):
         )
         self.assertEqual(unsafe["status"], "blocked")
         self.assertIn("artifact_ref_unsafe", unsafe["reasons"])
+
+    def test_existing_non_nfc_path_is_read_updated_and_kept_in_place(self) -> None:
+        nfc_ref = "qa/features/が-registry.json"
+        nfd_ref = unicodedata.normalize("NFD", nfc_ref)
+        self.assertNotEqual(nfc_ref, nfd_ref)
+        request, evidence = self._code_registry()
+        request["snapshot"]["artifact_ref"] = nfd_ref
+        target = self.root / nfd_ref
+
+        saved = persist_snapshot(
+            request,
+            root=self.root,
+            artifact_ref=nfc_ref,
+            git_inventory_requests=evidence,
+        )
+        self.assertEqual(saved["status"], "stored", saved)
+        nfc_path = self.root / nfc_ref
+        nfc_path.rename(target)
+        persisted = json.loads(target.read_text(encoding="utf-8"))
+        persisted["artifact_ref"] = nfd_ref
+        target.write_text(
+            json.dumps(
+                persisted, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ),
+            encoding="utf-8",
+        )
+        self.assertTrue(target.is_file())
+        self.assertEqual(_artifact_path(self.root, nfc_ref), target)
+        persisted = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["artifact_ref"], nfd_ref)
+        handoff = candidate_handoff(
+            root=self.root,
+            artifact_ref=nfc_ref,
+            previous_snapshot=None,
+            observed_head_revision=self.head,
+        )
+        self.assertIn(handoff["status"], {"complete", "incomplete"}, handoff)
+
+        previous = copy.deepcopy(persisted)
+        update = {
+            "snapshot": copy.deepcopy(previous),
+            "previous_snapshot": previous,
+            "observed_head_revision": self.head,
+        }
+        update["snapshot"].update(
+            event="analysis_update",
+            artifact_revision="art-v2",
+            previous_artifact_revision=previous["artifact_revision"],
+            operation_id="op-v2",
+            event_basis={
+                "source_revision": self.head,
+                "evidence_ref": "review/non-nfc-existing-path",
+            },
+        )
+        update["observed_head_revision"] = self.head
+        updated = persist_snapshot(
+            update,
+            root=self.root,
+            artifact_ref=nfc_ref,
+            git_inventory_requests=evidence,
+        )
+        self.assertEqual(updated["status"], "stored", updated)
+        self.assertTrue(target.is_file())
+        self.assertFalse((self.root / nfc_ref).exists())
+        final = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(final["artifact_ref"], nfd_ref)
+        self.assertEqual(final["artifact_revision"], "art-v2")
+
+    def test_new_artifact_path_is_written_in_nfc_form(self) -> None:
+        nfc_ref = "qa/features/が-registry.json"
+        nfd_ref = unicodedata.normalize("NFD", nfc_ref)
+        request, evidence = self._code_registry()
+        request["snapshot"]["artifact_ref"] = nfd_ref
+        saved = persist_snapshot(
+            request,
+            root=self.root,
+            artifact_ref=nfd_ref,
+            git_inventory_requests=evidence,
+        )
+        self.assertEqual(saved["status"], "stored", saved)
+        self.assertEqual(saved["artifact_ref"], nfc_ref)
+        self.assertTrue((self.root / nfc_ref).is_file())
+        self.assertFalse((self.root / nfd_ref).exists())
+
+    def test_nfc_nfd_existing_path_collision_is_not_auto_selected(self) -> None:
+        nfc_ref = "qa/features/が-registry.json"
+        nfd_ref = unicodedata.normalize("NFD", nfc_ref)
+        folder = self.root / "qa" / "features"
+        folder.mkdir(parents=True)
+        try:
+            (self.root / nfc_ref).write_text("{}", encoding="utf-8")
+            (self.root / nfd_ref).write_text("{}", encoding="utf-8")
+        except OSError as exc:
+            self.skipTest(f"filesystem cannot represent both NFC/NFD names: {exc}")
+        if len(list(folder.iterdir())) != 2:
+            self.skipTest("filesystem normalized NFC/NFD names to one path")
+        with self.assertRaisesRegex(ValueError, "artifact_ref_normalization_ambiguous"):
+            _artifact_path(self.root, nfc_ref)
 
 
 if __name__ == "__main__":

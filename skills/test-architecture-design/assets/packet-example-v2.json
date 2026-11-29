@@ -104,7 +104,7 @@
   ],
   "change_impacts": [],
   "constraints": [],
-  "content_fingerprint": "9ca5387b2913695b59164b5fe8d789c992f22b7cabc6f18c70e6f8e31980b169",
+  "content_fingerprint": "79beb50523ca193b94d35776fb8b651bcd29c7b3193bb91a910df84b8f0955a2",
   "level_priority": [
     {
       "approved_levels": [],
@@ -169,6 +169,7 @@
       "revision": "qra-r3",
       "role": "qa_requirement",
       "scope": "orders-release-q4",
+      "semantic_fingerprint": "ec8e4cbd2bb9a020030346c55cca669d3b5081c8463e737befa78ef853e881b6",
       "source_id": "SRC-001"
     },
     {
@@ -182,6 +183,7 @@
       "revision": "ta-r2",
       "role": "test_analysis",
       "scope": "orders-release-q4",
+      "semantic_fingerprint": "916a19da60aae5d37935e78930d028f17fde44f6ff74475a96fc804d58f1331c",
       "source_id": "SRC-002"
     }
   ]

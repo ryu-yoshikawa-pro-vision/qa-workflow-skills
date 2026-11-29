@@ -1,11 +1,15 @@
 ---
 name: context-rule-synthesis
-description: 複数workflowのcontext signal・QA Knowledge・過去回答を横断照合し、共通rule candidateや必要質問を合成・再評価するときに使用する。必須の横断分析runを行い、candidate更新がなくても今回run・検索範囲・readbackだけを記録する依頼も対象。反例のあるcandidateだけ再評価し、同一観察の再取得を支持根拠に数えない。単一Knowledge参照や単一sourceのsignal抽出・訂正は対象外で、qa-knowledge・context-signal-auditへ渡す。正式仕様、Product Risk、Test Condition、質問発行自体の決定は担当ownerへ渡す。
+description: 複数workflowのsignal・候補・Authority・回答・Knowledgeを横断して法則、反例、差異条件を分析する必要があり、有効な既存Knowledge・合意・batchで足りない場合に補助分析として使用する。通常の複数資料参照や新機能QA開始だけでは起動しない。明示要求・必須分析runにも対応し、利用者の無効指定を尊重する。反例のあるcandidateだけ再評価し、同一観察の再取得を支持根拠に数えない。単一Knowledge参照や単一sourceのsignal抽出・訂正はqa-knowledge・context-signal-auditへ渡す。正式仕様、Product Risk、Test Condition、質問発行自体の決定は担当ownerへ渡す。
 ---
 
 # Context Rule Synthesis
 
 異なるworkflowで得た観察から再利用可能な仮説と差異条件をまとめ、必要な追加調査・質問・既存ownerへの局所handoffを管理します。候補はAuthorityではありません。候補の未解決自体はworkflow全体を失敗させませんが、必須分析、保存、認可、必要handoffの証明が欠ければscopeは未完了です。
+
+## 起動と保存
+
+未指定時は、複数source/workflowの法則・反例・差異条件の分析がQA判断に必要で、有効な既存成果物で足りない場合だけ補助として起動します。単なる資料参照や新機能QA開始を理由に毎回再分析しません。利用者の明示無効は尊重します。非保存指定では新規永続candidate/runを作らず、許可された一時分析だけを行います。正式保存が必須ならscopeを未完了にします。対象、範囲、必須/補助の明示指定は優先します。
 
 ## 実行手順
 

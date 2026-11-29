@@ -53,6 +53,9 @@ def workflow(scopes: list[dict]) -> dict:
         current_runtime_units=[],
         current_entities=[],
     )
+    request["input"]["started_requested_scopes"] = copy.deepcopy(
+        request["input"]["requested_scopes"]
+    )
     return wf.run(request)
 
 
@@ -439,6 +442,11 @@ class OwnerVerifierRegistryTests(unittest.TestCase):
         )
         request["input"]["requested_scopes"].append(
             wf.required_scope("e2e-test-selection", ref, "plan")
+        )
+        # This is a scope known at workflow start; do not model it as an
+        # unrecorded mid-workflow addition under the independent start-set contract.
+        request["input"]["started_requested_scopes"] = copy.deepcopy(
+            request["input"]["requested_scopes"]
         )
         result = wf.run(request)
         self.assertTrue(result["payload"]["can_complete"], result)

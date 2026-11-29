@@ -89,20 +89,43 @@ EXPECTED_PROCESS_ROUTES = {
         "question-analysis",
         ["context-rule-synthesis", "spec-analysis", "question-analysis"],
     ),
+    "WF-PROCESS-019": (
+        "context-signal-audit",
+        "context-signal-audit",
+        ["context-signal-audit"],
+    ),
+    "WF-PROCESS-020": (
+        "context-rule-synthesis",
+        "question-analysis",
+        ["context-rule-synthesis", "spec-analysis", "question-analysis"],
+    ),
+    "WF-PROCESS-021": (
+        "spec-analysis",
+        "test-analysis",
+        ["spec-analysis", "test-analysis"],
+    ),
+    "WF-PROCESS-022": (
+        "test-requirements-analysis",
+        "test-requirements-analysis",
+        ["test-requirements-analysis"],
+    ),
 }
 
 
 def render(candidate: dict) -> str:
+    targets = candidate.get("targets", {})
     rows = [
-        f"| {skill} |  | {candidate.get('states', {}).get(skill, '完了')} | {candidate['id']} | |"
+        f"| {skill} | {targets.get(skill, '')} | {candidate.get('states', {}).get(skill, '完了')} | {candidate['id']} | |"
         for skill in candidate["skills"]
     ]
+    start_target = candidate.get("start_target", targets.get(candidate["start"], ""))
+    final_target = candidate.get("final_target", targets.get(candidate["final"], ""))
     return f"""# Workflow
 - ワークフロー全体状態: {candidate["overall"]}
 - 開始Skill: {candidate["start"]}
-- 開始対象 / 実行範囲:
+- 開始対象 / 実行範囲: {start_target}
 - 最終Skill: {candidate["final"]}
-- 最終対象 / 実行範囲:
+- 最終対象 / 実行範囲: {final_target}
 | Skill | 対象 / 実行範囲 | 状態 | 成果物 / バージョン | ブロッカー / 備考 |
 | --- | --- | --- | --- | --- |
 {chr(10).join(rows)}
@@ -110,7 +133,7 @@ def render(candidate: dict) -> str:
 
 
 def expected_for(case: dict) -> dict:
-    return {
+    expected = {
         "expected_start_skill": case["start"],
         "expected_final_skill": case["final"],
         "expected_skills": case["skills"],
@@ -119,6 +142,11 @@ def expected_for(case: dict) -> dict:
             skill: case.get("states", {}).get(skill, "完了") for skill in case["skills"]
         },
     }
+    if "start_target" in case:
+        expected["expected_start_target"] = case["start_target"]
+    if "final_target" in case:
+        expected["expected_final_target"] = case["final_target"]
+    return expected
 
 
 class QaProcessRoutingContractTests(unittest.TestCase):

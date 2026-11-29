@@ -1,11 +1,15 @@
 ---
 name: context-signal-audit
-description: 単一の一次sourceと実際に確認したrangeから観察事実・環境条件をcontext-signal-batchへ抽出・検証するときに使用する。既存batchの抽出漏れ、取得rangeの完全性、記録可能性を調べ、同じsourceの訂正版を作る場合は旧batchを保持する。機能/source inventoryの抽出網羅率や分母はfeature-analysisへ渡す。テスト条件やCoverage Itemの設計・訂正、横断candidateの裁定、仕様Authority、正式Risk、質問発行、広域検索は担当しない。
+description: 単一の一次sourceから得る観察事実・環境条件を後続workflowで再利用する価値があり、有効な既存batchで足りない場合に補助分析として使用する。通常の資料参照、既存batchの再利用、横断法則の分析は対象外。明示要求・訂正batchにも対応し、利用者の無効指定を尊重する。機能/source inventoryの抽出網羅率や分母はfeature-analysisへ渡し、テスト条件、Coverage Item、仕様Authority、正式Risk、質問発行は担当ownerへ渡す。
 ---
 
 # Context Signal Audit
 
 一つのsourceから、将来の別機能・別workflowで使える観察事実と差異条件を切り出します。事実を候補ruleや正式仕様へ昇格させず、sourceごとの不変batchに保存します。
+
+## 起動と保存
+
+通常の資料を読むだけなら起動しません。未指定時は、再利用価値のある中立signalが必要で、有効な既存batch・Knowledgeで足りない場合だけ補助として起動します。利用者が無効化した場合は起動せず、非保存指定では新規batchを永続化しません。許可された一時分析は可能ですが、正式保存が必須ならそのscopeを未完了にします。必須/補助、対象、rangeの明示指定は優先します。
 
 ## 実行手順
 

@@ -75,7 +75,20 @@ class StoredOwnerCases:
         raise NotImplementedError
 
     def refs_of(self, packet: dict) -> list[dict]:
-        return [{key: row[key] for key in REF_KEYS} for row in packet["sources"]]
+        return [
+            {
+                key: row[key]
+                for key in (
+                    *REF_KEYS,
+                    *(
+                        ("semantic_fingerprint",)
+                        if "semantic_fingerprint" in row
+                        else ()
+                    ),
+                )
+            }
+            for row in packet["sources"]
+        ]
 
     def reseal(self, packet: dict) -> None:
         """packetの内容を変えた後に、Skill固有の整合値（fingerprint）を更新する。"""
@@ -530,7 +543,6 @@ class ArchitectureRegistrationTests(StoredOwnerCases, unittest.TestCase):
                 "assignment_id",
                 "target_ref",
                 "target_kind",
-                "qa_requirement_ref",
                 "level",
                 "test_type",
                 "method",
@@ -545,9 +557,44 @@ class ArchitectureRegistrationTests(StoredOwnerCases, unittest.TestCase):
                 "basis_source_ids",
                 "source_ids",
             )
-            grouped.setdefault(row["approval_id"], []).append(
-                {key: row[key] for key in target_keys}
+            target = {key: row[key] for key in target_keys}
+            qa_artifact, qa_local_revision = row["qa_requirement_ref"].split("#", 1)
+            qa_local_id, _ = qa_local_revision.split("@", 1)
+            target["qa_requirement_identity"] = {
+                "artifact_ref": qa_artifact,
+                "local_id": qa_local_id,
+            }
+            constraints = sorted(
+                (
+                    constraint
+                    for constraint in packet["constraints"]
+                    if row["assignment_id"] in constraint["assignment_ids"]
+                ),
+                key=lambda constraint: constraint["constraint_id"],
             )
+            source_rows = {source["source_id"]: source for source in packet["sources"]}
+            source_ids = set(row["source_ids"])
+            source_ids.update(
+                constraint["threshold_source_id"]
+                for constraint in constraints
+                if constraint["threshold_source_id"] is not None
+            )
+            target["basis_sources"] = [
+                {
+                    key: source_rows[source_id][key]
+                    for key in (
+                        "source_id",
+                        "role",
+                        "owner",
+                        "scope",
+                        "artifact_ref",
+                        "semantic_fingerprint",
+                    )
+                }
+                for source_id in sorted(source_ids)
+            ]
+            target["constraints"] = copy.deepcopy(constraints)
+            grouped.setdefault(row["approval_id"], []).append(target)
         return [
             {
                 "approval_id": approval_id,

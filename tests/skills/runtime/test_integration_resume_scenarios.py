@@ -247,6 +247,7 @@ def feature_analysis(snapshot: dict, status: str) -> dict:
         raise AssertionError("fixture cannot report a complete analysis")
     handoff = {
         "snapshot_sha256": sha(canonical(snapshot)),
+        "current_change_ids": sorted(row["id"] for row in snapshot["changes"]),
         "source_inventory": [
             {
                 "id": row["id"],
@@ -951,6 +952,8 @@ def run_workflow(
         "current_entities": [],
         "unsupported_item_closures": [],
     }
+    if all(row.get("requirement") == "required" for row in requested):
+        value["started_requested_scopes"] = copy.deepcopy(requested)
     value.update(extra)
     completed = subprocess.run(
         [sys.executable, "-B", str(WORKFLOW_SCRIPT)],
@@ -1222,6 +1225,7 @@ class OwnerCompletionScenarios(unittest.TestCase):
         }
         envelope = copy.deepcopy(result)
         del source["input"]["requested_scopes"]
+        source["input"].pop("started_requested_scopes", None)
         for key in V2_ONLY_PAYLOAD_KEYS:
             envelope["payload"].pop(key, None)
         _refresh_identity(source, envelope, "workflow-runtime-v1")
@@ -1386,10 +1390,8 @@ class OwnerResumeNegativeScenarios(unittest.TestCase):
         # defect-managementは意味評価対象。generic owner verifier不在だけでは停止せず、
         # semantic projectionへ残す。未登録Skillをmachine ownerとして偽記録するのは拒否する。
         scopes = self.bundle.scopes(PACKET_OWNERS)
-        scopes.append(owner_scope("defect-management", "defect:1", {"verified": True}))
-        requested = self.bundle.requested(PACKET_OWNERS) + [
-            required("defect-management", "defect:1")
-        ]
+        scopes.append(owner_scope("defect-management", "defect:1", {}))
+        requested = self.bundle.requested(PACKET_OWNERS)
         value, result = run_workflow(
             METADATA,
             scopes,
@@ -1463,7 +1465,13 @@ class OwnerResumeNegativeScenarios(unittest.TestCase):
                 "approval_ref": "APPROVAL-001",
             }
         )
-        _, result = run_workflow(METADATA, self.bundle.scopes((RA, TA)), requested)
+        started = self.bundle.requested((RA, TA, TM))
+        _, result = run_workflow(
+            METADATA,
+            self.bundle.scopes((RA, TA)),
+            requested,
+            started_requested_scopes=started,
+        )
         self.assertFalse(completed(result), result)
 
     def test_x10_owner_failures_do_not_complete_and_failed_result_is_not_resumable(

@@ -136,3 +136,7 @@ QA要求・architecture・計画は、既存機械検証・下流機械処理を
 39 Skillの既定pathと直接利用を同期し、Context不在を一律の開始条件にする契約、通常Markdownへの機械readback/provider条件、不要な配置管理を除いた。既存Contextの意味管理・DEC/ASM、owner正本・stable ID、保護raw・Git除外、UI package固有writer、旧JSON読取は維持した。計画3 SkillのMarkdown正本と後続機械入力の分離は06へ同期した。
 
 `skills-ref validate` は全39 SkillでPASS。`tests/skills/runtime/test_runtime_portability.py` は3件、`test_context_runtime_transport.py` は5件PASS。owner/runtime関連を含むruntime suiteは1,415/1,416件PASSで、残る1件はloopback bindがrestricted sandboxに拒否された環境失敗。独立の実Agentでの最終直接利用・全形式受入は、Codex再評価がread-only filesystem errorで無効となったため未検証。該当ATは局所回帰通過と全体受入を区別し、完了扱いにしない。
+
+## 独立レビュー指摘への対応（2026-11-30）
+
+P2-01の既存非NFC path対応を確認した。新規pathはNFCに正規化して作成し、既存pathは正規化だけを理由に拒否・改名しない。一意な既存実pathを利用し、NFC/NFD候補が併存する場合は曖昧として停止する。`test_cross_owner_feature_to_candidates.py`の実filesystem fixtureを含む10件がPASSし、NFC新規作成、既存NFD path利用、衝突時の拒否を確認した。filesystemが両表現を区別できない環境ではfixtureがskipする契約を維持する。

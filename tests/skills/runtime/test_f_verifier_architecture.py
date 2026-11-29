@@ -18,6 +18,9 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO_ROOT / "skills" / "qa-workflow" / "scripts"))
+from owner_verifiers import VerificationFailed, _verify_architecture  # noqa: E402
+
 SCRIPT = (
     REPO_ROOT
     / "skills"
@@ -45,6 +48,25 @@ QA_REV = "qra-r3"
 QA_REF = f"{QA_ART}#QAR-001@{QA_REV}"
 TARGET_CONFIRM = "item:order-confirm"
 TARGET_PAYMENT = "item:order-payment"
+LEGACY_APPROVAL_TARGET_FIELDS = (
+    "assignment_id",
+    "target_ref",
+    "target_kind",
+    "qa_requirement_ref",
+    "level",
+    "test_type",
+    "method",
+    "verification_responsibility",
+    "environment",
+    "data",
+    "runner_tool",
+    "automation",
+    "measurement",
+    "selection_basis",
+    "selection_reason",
+    "basis_source_ids",
+    "source_ids",
+)
 
 
 def canon(value: object) -> bytes:
@@ -275,12 +297,55 @@ def base_packet_v2() -> dict:
     packet = base_packet()
     packet["schema"] = "test-architecture-v2"
     packet.pop("history")
+    for row in packet["sources"]:
+        row["semantic_fingerprint"] = sha(f"meaning:{row['source_id']}:v1")
     for row in packet["assignments"]:
         row["selection_reason"] = None
     for row in packet["level_priority"]:
         row["specialist_levels"] = []
         row["specialist_reason"] = None
     return seal(packet)
+
+
+def current_refs_for(packet: dict) -> list[dict]:
+    return [
+        {
+            key: source_row[key]
+            for key in (
+                "owner",
+                "scope",
+                "artifact_ref",
+                "revision",
+                "content_hash",
+                *(
+                    ("semantic_fingerprint",)
+                    if "semantic_fingerprint" in source_row
+                    else ()
+                ),
+            )
+        }
+        for source_row in packet["sources"]
+    ]
+
+
+def architecture_owner_scope(packet: dict, approvals: list[dict]) -> dict:
+    stored_text = canon(packet).decode("utf-8")
+    return {
+        "target": packet["artifact_ref"],
+        "normalized_input": {
+            "owner_verification": {
+                "stored_content": stored_text,
+                "readback": {
+                    "owner": OWNER,
+                    "scope": packet["scope"],
+                    "artifact_ref": packet["artifact_ref"],
+                    "content_hash": sha(stored_text),
+                },
+                "current_source_refs": current_refs_for(packet),
+                "approval_evidence": approvals,
+            }
+        },
+    }
 
 
 def payment_packet_v2(*, levels=("API", "システム")) -> dict:
@@ -328,27 +393,49 @@ def evidence_for(
     return rows
 
 
-def approval_target(row: dict) -> dict:
-    keys = (
-        "assignment_id",
-        "target_ref",
-        "target_kind",
-        "qa_requirement_ref",
-        "level",
-        "test_type",
-        "method",
-        "verification_responsibility",
-        "environment",
-        "data",
-        "runner_tool",
-        "automation",
-        "measurement",
-        "selection_basis",
-        "selection_reason",
-        "basis_source_ids",
-        "source_ids",
+def approval_target(row: dict, packet: dict) -> dict:
+    target = {
+        key: row[key]
+        for key in LEGACY_APPROVAL_TARGET_FIELDS
+        if key != "qa_requirement_ref"
+    }
+    artifact_ref, local_id_revision = row["qa_requirement_ref"].split("#", 1)
+    local_id, _revision = local_id_revision.split("@", 1)
+    target["qa_requirement_identity"] = {
+        "artifact_ref": artifact_ref,
+        "local_id": local_id,
+    }
+    source_rows = {source["source_id"]: source for source in packet["sources"]}
+    constraints = sorted(
+        (
+            item
+            for item in packet["constraints"]
+            if row["assignment_id"] in item["assignment_ids"]
+        ),
+        key=lambda item: item["constraint_id"],
     )
-    return {key: row[key] for key in keys}
+    source_ids = set(row["source_ids"])
+    source_ids.update(
+        item["threshold_source_id"]
+        for item in constraints
+        if item["threshold_source_id"] is not None
+    )
+    target["basis_sources"] = [
+        {
+            key: source_rows[source_id][key]
+            for key in (
+                "source_id",
+                "role",
+                "owner",
+                "scope",
+                "artifact_ref",
+                "semantic_fingerprint",
+            )
+        }
+        for source_id in sorted(source_ids)
+    ]
+    target["constraints"] = copy.deepcopy(constraints)
+    return target
 
 
 def evidence_v2(packet: dict, *, ids: dict | None = None) -> list[dict]:
@@ -369,7 +456,7 @@ def evidence_v2(packet: dict, *, ids: dict | None = None) -> list[dict]:
                 "approved_assignments": [
                     {
                         "assignment_id": row["assignment_id"],
-                        "approved_target": approval_target(row),
+                        "approved_target": approval_target(row, packet),
                     }
                     for row in assignments
                 ],
@@ -415,6 +502,8 @@ def validate_request(packet: dict, **extra) -> dict:
 
 
 def completion(packet: dict, **extra) -> dict:
+    if packet.get("schema") == "test-architecture-v2":
+        extra.setdefault("current_source_refs", current_refs_for(packet))
     return {"operation": "completion_check", "artifact": packet, **extra}
 
 
@@ -803,6 +892,56 @@ class ImpactTests(unittest.TestCase):
         self.assertEqual(result["status"], "incomplete")
         self.assertEqual(result["unconfirmed_assignment_ids"], ["ARCH-001"])
 
+    def test_v2_semantic_source_change_is_stale_and_missing_semantics_is_unknown(
+        self,
+    ) -> None:
+        packet = base_packet_v2()
+        changed = current_refs_for(packet)
+        changed[0]["semantic_fingerprint"] = sha("new current meaning")
+        result = self.impact(packet, changed)
+        self.assertEqual(result["stale_source_ids"], ["SRC-001"])
+        self.assertEqual(result["impacted_assignment_ids"], ["ARCH-001"])
+
+        unknown = current_refs_for(packet)
+        unknown[0].pop("semantic_fingerprint")
+        result = self.impact(packet, unknown)
+        self.assertEqual(result["unknown_source_ids"], ["SRC-001"])
+        self.assertNotEqual(result["status"], "current")
+
+    def test_changed_constraint_threshold_source_impacts_all_linked_assignments(
+        self,
+    ) -> None:
+        packet = payment_packet_v2()
+        threshold = source(
+            "SRC-003",
+            "formal_design",
+            "performance-owner",
+            "artifact:latency-target",
+            "latency-r1",
+            "p95 < 300ms",
+        )
+        threshold["semantic_fingerprint"] = sha("p95 < 300ms")
+        packet["sources"].append(threshold)
+        packet["constraints"] = [
+            {
+                "constraint_id": "CON-001",
+                "target_ref": TARGET_PAYMENT,
+                "quality_attribute": "response time",
+                "assignment_ids": ["ARCH-002", "ARCH-003"],
+                "measurement_method": "p95 latency",
+                "threshold_source_id": "SRC-003",
+                "environment_data": "staging / representative data",
+                "readiness": "準備済み",
+                "remaining_constraint": "regional network variance",
+            }
+        ]
+        seal(packet)
+        refs = current_refs_for(packet)
+        refs[-1]["semantic_fingerprint"] = sha("p95 < 250ms")
+        result = self.impact(packet, refs)
+        self.assertEqual(result["stale_source_ids"], ["SRC-003"])
+        self.assertEqual(result["impacted_assignment_ids"], ["ARCH-002", "ARCH-003"])
+
 
 class CompletionTests(unittest.TestCase):
     def test_base_packet_is_complete(self) -> None:
@@ -840,6 +979,183 @@ class CompletionTests(unittest.TestCase):
         result = call(completion(approved_change, approval_evidence=evidence))
         self.assertFalse(result["complete"])
         self.assertIn("approval_target_changed", codes(result))
+
+    def test_v2_source_revision_and_byte_hash_change_keep_meaning_bound_approval(
+        self,
+    ) -> None:
+        packet = payment_packet_v2()
+        evidence = evidence_v2(packet)
+        for row in packet["sources"]:
+            row["revision"] = f"{row['revision']}-display-update"
+            row["content_hash"] = sha(f"display:{row['source_id']}")
+        packet["sources"][0]["revision"] = "qra-r4-display"
+        for row in packet["assignments"]:
+            artifact_ref, local_id_revision = row["qa_requirement_ref"].split("#", 1)
+            local_id, _ = local_id_revision.split("@", 1)
+            row["qa_requirement_ref"] = f"{artifact_ref}#{local_id}@qra-r4-display"
+        for row in packet["requirement_coverage"]:
+            artifact_ref, local_id_revision = row["qa_requirement_ref"].split("#", 1)
+            local_id, _ = local_id_revision.split("@", 1)
+            row["qa_requirement_ref"] = f"{artifact_ref}#{local_id}@qra-r4-display"
+        seal(packet)
+        result = call(completion(packet, approval_evidence=evidence))
+        self.assertTrue(result["complete"], result)
+
+    def test_v2_meaningful_basis_source_change_invalidates_old_approval(self) -> None:
+        packet = payment_packet_v2()
+        evidence = evidence_v2(packet)
+        packet["sources"][0]["semantic_fingerprint"] = sha(
+            "changed requirement meaning"
+        )
+        seal(packet)
+        result = call(completion(packet, approval_evidence=evidence))
+        self.assertFalse(result["complete"], result)
+        self.assertIn("approval_target_changed", codes(result))
+
+    def test_v2_fresh_owner_semantics_are_required_for_approved_completion(
+        self,
+    ) -> None:
+        packet = payment_packet_v2()
+        evidence = evidence_v2(packet)
+        changed_refs = current_refs_for(packet)
+        changed_refs[0]["semantic_fingerprint"] = sha(
+            "owner output: changed QAR meaning"
+        )
+        result = call(
+            completion(
+                packet,
+                approval_evidence=evidence,
+                current_source_refs=changed_refs,
+            )
+        )
+        self.assertFalse(result["complete"], result)
+        self.assertIn("source_semantic_stale", codes(result))
+
+    def test_v2_approved_completion_without_current_source_refs_fails_closed(
+        self,
+    ) -> None:
+        packet = payment_packet_v2()
+        result = call(
+            {
+                "operation": "completion_check",
+                "artifact": packet,
+                "approval_evidence": evidence_v2(packet),
+            }
+        )
+        self.assertFalse(result["complete"], result)
+        self.assertIn("approval_basis_unverifiable", codes(result))
+
+    def test_v2_owner_semantics_cannot_hide_behind_new_transport_revision(self) -> None:
+        packet = payment_packet_v2()
+        evidence = evidence_v2(packet)
+        refs = current_refs_for(packet)
+        refs[0]["revision"] = "qra-r4"
+        refs[0]["content_hash"] = sha("updated QRA bytes")
+        refs[0]["semantic_fingerprint"] = sha("owner output: changed QAR meaning")
+        result = call(
+            completion(
+                packet,
+                approval_evidence=evidence,
+                current_source_refs=refs,
+            )
+        )
+        self.assertFalse(result["complete"], result)
+        self.assertIn("approval_basis_unverifiable", codes(result))
+
+    def test_v2_related_shared_constraint_change_invalidates_each_dependent_approval(
+        self,
+    ) -> None:
+        packet = payment_packet_v2()
+        packet["constraints"] = [
+            {
+                "constraint_id": "CON-001",
+                "target_ref": TARGET_PAYMENT,
+                "quality_attribute": "response time",
+                "assignment_ids": ["ARCH-002", "ARCH-003"],
+                "measurement_method": "p95 latency",
+                "threshold_source_id": "SRC-002",
+                "environment_data": "staging / representative data",
+                "readiness": "準備済み",
+                "remaining_constraint": "regional network variance",
+            }
+        ]
+        seal(packet)
+        evidence = evidence_v2(packet)
+        packet["constraints"][0]["environment_data"] = (
+            "production-like / synthetic data"
+        )
+        seal(packet)
+        result = call(completion(packet, approval_evidence=evidence))
+        self.assertFalse(result["complete"], result)
+        self.assertEqual(
+            [
+                issue["subject_id"]
+                for issue in result["issues"]
+                if issue["code"] == "approval_target_changed"
+            ],
+            ["ARCH-002", "ARCH-003"],
+        )
+
+    def test_v2_legacy_evidence_is_readable_but_cannot_confirm_unknown_basis(
+        self,
+    ) -> None:
+        packet = payment_packet_v2()
+        evidence = evidence_v2(packet)
+        legacy = copy.deepcopy(evidence)
+        for row in legacy:
+            for approved in row["approved_assignments"]:
+                row_target = next(
+                    item
+                    for item in packet["assignments"]
+                    if item["assignment_id"] == approved["assignment_id"]
+                )
+                approved["approved_target"] = {
+                    key: row_target[key] for key in LEGACY_APPROVAL_TARGET_FIELDS
+                }
+        result = call(completion(packet, approval_evidence=legacy))
+        self.assertFalse(result["complete"], result)
+        self.assertIn("approval_basis_unverifiable", codes(result))
+
+    def test_v2_missing_semantic_fingerprint_does_not_reuse_approval(self) -> None:
+        packet = payment_packet_v2()
+        packet["sources"][0].pop("semantic_fingerprint")
+        seal(packet)
+        evidence = evidence_v2(payment_packet_v2())
+        result = call(completion(packet, approval_evidence=evidence))
+        self.assertFalse(result["complete"], result)
+        self.assertIn("approval_basis_unverifiable", codes(result))
+
+    def test_v2_owner_verifier_and_completion_check_agree_on_basis_changes(
+        self,
+    ) -> None:
+        packet = payment_packet_v2()
+        evidence = evidence_v2(packet)
+        _verify_architecture(architecture_owner_scope(packet, evidence))
+
+        display_update = copy.deepcopy(packet)
+        for row in display_update["sources"]:
+            row["revision"] = f"{row['revision']}-display-update"
+            row["content_hash"] = sha(f"display:{row['source_id']}")
+        display_update["sources"][0]["revision"] = "qra-r4-display"
+        for row in display_update["assignments"]:
+            artifact_ref, local_id_revision = row["qa_requirement_ref"].split("#", 1)
+            local_id, _ = local_id_revision.split("@", 1)
+            row["qa_requirement_ref"] = f"{artifact_ref}#{local_id}@qra-r4-display"
+        for row in display_update["requirement_coverage"]:
+            artifact_ref, local_id_revision = row["qa_requirement_ref"].split("#", 1)
+            local_id, _ = local_id_revision.split("@", 1)
+            row["qa_requirement_ref"] = f"{artifact_ref}#{local_id}@qra-r4-display"
+        seal(display_update)
+        _verify_architecture(architecture_owner_scope(display_update, evidence))
+
+        changed_meaning = copy.deepcopy(display_update)
+        changed_meaning["sources"][0]["semantic_fingerprint"] = sha(
+            "requirement meaning changed"
+        )
+        seal(changed_meaning)
+        with self.assertRaises(VerificationFailed) as raised:
+            _verify_architecture(architecture_owner_scope(changed_meaning, evidence))
+        self.assertEqual(raised.exception.reason, "approval_not_satisfied")
 
     def test_v2_requires_requester_and_response_ref_but_not_role(self) -> None:
         packet = payment_packet_v2()

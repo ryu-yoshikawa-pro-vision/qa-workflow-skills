@@ -98,6 +98,7 @@ def _feature_analysis(snapshot, status):
     )
     handoff = {
         "snapshot_sha256": snapshot_sha256,
+        "current_change_ids": sorted(row["id"] for row in snapshot["changes"]),
         "source_inventory": [
             {
                 "id": row["id"],

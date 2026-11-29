@@ -34,6 +34,8 @@ description: 現行仕様・製品差分・利用profileからProduct Riskと回
 
 `selection_key`は正規化済み入力から決まり、callerが期待runtime unit配列やfingerprintを注入してはいけません。`support_status`、`runtime_status`、`result_status`、`freshness_status`、`deterministic_generated`を保持し、partial / unsupported / stale / legacyを完全結果として扱いません。
 
+`analysis_entities.py`は、生成したMachine Entityのidentityと意味内容からowner生成`semantic_fingerprint`を返します。表示空白だけの差は正規化し、entityの意味変更は指紋へ反映します。test-architecture-designへsourceとして渡す場合は、保存済みsourceと現在refの双方にこの出力を使い、revision/hashのcurrentness情報とは分けて扱います。
+
 ### 最終runtime evidence gate
 
 最終成果物を返す直前に、Skill-local `scripts/runtime_contract.py`へ実際に使用したcanonical normalized inputとcandidate成果物全文を渡し、`operation=verify_runtime_evidence`を実行します。runtime-v2では`partial_rerun=false`、test-analysis所有Entityをcarry-forwardしないため`previous_artifact_markdown=null`固定です。partial rerun指定または非null previousは誤用としてrejectされます。返却`valid=true`の場合だけ完成として返し、`valid=false`なら既存の最大1回の局所修正・最終確認契約へ統合し、未解決なら完成扱いしません。expected集合や前回Entity配列を手組みしません。

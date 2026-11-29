@@ -101,6 +101,7 @@ def run_workflow(
     }
     if requested is not None:
         value["requested_scopes"] = requested
+        value["started_requested_scopes"] = copy.deepcopy(requested)
     value.update(extra)
     result = W.run({"metadata": copy.deepcopy(metadata), "input": value})
     return value, result
@@ -114,6 +115,8 @@ def tcd_with_owners(fx: "OwnerFixture") -> tuple[dict, dict, list[dict]]:
         base["input"]["requested_scopes"][0],
         *fx.requested(),
     ]
+    base["input"]["requested_scopes"] = requested
+    base["input"]["started_requested_scopes"] = copy.deepcopy(requested)
     value, result = run_workflow(
         base["metadata"],
         scopes,
@@ -252,9 +255,20 @@ class OwnerScopeResumeTests(unittest.TestCase):
 
     def test_n2_runtime_v2_only_scope_resumes_as_before(self) -> None:
         base = tcd_base()
+        scopes = copy.deepcopy(base["input"]["workflow_scopes"])
+        scopes.append(
+            {
+                "skill": TCD,
+                "target": "condition-review",
+                "execution_range": "相談",
+                "input_mode": "direct",
+                "normalized_input": {"question": "条件設計の観点を相談する"},
+                "current_structure_state": None,
+            }
+        )
         value, result = run_workflow(
             base["metadata"],
-            base["input"]["workflow_scopes"],
+            scopes,
             base["input"]["requested_scopes"],
             runtime_units=base["input"]["runtime_units"],
             current_runtime_units=base["input"]["current_runtime_units"],
@@ -263,6 +277,14 @@ class OwnerScopeResumeTests(unittest.TestCase):
         )
         self.assertTrue(result["payload"]["can_complete"], result)
         self.assertEqual(result["payload"]["verified_owner_scopes"], [])
+        self.assertIn(
+            {
+                "skill": TCD,
+                "target": "condition-review",
+                "execution_range": "相談",
+            },
+            result["payload"]["semantic_scopes"],
+        )
         _, payload = ds._validate_frozen_pair(
             saved_markdown(base["metadata"], value, result), REF
         )
@@ -331,6 +353,7 @@ class OwnerScopeResumeTests(unittest.TestCase):
         }
         envelope = copy.deepcopy(result)
         del source["input"]["requested_scopes"]
+        source["input"].pop("started_requested_scopes", None)
         for key in V2_ONLY_PAYLOAD_KEYS:
             envelope["payload"].pop(key, None)
         _refresh_identity(source, envelope, "workflow-runtime-v1")
@@ -350,6 +373,7 @@ class OwnerScopeResumeTests(unittest.TestCase):
         source = copy.deepcopy(source)
         envelope = copy.deepcopy(result)
         del source["input"]["requested_scopes"]
+        source["input"].pop("started_requested_scopes", None)
         for key in V2_ONLY_PAYLOAD_KEYS:
             envelope["payload"].pop(key, None)
         _refresh_identity(source, envelope, "workflow-runtime-v1")
@@ -521,7 +545,12 @@ class OwnerScopeRejectionTests(unittest.TestCase):
         fx = OwnerFixture()
         meta = W.metadata()
         requested = fx.requested((I.RA, I.TA)) + [I.excluded(I.TM)]
-        value, result = run_workflow(meta, fx.scopes((I.RA, I.TA)), requested)
+        value, result = run_workflow(
+            meta,
+            fx.scopes((I.RA, I.TA)),
+            requested,
+            started_requested_scopes=fx.requested(),
+        )
         self.assertEqual(result["payload"]["excluded_scopes"], [], result)
         self.assertFalse(result["payload"]["can_complete"], result)
         forged = copy.deepcopy(result)
@@ -533,17 +562,36 @@ class OwnerScopeRejectionTests(unittest.TestCase):
     def test_e10_semantic_skill_without_generic_verifier_remains_visible(self) -> None:
         fx = OwnerFixture()
         meta = W.metadata()
-        unregistered = I.owner_scope(UNREGISTERED, "unregistered-target", {})
-        requested = fx.requested() + [I.required(UNREGISTERED, "unregistered-target")]
-        value, result = run_workflow(meta, fx.scopes() + [unregistered], requested)
-        self.assertTrue(result["payload"]["can_complete"], result)
-        self.assertIn(
+        semantic_scopes = [
             {
-                "skill": UNREGISTERED,
-                "target": "unregistered-target",
+                "skill": skill,
+                "target": target,
                 "execution_range": "plan",
-            },
+                "input_mode": "direct",
+                "normalized_input": {"question": "通常のQA相談を行う"},
+                "current_structure_state": None,
+            }
+            for skill, target in (
+                (I.TA, "architecture-review"),
+                (UNREGISTERED, "unregistered-target"),
+            )
+        ]
+        requested = fx.requested()
+        value, result = run_workflow(meta, fx.scopes() + semantic_scopes, requested)
+        self.assertTrue(result["payload"]["can_complete"], result)
+        self.assertEqual(
             result["payload"]["semantic_scopes"],
+            [
+                {
+                    "skill": skill,
+                    "target": target,
+                    "execution_range": "plan",
+                }
+                for skill, target in (
+                    (I.TA, "architecture-review"),
+                    (UNREGISTERED, "unregistered-target"),
+                )
+            ],
         )
         self.assertNotIn(
             UNREGISTERED,
@@ -736,6 +784,14 @@ class OwnerRecordEvidenceTests(unittest.TestCase):
                     "requirement": "required",
                 }
             )
+            value["started_requested_scopes"].append(
+                {
+                    "skill": UNREGISTERED,
+                    "target": "DM-1",
+                    "execution_range": "plan",
+                    "requirement": "required",
+                }
+            )
             result["payload"]["requested_scopes"] = copy.deepcopy(
                 value["requested_scopes"]
             )
@@ -769,6 +825,14 @@ class OwnerRecordEvidenceTests(unittest.TestCase):
                 }
             )
             value["requested_scopes"].append(
+                {
+                    "skill": UNREGISTERED,
+                    "target": "DM-1",
+                    "execution_range": "plan",
+                    "requirement": "required",
+                }
+            )
+            value["started_requested_scopes"].append(
                 {
                     "skill": UNREGISTERED,
                     "target": "DM-1",

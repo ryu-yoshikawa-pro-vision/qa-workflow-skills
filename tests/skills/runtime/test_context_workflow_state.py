@@ -20,6 +20,7 @@ import artifact_graph  # noqa: E402
 import context_artifact_store  # noqa: E402
 import context_artifacts as contracts  # noqa: E402
 import context_workflow_state  # noqa: E402
+import downstream_state  # noqa: E402
 import owner_verifiers  # noqa: E402
 import test_context_artifacts as fixtures  # noqa: E402
 import test_workflow_runtime as workflow_fixtures  # noqa: E402
@@ -1097,6 +1098,105 @@ class ContextWorkflowStateTests(unittest.TestCase):
             "context_required_scopes_missing_from_runtime",
             {issue["issue_type"] for issue in result["issues"]},
         )
+
+    def test_unrequested_context_state_is_checked_during_runtime_and_resume(
+        self,
+    ) -> None:
+        workflow_root, workflow_ref = self._new_registered_state(
+            [self.signal_scope_request]
+        )
+        context_scope = {
+            "skill": "context-signal-audit",
+            "target": "context-signal-batch:pending",
+            "execution_range": "SEC-1",
+            "input_mode": "artifact",
+            "normalized_input": {
+                "context_request": self.signal_request_contract,
+                "context_workflow_state": {
+                    "artifact_root": str(self.artifact_root),
+                    "workflow_state_root": str(workflow_root),
+                    "request_scope": self.signal_scope_request,
+                },
+            },
+            "current_structure_state": None,
+        }
+        request = workflow_fixtures.WorkflowRuntimeTests()._request()
+        request["input"]["workflow_ref"] = workflow_ref
+        request["input"]["workflow_scopes"].append(context_scope)
+        # The final and start machine sets contain only the unrelated valid scope C.
+        request["input"]["requested_scopes"] = [
+            workflow_fixtures.required_scope("test-condition-design")
+        ]
+        request["input"]["started_requested_scopes"] = copy.deepcopy(
+            request["input"]["requested_scopes"]
+        )
+
+        runtime_result = workflow_fixtures.run(request)
+        self.assertFalse(runtime_result["payload"]["can_complete"], runtime_result)
+        self.assertIn(
+            "context_workflow_completion_failed",
+            {issue["issue_type"] for issue in runtime_result["issues"]},
+        )
+
+        # A frozen result cannot claim completion if the input later includes the
+        # unrequested context-state reference whose persisted request is incomplete.
+        complete_request = workflow_fixtures.WorkflowRuntimeTests()._request()
+        complete_request["input"]["workflow_ref"] = workflow_ref
+        complete_result = workflow_fixtures.run(complete_request)
+        self.assertTrue(complete_result["payload"]["can_complete"], complete_result)
+        complete_request["input"]["workflow_scopes"].append(context_scope)
+        complete_result["payload"]["semantic_scopes"].append(
+            {
+                "skill": "context-signal-audit",
+                "target": "context-signal-batch:pending",
+                "execution_range": "SEC-1",
+            }
+        )
+        metadata = complete_request["metadata"]
+        input_value = complete_request["input"]
+        input_fp = downstream_state.input_fingerprint(
+            "qa-workflow",
+            metadata["runtime_unit_key"],
+            metadata["input_mode"],
+            input_value,
+            metadata["authority_refs"],
+            metadata["reference_refs"],
+            metadata["selection_source"],
+        )
+        model_fp = downstream_state.model_fingerprint(metadata, input_fp)
+        upstream = downstream_state.upstream_entity_fingerprints(
+            downstream_state.validate_upstream_entities(metadata)
+        )
+        complete_result["input_fingerprint"] = input_fp
+        complete_result["model_fingerprint"] = model_fp
+        complete_result["upstream_entity_fingerprints"] = upstream
+        complete_result["generation_fingerprint"] = (
+            downstream_state.generation_fingerprint(
+                generator="workflow_runtime",
+                input_fp=input_fp,
+                model_fp=model_fp,
+                runtime_contract_version="runtime-v2",
+                generator_contract_version=metadata["generator_contract_version"],
+                runtime_impl_fp=complete_result["runtime_implementation_fingerprint"],
+                generator_impl_fp=complete_result[
+                    "generator_implementation_fingerprint"
+                ],
+                upstream=upstream,
+                static_data_versions=metadata["static_data_versions"],
+            )
+        )
+        source = {"metadata": metadata, "input": input_value}
+        markdown = (
+            "### Machine Runtime Input: "
+            "qa-workflow::artifact:workflow_runtime:all\n\n```json\n"
+            + json.dumps(source, ensure_ascii=False)
+            + "\n```\n\n### Machine Runtime Result: "
+            "qa-workflow::artifact:workflow_runtime:all\n\n```json\n"
+            + json.dumps(complete_result, ensure_ascii=False)
+            + "\n```\n"
+        )
+        with self.assertRaises(downstream_state.InvalidInput):
+            downstream_state._validate_frozen_pair(markdown, workflow_ref)
 
     def test_signal_attempt_must_match_registered_source_range_and_condition(
         self,

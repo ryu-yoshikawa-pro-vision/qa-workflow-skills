@@ -68,7 +68,7 @@ REPRESENTATIVES = (
 def _runtime_metadata(skill: str, unit: str) -> dict:
     bare_unit = unit.split(":", 2)[1] if unit.startswith("artifact:") else unit
     contracts = {
-        "analysis_entities": "analysis-entities-v1",
+        "analysis_entities": "analysis-entities-v2",
         "requirement_structure": "requirement-structure-v2",
         "condition_structure": "condition-structure-v2",
         "case_structure": "case-structure-v2",
@@ -134,6 +134,11 @@ class RuntimePortabilityTests(unittest.TestCase):
                     # through the existing context workflow-state adapter.
                     if skill == "qa-workflow" and path.name == "workflow_runtime.py":
                         skill_allowed |= {"context_workflow_state"}
+                    # Frozen workflow validation reuses the workflow's canonical
+                    # start-scope and Context completion checks. Both modules ship
+                    # inside the same qa-workflow Skill package.
+                    if skill == "qa-workflow" and path.name == "downstream_state.py":
+                        skill_allowed |= {"workflow_runtime"}
                     # This workflow-state adapter reuses the established qa-workflow
                     # SQLite provider and the common context artifact contract/store.
                     # It is not an artifact generator or a standalone Skill payload.

@@ -14,7 +14,6 @@ import artifact_graph
 import owner_verifiers
 from runtime_contract import (
     FULL_DIGEST_RE,
-    OWNER_VERIFIED_SKILLS,
     RUNTIME_V2_SKILL_ROOTS,
     InvalidInput,
     _default_expected_runtime_units,
@@ -42,8 +41,7 @@ GENERATOR_CONTRACT_VERSION = "workflow-runtime-v2"
 REQUESTED_SCOPE_REQUIREMENTS = frozenset({"required", "excluded_by_approval"})
 EXCLUSION_RESUME_CONDITION = "実際のscope変更または担当ownerが確認した正式判断の参照・理由・影響を記録するか、scopeをrequiredに戻す"
 SCRIPT_PATH = Path(__file__).resolve()
-MACHINE_VALIDATED_SKILLS = RUNTIME_V2_SKILL_ROOTS | OWNER_VERIFIED_SKILLS
-# RUNTIME_V2_SKILL_ROOTS は runtime_contract.py を正本とする（ここでは再エクスポートのみ）。
+# RUNTIME_V2_SKILL_ROOTS は runtime_contract.py を正本とする。
 
 _WCAG_STATE_OPERATIONS = {
     "register-wcag-evaluation-plan",
@@ -774,6 +772,7 @@ def _requested_scope_rows(value: Any) -> list[dict[str, Any]]:
                 "scope_change_reason",
                 "impact_summary",
                 "original_requirement",
+                "original_target",
                 "scope_change_action",
             },
         )
@@ -793,6 +792,11 @@ def _requested_scope_rows(value: Any) -> list[dict[str, Any]]:
         original_requirement = row.get("original_requirement")
         if original_requirement is not None and original_requirement != "required":
             raise InvalidInput("requested scope original_requirementが不正です")
+        original_target = row.get("original_target")
+        if original_target is not None and (
+            not isinstance(original_target, str) or not original_target.strip()
+        ):
+            raise InvalidInput("requested scope original_targetが不正です")
         change_fields = ("scope_change_ref", "scope_change_reason", "impact_summary")
         for field in change_fields:
             if field in row and not isinstance(row[field], str):
@@ -802,25 +806,166 @@ def _requested_scope_rows(value: Any) -> list[dict[str, Any]]:
         if row["requirement"] == "required":
             if approval_ref is not None:
                 raise InvalidInput("required requested scopeはapproval_refを持てません")
-            if has_change or action is not None or original_requirement is not None:
+            if (
+                has_change
+                or action is not None
+                or original_requirement is not None
+                or original_target is not None
+                or "original_target" in row
+            ):
+                if action == "concretized":
+                    if (
+                        "original_target" not in row
+                        or row["target"] is None
+                        or original_target == row["target"]
+                        or not all(
+                            _approval_ref_is_concrete(row.get(field))
+                            for field in change_fields
+                        )
+                        or original_requirement is not None
+                    ):
+                        raise InvalidInput("required scope target mapping is invalid")
                 if (
-                    action not in {"added", "reinstated"}
+                    action not in {"added", "reinstated", "concretized"}
                     or not all(
                         _approval_ref_is_concrete(row.get(field))
                         for field in change_fields
                     )
                     or (action == "added" and original_requirement is not None)
                     or (action == "reinstated" and original_requirement != "required")
+                    or (action != "concretized" and "original_target" in row)
                 ):
                     raise InvalidInput("required scope change record is invalid")
         elif action is not None:
             raise InvalidInput("excluded scope change action is invalid")
+        elif "original_target" in row:
+            raise InvalidInput("excluded scope cannot carry original_target")
         identity = (skill, str(row["target"]), str(row["execution_range"]))
         if identity in seen:
             raise InvalidInput("requested scopeが重複しています")
         seen.add(identity)
         result.append(canonicalize(row))
     return result
+
+
+def _started_requested_scope_rows(value: Any) -> list[dict[str, Any]]:
+    rows = _requested_scope_rows(value)
+    if not rows:
+        raise InvalidInput("started_requested_scopes must not be empty")
+    for row in rows:
+        if row["requirement"] != "required" or any(
+            key in row
+            for key in (
+                "approval_ref",
+                "scope_change_ref",
+                "scope_change_reason",
+                "impact_summary",
+                "original_requirement",
+                "original_target",
+                "scope_change_action",
+            )
+        ):
+            raise InvalidInput(
+                "started_requested_scopes must contain the unmodified start requirements"
+            )
+    return rows
+
+
+def _scope_transition_issues(
+    started_requested: list[dict[str, Any]],
+    requested: list[dict[str, Any]],
+    *,
+    context_state_available: bool,
+) -> list[dict[str, Any]]:
+    """Match start requirements to final machine scopes, including explicit ref resolution."""
+    context_skills = {"context-signal-audit", "context-rule-synthesis"}
+
+    def identity(row: dict[str, Any]) -> tuple[str, str, str]:
+        return _scope_identity(row)
+
+    started_by_identity = {
+        identity(row): row
+        for row in started_requested
+        if not (context_state_available and row["skill"] in context_skills)
+    }
+    final_by_identity = {identity(row): row for row in requested}
+    mapped_started: set[tuple[str, str, str]] = set()
+    mapped_final: set[tuple[str, str, str]] = set()
+    issues: list[dict[str, Any]] = []
+
+    for final_identity, row in final_by_identity.items():
+        if row.get("scope_change_action") != "concretized":
+            continue
+        if context_state_available and row["skill"] in context_skills:
+            issues.append(
+                {
+                    "issue_type": "scope_target_mapping_invalid",
+                    "blocking": True,
+                    "skill": row["skill"],
+                    "target": row["target"],
+                    "execution_range": row["execution_range"],
+                    "resume": "Context A/Bは既存context stateの開始要求mappingで対象refを具体化する",
+                }
+            )
+            continue
+        original_identity = (
+            row["skill"],
+            str(row["original_target"]),
+            str(row["execution_range"]),
+        )
+        if (
+            original_identity not in started_by_identity
+            or original_identity in mapped_started
+            or final_identity in started_by_identity
+        ):
+            issues.append(
+                {
+                    "issue_type": "scope_target_mapping_invalid",
+                    "blocking": True,
+                    "skill": row["skill"],
+                    "target": row["target"],
+                    "execution_range": row["execution_range"],
+                    "resume": "元要求targetと実artifact refを一意に結ぶ変更根拠を記録する",
+                }
+            )
+            continue
+        mapped_started.add(original_identity)
+        mapped_final.add(final_identity)
+
+    for start_identity, row in started_by_identity.items():
+        if start_identity in final_by_identity or start_identity in mapped_started:
+            continue
+        issues.append(
+            {
+                "issue_type": "started_scope_removed",
+                "blocking": True,
+                "skill": row["skill"],
+                "target": row["target"],
+                "execution_range": row["execution_range"],
+                "resume": "元要求を維持し、正当な除外記録を追加するかscopeをrequiredへ戻す",
+            }
+        )
+
+    for final_identity, row in final_by_identity.items():
+        if (
+            final_identity in started_by_identity
+            or final_identity in mapped_final
+            or (context_state_available and row["skill"] in context_skills)
+            or row["requirement"] != "required"
+            or row.get("scope_change_action") in {"added", "reinstated"}
+        ):
+            continue
+        issues.append(
+            {
+                "issue_type": "scope_change_missing",
+                "blocking": True,
+                "skill": row["skill"],
+                "target": row["target"],
+                "execution_range": row["execution_range"],
+                "resume": "追加または具体化したscopeの変更参照・理由・影響を記録して再実行する",
+            }
+        )
+    return issues
 
 
 def _runtime_rows(value: Any, name: str) -> list[dict[str, Any]]:
@@ -979,7 +1124,11 @@ def _build(input_value: dict[str, Any], metadata: dict[str, Any]) -> dict[str, A
             "current_runtime_units",
             "unsupported_item_closures",
         },
-        {"context_workflow_state_root", "requested_scopes"},
+        {
+            "context_workflow_state_root",
+            "requested_scopes",
+            "started_requested_scopes",
+        },
     )
     workflow_ref = ensure_nonempty_string(input_value["workflow_ref"], "workflow_ref")
     context_workflow_state_root = input_value.get("context_workflow_state_root")
@@ -994,21 +1143,19 @@ def _build(input_value: dict[str, Any], metadata: dict[str, Any]) -> dict[str, A
     if str(parsed_workflow_ref) != workflow_ref:
         raise InvalidInput("workflow_ref must be a canonical UUID")
     all_scopes = _scope_rows(input_value["workflow_scopes"])
-    scopes = [row for row in all_scopes if row["skill"] in MACHINE_VALIDATED_SKILLS]
-    # このruntimeは機械検証が必要なownerだけを検証する。意味判断だけの
-    # scopeで空の機械実行を成功させず、呼出し元へroutingの誤りを返す。
-    if not scopes:
-        raise InvalidInput(
-            "機械検証scopeがないworkflowではworkflow_runtimeをdispatchしません"
-        )
-    # 要求集合は機械検証scopeの完了にだけ使う。意味判断scopeの完了は
-    # qa-workflowと担当Skillが元依頼・実成果物に照らして判断する。
+    # requested_scopesは、この機械runtimeに検証を要求するscopeの集合である。
+    # Skill名だけでは機械検証の要否を決めない。同じSkillでも通常の相談・分析は
+    # 担当Skillの完了条件で判断し、機械成果物を要求したscopeだけをここへ渡す。
     raw_requested = input_value.get("requested_scopes")
-    all_requested = _requested_scope_rows(raw_requested) if raw_requested else []
-    requested = [
-        row for row in all_requested if row["skill"] in MACHINE_VALIDATED_SKILLS
-    ]
+    all_requested = (
+        _requested_scope_rows(raw_requested) if raw_requested is not None else []
+    )
+    requested = all_requested
     scope_set_declared = raw_requested is not None and bool(requested)
+    raw_started = input_value.get("started_requested_scopes")
+    started_requested = (
+        _started_requested_scope_rows(raw_started) if raw_started is not None else []
+    )
     approval_issues: list[dict[str, Any]] = []
     required_rows: list[dict[str, Any]] = []
     excluded_rows: list[dict[str, Any]] = []
@@ -1051,8 +1198,23 @@ def _build(input_value: dict[str, Any], metadata: dict[str, Any]) -> dict[str, A
             )
         required_rows.append(row)
     excluded_identities = {_scope_identity(row) for row in excluded_rows}
-    # 承認された対象外のscopeは完了判定から外す。
-    scopes = [row for row in scopes if _scope_identity(row) not in excluded_identities]
+    requested_identities = {_scope_identity(row) for row in required_rows}
+    # 要求された機械scopeだけを機械検証する。要求外scopeは担当Skillの
+    # 意味判断へ返し、generic owner verifierの未登録を理由にworkflowを止めない。
+    # 承認済み対象外scopeは機械検証から除く。
+    scopes = [
+        row
+        for row in all_scopes
+        if _scope_identity(row) in requested_identities
+        and _scope_identity(row) not in excluded_identities
+    ]
+    # 空の機械runtimeを成功扱いしない。要求scope自体が宣言されていない場合は
+    # 呼出し元のrouting誤りとして拒否し、宣言済みscopeが欠けている場合は下で
+    # required_scope_missingとして未完了を返す。
+    if not required_rows and not started_requested:
+        raise InvalidInput(
+            "機械検証scopeがないworkflowではworkflow_runtimeをdispatchしません"
+        )
     present_identities = {_scope_identity(row) for row in scopes}
     missing_required = [
         {
@@ -1063,6 +1225,44 @@ def _build(input_value: dict[str, Any], metadata: dict[str, Any]) -> dict[str, A
         for row in required_rows
         if _scope_identity(row) not in present_identities
     ]
+    context_skills = {"context-signal-audit", "context-rule-synthesis"}
+    context_state_available = context_workflow_state_root is not None or any(
+        isinstance(scope.get("normalized_input"), dict)
+        and isinstance(scope["normalized_input"].get("context_workflow_state"), dict)
+        for scope in all_scopes
+        if scope.get("skill") in context_skills
+    )
+    context_state_is_the_only_start_source = bool(required_rows) and all(
+        row["skill"] in context_skills for row in required_rows
+    )
+    start_scope_issues: list[dict[str, Any]] = []
+    if not started_requested and not (
+        context_state_available and context_state_is_the_only_start_source
+    ):
+        start_scope_issues.append(
+            {
+                "issue_type": "start_scope_set_undeclared",
+                "blocking": True,
+                "resume": "実行前に確定した独立の要求scope集合を既存依頼・計画またはstarted_requested_scopesから復元して再実行する",
+            }
+        )
+    else:
+        start_scope_issues = _scope_transition_issues(
+            started_requested,
+            requested,
+            context_state_available=context_state_available,
+        )
+        for issue in start_scope_issues:
+            if issue["issue_type"] != "started_scope_removed":
+                continue
+            missing = {
+                "skill": issue["skill"],
+                "target": issue["target"],
+                "execution_range": issue["execution_range"],
+            }
+            if missing not in missing_required:
+                missing_required.append(missing)
+    missing_required.sort(key=lambda row: canonical_json_text(row))
     unrequested = [
         {
             "skill": row["skill"],
@@ -1135,7 +1335,10 @@ def _build(input_value: dict[str, Any], metadata: dict[str, Any]) -> dict[str, A
         )
     context_completion_issues, context_workflow_completions = (
         _verify_context_synthesis_workflow_state(
-            scopes,
+            # Context A/Bの独立開始要求は、最終machine要求から外れたscope行にも
+            # workflow-state参照が残る場合がある。開始要求の照合元を失わないよう、
+            # 完了検査には最終machine集合ではなく入力scope全体を渡す。
+            all_scopes,
             workflow_ref,
             unverified_scopes,
             requested_scopes=requested,
@@ -1220,6 +1423,7 @@ def _build(input_value: dict[str, Any], metadata: dict[str, Any]) -> dict[str, A
         for scope in unverified_scopes
     ]
     issues.extend(context_completion_issues)
+    issues.extend(start_scope_issues)
     if missing_units:
         issues.append(
             {
@@ -1322,7 +1526,8 @@ def _build(input_value: dict[str, Any], metadata: dict[str, Any]) -> dict[str, A
                     "execution_range": row["execution_range"],
                 }
                 for row in all_scopes
-                if row["skill"] not in MACHINE_VALIDATED_SKILLS
+                if _scope_identity(row) not in requested_identities
+                and _scope_identity(row) not in excluded_identities
             ],
             "unverified_scopes": unverified_scopes,
             "verified_owner_scopes": verified_owner_scopes,

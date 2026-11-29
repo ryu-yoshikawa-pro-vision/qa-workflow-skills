@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import re
@@ -981,6 +982,9 @@ class EpVerticalIntegrationTests(unittest.TestCase):
             "current_entities": entities,
             "unsupported_item_closures": [],
         }
+        workflow_input["started_requested_scopes"] = copy.deepcopy(
+            workflow_input["requested_scopes"]
+        )
         workflow = run_script(
             WORKFLOW_SCRIPT, {"metadata": workflow_metadata(), "input": workflow_input}
         )
@@ -2278,6 +2282,9 @@ class EpVerticalIntegrationTests(unittest.TestCase):
             "current_entities": entities,
             "unsupported_item_closures": [],
         }
+        workflow_input["started_requested_scopes"] = copy.deepcopy(
+            workflow_input["requested_scopes"]
+        )
         workflow = run_script(
             WORKFLOW_SCRIPT, {"metadata": workflow_metadata(), "input": workflow_input}
         )

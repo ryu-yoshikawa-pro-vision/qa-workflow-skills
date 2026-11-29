@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import sys
 import unittest
 from pathlib import Path
@@ -65,10 +66,12 @@ class OwnerVerifierGateTests(unittest.TestCase):
         request["input"].update(
             workflow_ref=WORKFLOW_REF,
             workflow_scopes=[unregistered_scope()],
+            requested_scopes=[],
             runtime_units=[],
             current_runtime_units=[],
             current_entities=[],
         )
+        request["input"].pop("started_requested_scopes", None)
         result = run(request)
         self.assertEqual(result["runtime_status"], "invalid_input", result)
         self.assertIn(
@@ -188,15 +191,19 @@ class OwnerVerifierGateTests(unittest.TestCase):
         for skill in unregistered:
             with self.subTest(skill=skill):
                 request = WorkflowRuntimeTests()._request()
-                request["input"].update(
-                    workflow_ref=WORKFLOW_REF,
-                    workflow_scopes=[unregistered_scope(skill)],
-                    runtime_units=[],
-                    current_runtime_units=[],
-                    current_entities=[],
-                )
+                request["input"]["workflow_ref"] = WORKFLOW_REF
+                request["input"]["workflow_scopes"].append(unregistered_scope(skill))
                 result = run(request)
-                self.assertEqual(result["runtime_status"], "invalid_input", result)
+                self.assertEqual(result["runtime_status"], "ok", result)
+                self.assertTrue(result["payload"]["can_complete"], result)
+                self.assertIn(
+                    skill,
+                    [row["skill"] for row in result["payload"]["semantic_scopes"]],
+                )
+                self.assertNotIn(
+                    skill,
+                    [row["skill"] for row in result["payload"]["unverified_scopes"]],
+                )
 
     # --- 工程要求集合（requested_scopes）と owner 検証の組合せ ---------------
     def _owner_request(self, scopes: list[dict], requested: list[dict]) -> dict:
@@ -215,6 +222,7 @@ class OwnerVerifierGateTests(unittest.TestCase):
             if any(row["skill"] == "test-condition-design" for row in scopes)
             else [],
         )
+        request["input"]["started_requested_scopes"] = copy.deepcopy(requested)
         return request
 
     @staticmethod
@@ -328,7 +336,6 @@ class OwnerVerifierGateTests(unittest.TestCase):
             ],
             [
                 self._required("test-reporting", ref),
-                self._required(UNREGISTERED_SKILL, "project-1"),
             ],
         )
         result = run(request)

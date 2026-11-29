@@ -228,8 +228,20 @@ def run_workflow(
         "current_entities": [],
         "unsupported_item_closures": [],
     }
-    if requested is not None:
+    if isinstance(requested, list):
         value["requested_scopes"] = requested
+        if requested:
+            value["started_requested_scopes"] = [
+                {
+                    "skill": row["skill"],
+                    "target": row["target"],
+                    "execution_range": row["execution_range"],
+                    "requirement": "required",
+                }
+                for row in requested
+                if isinstance(row, dict)
+                and all(key in row for key in ("skill", "target", "execution_range"))
+            ]
     value.update(input_extra or {})
     payload = {"metadata": copy.deepcopy(METADATA), "input": value}
     completed = subprocess.run(
@@ -580,10 +592,10 @@ class IntegrationScenarioTests(unittest.TestCase):
             "normalized_input": {},
             "current_structure_state": None,
         }
+        # DMは元依頼に含まれる意味判断scopeだが、機械検証要求には含めない。
         requested = [
             required(TA, self.arts[TA].ref),
             required(TM, self.arts[TM].ref),
-            required(UNREGISTERED, "dm-target"),
         ]
         result = run_workflow(requested, [self.scopes_for(TA)[0], tm_scope, dm_scope])
         self.assertFalse(result["payload"]["can_complete"], result)
@@ -936,8 +948,7 @@ class IntegrationScenarioTests(unittest.TestCase):
     # --- qa-workflow の入力契約（X） -----------------------------------------------
 
     def test_x1_undeclared_requested_scopes_never_complete(self) -> None:
-        # 期待結果: requested_scopes が無い・空・null のときは、全 scope が verified でも
-        #   can_complete=false、scope_set_declared=false、required_scopes_undeclared。
+        # 機械検証scopeがない入力はworkflow_runtimeへdispatchせず、InvalidInputとなる。
         scopes = self.scopes_for(RA, TA, TM)
         cases = (
             ("absent", None, None),
@@ -947,10 +958,7 @@ class IntegrationScenarioTests(unittest.TestCase):
         for label, requested, extra in cases:
             with self.subTest(case=label):
                 result = run_workflow(requested, scopes, input_extra=extra)
-                self.assertFalse(result["payload"]["can_complete"], result)
-                self.assertFalse(result["payload"]["scope_set_declared"], result)
-                self.assertIn("required_scopes_undeclared", issue_types(result))
-                self.assertEqual(sorted(verified_skills(result)), sorted([RA, TA, TM]))
+                self.assertEqual(result["runtime_status"], "invalid_input", result)
 
     def test_x2_approved_exclusion_requires_a_reference(self) -> None:
         # 実際の要求変更、理由、影響の記録が無ければ、旧approval_refだけで除外しない。
@@ -1040,8 +1048,8 @@ class IntegrationScenarioTests(unittest.TestCase):
         self.assertEqual(result["runtime_status"], "invalid_input", result)
         self.assertTrue(blocked(result))
 
-    def test_x4_unregistered_skill_stays_fail_closed(self) -> None:
-        # semantic-only scopeはgeneric owner verifierを必要とせず、意味評価対象として残す。
+    def test_x4_semantic_scope_does_not_require_generic_owner_verifier(self) -> None:
+        # 意味判断scopeを機械検証要求集合へ混ぜず、担当Skillの評価対象として残す。
         for skill in (UNREGISTERED, "test-evaluation"):
             with self.subTest(skill=skill):
                 dm_scope = {
@@ -1052,9 +1060,7 @@ class IntegrationScenarioTests(unittest.TestCase):
                     "normalized_input": {},
                     "current_structure_state": None,
                 }
-                requested = self.requested_for(RA, TA, TM) + [
-                    required(skill, "unregistered-target")
-                ]
+                requested = self.requested_for(RA, TA, TM)
                 result = run_workflow(
                     requested, self.scopes_for(RA, TA, TM) + [dm_scope]
                 )

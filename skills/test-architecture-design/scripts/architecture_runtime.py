@@ -128,6 +128,7 @@ SOURCE_KEYS = frozenset(
         "local_id",
     }
 )
+SOURCE_KEYS_V2 = SOURCE_KEYS | {"semantic_fingerprint"}
 COVERAGE_KEYS = frozenset(
     {"qa_requirement_ref", "coverage", "assignment_ids", "exclusion_reason"}
 )
@@ -243,7 +244,7 @@ EVIDENCE_KEYS_V2 = frozenset(
         "state",
     }
 )
-APPROVAL_TARGET_KEYS = frozenset(
+LEGACY_APPROVAL_TARGET_KEYS = frozenset(
     {
         "assignment_id",
         "target_ref",
@@ -264,6 +265,11 @@ APPROVAL_TARGET_KEYS = frozenset(
         "source_ids",
     }
 )
+APPROVAL_TARGET_KEYS = (LEGACY_APPROVAL_TARGET_KEYS - {"qa_requirement_ref"}) | {
+    "qa_requirement_identity",
+    "basis_sources",
+    "constraints",
+}
 
 SOURCE_ID = re.compile(r"^SRC-[0-9]{3,}$")
 ASSIGNMENT_ID = re.compile(r"^ARCH-[0-9]{3,}$")
@@ -466,11 +472,18 @@ def _body(packet: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in packet.items() if key != "content_fingerprint"}
 
 
-def _validate_sources(rows: list[Any]) -> dict[str, dict[str, Any]]:
+def _validate_sources(rows: list[Any], *, schema: str) -> dict[str, dict[str, Any]]:
     sources: dict[str, dict[str, Any]] = {}
     identities: set[tuple[str, str, str]] = set()
     for index, raw in enumerate(_list(rows, "sources", min_items=1)):
-        row = _exact(raw, SOURCE_KEYS, f"sources[{index}]")
+        allowed_keys = SOURCE_KEYS_V2 if schema == SCHEMA_V2 else SOURCE_KEYS
+        if (
+            not isinstance(raw, dict)
+            or not SOURCE_KEYS <= set(raw)
+            or set(raw) - allowed_keys
+        ):
+            _fail("field_invalid", f"sources[{index}] fields do not match schema")
+        row = raw
         source_id = _id(row["source_id"], "source_id", SOURCE_ID)
         if source_id in sources:
             _fail("duplicate_id", "source_id is duplicated")
@@ -491,6 +504,10 @@ def _validate_sources(rows: list[Any]) -> dict[str, dict[str, Any]]:
             ),
             "local_id": row["local_id"],
         }
+        if "semantic_fingerprint" in row:
+            source["semantic_fingerprint"] = _hex(
+                row["semantic_fingerprint"], "semantic_fingerprint"
+            )
         evidence = source["approval_evidence_ref"]
         if source["approval_state"] == "承認済み" and (
             evidence is None or _is_placeholder(evidence, APPROVAL_PLACEHOLDERS)
@@ -892,7 +909,7 @@ def validate_packet(value: Any) -> dict[str, Any]:
             "content_fingerprint_mismatch",
             "content_fingerprint does not match the packet body",
         )
-    sources = _validate_sources(packet["sources"])
+    sources = _validate_sources(packet["sources"], schema=schema)
     assignments = _validate_assignments(packet["assignments"], sources, schema=schema)
     _validate_coverage(packet["requirement_coverage"], sources, assignments)
     _validate_priorities(packet["level_priority"], assignments, schema=schema)
@@ -996,7 +1013,11 @@ def _current_refs(value: Any) -> list[dict[str, str]] | None:
     rows: list[dict[str, str]] = []
     identities: set[tuple[str, str, str]] = set()
     for raw in value:
-        if not isinstance(raw, dict) or set(raw) != CURRENT_REF_KEYS:
+        if (
+            not isinstance(raw, dict)
+            or not CURRENT_REF_KEYS <= set(raw)
+            or set(raw) - CURRENT_REF_KEYS - {"semantic_fingerprint"}
+        ):
             return None
         try:
             row = {
@@ -1006,6 +1027,10 @@ def _current_refs(value: Any) -> list[dict[str, str]] | None:
                 "revision": _revision(raw["revision"], "revision"),
                 "content_hash": _hex(raw["content_hash"], "content_hash"),
             }
+            if "semantic_fingerprint" in raw:
+                row["semantic_fingerprint"] = _hex(
+                    raw["semantic_fingerprint"], "semantic_fingerprint"
+                )
         except ContractError:
             return None
         identity = (row["owner"], row["scope"], row["artifact_ref"])
@@ -1045,6 +1070,15 @@ def impact(request: dict[str, Any]) -> dict[str, Any]:
             )
             if found is None:
                 state = "unknown"
+            elif (
+                "semantic_fingerprint" in source and "semantic_fingerprint" not in found
+            ):
+                state = "unknown"
+            elif (
+                "semantic_fingerprint" in source
+                and found["semantic_fingerprint"] != source["semantic_fingerprint"]
+            ):
+                state = "stale"
             elif _source_key(found) != _source_key(source):
                 state = "stale"
             else:
@@ -1060,15 +1094,25 @@ def impact(request: dict[str, Any]) -> dict[str, Any]:
             unconfirmed_sources.append(source_id)
     changed = set(stale) | set(unknown)
     unconfirmed_set = set(unconfirmed_sources)
+    constraint_sources: dict[str, set[str]] = {}
+    for constraint in artifact["constraints"]:
+        threshold_source_id = constraint["threshold_source_id"]
+        if threshold_source_id is None:
+            continue
+        for assignment_id in constraint["assignment_ids"]:
+            constraint_sources.setdefault(assignment_id, set()).add(threshold_source_id)
     impacted, unconfirmed, retained = [], [], []
     refs: set[tuple[str, str]] = set()
     for assignment in sorted(
         artifact["assignments"], key=lambda row: row["assignment_id"]
     ):
         aid = assignment["assignment_id"]
-        if changed & set(assignment["source_ids"]):
+        dependency_ids = set(assignment["source_ids"]) | constraint_sources.get(
+            aid, set()
+        )
+        if changed & dependency_ids:
             impacted.append(aid)
-        elif unconfirmed_set & set(assignment["source_ids"]):
+        elif unconfirmed_set & dependency_ids:
             unconfirmed.append(aid)
         else:
             retained.append(aid)
@@ -1133,8 +1177,84 @@ def _state_of(source_id: str, stale: list[str], unknown: list[str]) -> str:
     return "current"
 
 
-def _approval_target(row: dict[str, Any]) -> dict[str, Any]:
-    return {key: row[key] for key in sorted(APPROVAL_TARGET_KEYS)}
+def _approval_target(
+    row: dict[str, Any],
+    artifact: dict[str, Any],
+    current_sources: dict[tuple[str, str, str], dict[str, str]] | None,
+) -> dict[str, Any]:
+    """Project the decision and only its referenced semantic evidence.
+
+    Transport revisions and byte hashes are currentness data, not proof that a
+    decision changed. Source owners provide a stable semantic fingerprint for
+    the decision-relevant content. Without it, the old approval cannot be
+    revalidated safely.
+    """
+    artifact_ref, local_id, _revision = _parse_qa_ref(
+        row["qa_requirement_ref"], "qa_requirement_ref"
+    )
+    source_rows = {source["source_id"]: source for source in artifact["sources"]}
+    related_constraints = sorted(
+        (
+            constraint
+            for constraint in artifact["constraints"]
+            if row["assignment_id"] in constraint["assignment_ids"]
+        ),
+        key=lambda constraint: constraint["constraint_id"],
+    )
+    source_ids = set(row["source_ids"])
+    source_ids.update(
+        constraint["threshold_source_id"]
+        for constraint in related_constraints
+        if constraint["threshold_source_id"] is not None
+    )
+    basis_sources = []
+    for source_id in sorted(source_ids):
+        source = source_rows[source_id]
+        identity = (source["owner"], source["scope"], source["artifact_ref"])
+        current = (current_sources or {}).get(identity)
+        if current is None:
+            _fail(
+                "approval_basis_unverifiable",
+                f"current source ref {source_id} is unavailable",
+            )
+        if _source_key(current) != _source_key(source):
+            _fail(
+                "approval_basis_unverifiable",
+                f"current source ref {source_id} does not match the packet revision",
+            )
+        packet_fingerprint = source.get("semantic_fingerprint")
+        current_fingerprint = current.get("semantic_fingerprint")
+        if packet_fingerprint is None or current_fingerprint is None:
+            _fail(
+                "approval_basis_unverifiable",
+                f"source {source_id} has no owner-generated semantic fingerprint",
+            )
+        if packet_fingerprint != current_fingerprint:
+            _fail(
+                "source_semantic_stale",
+                f"current source {source_id} meaning differs from the packet basis",
+            )
+        basis_sources.append(
+            {
+                "source_id": source_id,
+                "role": source["role"],
+                "owner": source["owner"],
+                "scope": source["scope"],
+                "artifact_ref": source["artifact_ref"],
+                "semantic_fingerprint": current_fingerprint,
+            }
+        )
+    assignment_target = {
+        key: row[key]
+        for key in sorted(LEGACY_APPROVAL_TARGET_KEYS - {"qa_requirement_ref"})
+    }
+    assignment_target["qa_requirement_identity"] = {
+        "artifact_ref": artifact_ref,
+        "local_id": local_id,
+    }
+    assignment_target["basis_sources"] = basis_sources
+    assignment_target["constraints"] = related_constraints
+    return assignment_target
 
 
 def _evidence_by_id(value: Any, *, schema: str) -> dict[str, list[dict[str, Any]]]:
@@ -1185,11 +1305,14 @@ def _evidence_by_id(value: Any, *, schema: str) -> dict[str, list[dict[str, Any]
                 assignment_id = _id(
                     target["assignment_id"], "approved assignment_id", ASSIGNMENT_ID
                 )
-                approved_target = _exact(
-                    target["approved_target"],
-                    APPROVAL_TARGET_KEYS,
-                    "approved_target",
-                )
+                approved_target_raw = target["approved_target"]
+                if not isinstance(approved_target_raw, dict) or frozenset(
+                    approved_target_raw
+                ) not in {LEGACY_APPROVAL_TARGET_KEYS, frozenset(APPROVAL_TARGET_KEYS)}:
+                    _fail(
+                        "approval_target_invalid", "approved target fields are invalid"
+                    )
+                approved_target = approved_target_raw
                 if approved_target["assignment_id"] != assignment_id:
                     _fail(
                         "approval_assignment_mismatch",
@@ -1214,7 +1337,9 @@ def _evidence_by_id(value: Any, *, schema: str) -> dict[str, list[dict[str, Any]
 
 def completion_check(request: dict[str, Any]) -> dict[str, Any]:
     _request_keys(
-        request, {"operation", "artifact"}, {"expected_revision", "approval_evidence"}
+        request,
+        {"operation", "artifact"},
+        {"expected_revision", "approval_evidence", "current_source_refs"},
     )
     artifact = validate_packet(request["artifact"])
     expected_revision = request.get("expected_revision")
@@ -1223,11 +1348,36 @@ def completion_check(request: dict[str, Any]) -> dict[str, Any]:
     evidence = _evidence_by_id(
         request.get("approval_evidence", []), schema=artifact["schema"]
     )
+    current_rows = (
+        _current_refs(request["current_source_refs"])
+        if "current_source_refs" in request
+        else None
+    )
+    current_sources = (
+        {
+            (source["owner"], source["scope"], source["artifact_ref"]): source
+            for source in current_rows
+        }
+        if current_rows is not None
+        else None
+    )
     sources = {row["source_id"]: row for row in artifact["sources"]}
     reasons: list[dict[str, Any]] = []
 
     def add(code: str, message: str, subject: str | None = None) -> None:
         reasons.append(_issue(code, message, subject))
+
+    if artifact["schema"] == SCHEMA_V2:
+        source_impact = impact(
+            {
+                "operation": "impact",
+                "artifact": artifact,
+                "current_source_refs": request.get("current_source_refs"),
+            }
+        )
+        if source_impact["status"] != "current":
+            for issue in source_impact["issues"]:
+                add(issue["code"], issue["message"])
 
     for row in artifact["open_items"]:
         if row["state"] in ("未解決", "blocked"):
@@ -1255,6 +1405,12 @@ def completion_check(request: dict[str, Any]) -> dict[str, Any]:
             add(
                 "constraint_not_ready",
                 "a non-functional constraint lacks readiness or threshold",
+                row["constraint_id"],
+            )
+        elif sources[row["threshold_source_id"]]["acquisition"] != "取得済":
+            add(
+                "constraint_source_not_acquired",
+                "a non-functional threshold source is not acquired",
                 row["constraint_id"],
             )
 
@@ -1320,6 +1476,7 @@ def completion_check(request: dict[str, Any]) -> dict[str, Any]:
             expected_revision,
             add,
             schema=artifact["schema"],
+            current_sources=current_sources,
         )
         if len(reasons) == before:
             approved.append(aid)
@@ -1413,6 +1570,7 @@ def _check_approval(
     add: Any,
     *,
     schema: str,
+    current_sources: dict[tuple[str, str, str], dict[str, str]] | None,
 ) -> None:
     aid = row["assignment_id"]
     approval_id = row["approval_id"]
@@ -1454,12 +1612,36 @@ def _check_approval(
                 "approval was given for another saved revision",
                 aid,
             )
-    elif item["approved_assignments"].get(aid) != _approval_target(row):
-        add(
-            "approval_target_changed",
-            "approval does not match the current assignment meaning",
-            aid,
-        )
+    else:
+        approved_target = item["approved_assignments"].get(aid)
+        if approved_target is None:
+            add(
+                "approval_assignment_mismatch",
+                "approval does not contain this assignment target",
+                aid,
+            )
+        elif frozenset(approved_target) == LEGACY_APPROVAL_TARGET_KEYS:
+            add(
+                "approval_basis_unverifiable",
+                "legacy v2 evidence does not bind source meaning or related constraints",
+                aid,
+            )
+        else:
+            try:
+                current_target = _approval_target(row, artifact, current_sources)
+            except ContractError as exc:
+                add(
+                    exc.code,
+                    "approval decision basis cannot be verified",
+                    aid,
+                )
+            else:
+                if approved_target != current_target:
+                    add(
+                        "approval_target_changed",
+                        "approval does not match the current assignment meaning, evidence or constraints",
+                        aid,
+                    )
     if aid not in item["assignment_ids"]:
         add(
             "approval_assignment_mismatch",

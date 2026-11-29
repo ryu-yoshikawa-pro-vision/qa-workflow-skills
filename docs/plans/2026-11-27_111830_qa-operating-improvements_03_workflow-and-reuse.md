@@ -78,3 +78,13 @@ Aの中立観察・不変batch・訂正、Bの独立根拠、反例、候補の�
 通常workflowの要求集合と完了判定、成果物中心の再利用・currentness、再開時の未反映owner routingを維持し、SQLite履歴・汎用claim/reservationを通常state経路から除いた。A/B横断分析の必要時起動、補助/必須scope、context signal/candidateの正式Authorityへの自動昇格禁止とowner handoffをSkill・runtime・fixture・文書へ反映した。
 
 `tests/skills/runtime/test_runtime_portability.py` 3件、`test_context_runtime_transport.py` 5件PASS。deterministic runner testsは12件PASS。deterministic評価asset suiteは672/673件PASS、1件はloopback bind拒否のため未検証。workflow efficiency comparator testは38件PASS。実Agentの中断再開2試行は保存後fresh sessionで完了し、runtime/JudgeはPASSしたが、一方はMachine evidence補完のため再生成し、他方は無変更再利用した。最終Skill改訂後のCodex rerunは0件の有効試行となり、横断workflow受入は未完了。
+
+## 独立レビュー指摘への対応（2026-11-30）
+
+P1-01では、A/Bの明示無効、非保存、明示scope、通常参照、再利用価値のある単一source観察、必要な複数source分析、既存Knowledge再利用、補助失敗、必須失敗をSkill・reference・利用者向け契約・routing fixtureへ同期した。A後のB自動起動や専用controllerは追加していない。
+
+P1-03では、通常機械workflowの独立開始要求・具体化mappingと、Context A/Bの保存済み開始要求・実batch/run readbackを分けて照合する。独立reviewで、最終要求から外れたContext rowのstate参照だけで他のscopeの完了を許す経路が判明した。Runtimeは最終要求で絞る前の全scopeからContext完了を照合し、frozen resumeはrootまたはnested state参照がある場合にContext stateを再読込する。開始集合がContext stateだけにあるcontext-only入力も再検証する。
+
+P2-03では、新しいv2入力の機械/意味区別をSkill名ではなく要求scope identityに基づけた。同じSkillの機械JSON scopeは既存owner/runtime verifierで検証し、要求集合外の直接相談・意味scopeは`semantic_scopes`として担当Skillの完了条件に委ねる。保存済みresumeも同じ境界を用い、意味scopeのためにowner検証recordを要求しない。未知の必須機械ownerは未検証のまま完了させない。旧v2・v1の読取契約は分岐して維持する。
+
+2026-11-30の対象回帰は`test_qa_process_routing_contract.py`等3 routing modules 21件、`test_workflow_runtime.py` 32件、`test_integration_required_scopes.py` 24件、`test_context_workflow_state.py` 25件、`test_context_runtime_transport.py`のContext-only再開1件およびA/B未要求row同時処理1件、`test_downstream_state.py` 23件、意味scope/owner resumeの4件がPASS。Context stateの未登録/不在・未完了を完了へ読み替えず、旧記録の無変更readを確認した。関連テスト全体と変更後HEADのCIはPlan 05に記録する。

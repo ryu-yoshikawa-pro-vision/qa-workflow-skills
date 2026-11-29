@@ -101,3 +101,9 @@ question-analysisは回答の意味・反映先・再開先を判断し、他own
 通常保存をMarkdown/JSONへ戻し、質問・回答を担当ownerへ反映する経路、回答フォームのQ ID・定義照合、保存/内容承認/正式権限の分離、結果不明後の局所再開を同期した。SQLite専用store、通常保存のoperation claim・reservation・専用承認依存と不要な旧テストを削除した。通常回答だけで仕様決定・外部操作認可が成立したとは扱わない。
 
 フォーム検証はPython 15件・Node 1件PASS。既定questionnaireの`--validate-only`も成功。質問ID、owner verifier、workflow resumeを含むruntime suiteは1,415/1,416件PASSで、唯一の失敗はloopback bind禁止による別runner test。全フォーム復元・全横断ATの再開受入を独立したCodex評価で再確認する工程は、最終trigger rerunが実行無効となったため未完了。
+
+## 独立レビュー指摘への対応（2026-11-30）
+
+P1-04では機能台帳の更新前比較と保存後readback/currentnessを分離し、別sessionのcandidate handoffが現行JSONだけで成立する経路を確認した。過去snapshot比較は更新前に限り、過去版がなく過去の更新過程を証明できない場合はその保証を分ける。P1-05では今回のevent change IDを上流handoffから下流2 Skillへ渡し、保存済み全履歴と今回の集計母集団を区別した。不一致検証、未分類変更、影響機能、source refsとsnapshot identityの照合は維持した。P2-02では保存ref、snapshot内部identity、project/source revision、hash、handoffの対応が一致しない場合の保存・正式採用を拒否する。
+
+更新後の`test_feature_registry.py` 40件、`test_cross_owner_feature_to_candidates.py` 10件、`test_test_item_condition_analysis.py` 45件はPASS。統合fixtureは更新後のJSONからITEM/COND候補へ引き継ぎ、過去DIFを保持しながらcurrent change populationを一致させる。過去すべてのsnapshotが利用可能であるとの保証は追加していない。

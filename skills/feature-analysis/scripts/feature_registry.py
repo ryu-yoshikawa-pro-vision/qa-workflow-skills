@@ -6,6 +6,7 @@ artifacts, and never claims that all product functions have been discovered.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -226,6 +227,56 @@ def _changes(
         elif did not in superseded:
             issues.append(f"change_unclassified:{did}")
     seen: dict[tuple[str, str, str, str], str] = {}
+    superseders: dict[str, str] = {}
+    supersession_edges: dict[str, list[str]] = {}
+    for did, row in changes.items():
+        parents = _superseded_ids(row)
+        if not parents:
+            continue
+        supersession_edges[did] = parents
+        if row.get("classification") not in {"impact", "no_impact", "out_of_scope"}:
+            raise ContractError(f"change_supersession_classification_invalid:{did}")
+        _text(row.get("approval_ref"), f"{did}_approval_ref")
+        _text(row.get("approval_revision"), f"{did}_approval_revision")
+        _text(row.get("reason"), f"{did}_change_reason")
+        for parent in parents:
+            prior = changes.get(parent)
+            if prior is None:
+                raise ContractError(
+                    f"change_supersession_target_missing:{did}:{parent}"
+                )
+            if parent in superseders:
+                raise ContractError(f"change_supersession_target_reused:{parent}")
+            if any(
+                row.get(field) != prior.get(field)
+                for field in (
+                    "source_id",
+                    "before_revision",
+                    "after_revision",
+                    "locator",
+                )
+            ):
+                raise ContractError(f"change_supersession_target_mismatch:{did}")
+            if row.get("evidence_ref") == prior.get("evidence_ref"):
+                raise ContractError(f"change_supersession_evidence_not_new:{did}")
+            superseders[parent] = did
+
+    visit_state: dict[str, int] = {}
+
+    def visit_supersession(did: str) -> None:
+        state = visit_state.get(did, 0)
+        if state == 1:
+            raise ContractError("change_supersession_cycle")
+        if state == 2:
+            return
+        visit_state[did] = 1
+        for parent in supersession_edges.get(did, []):
+            visit_supersession(parent)
+        visit_state[did] = 2
+
+    for did in supersession_edges:
+        visit_supersession(did)
+
     for did, row in changes.items():
         if did in superseded:
             continue
@@ -277,6 +328,18 @@ def _current_changes(
 ) -> dict[str, dict[str, Any]]:
     """Scope current QA impact to this event, preserving append-only history."""
     superseded = {parent for row in changes.values() for parent in _superseded_ids(row)}
+    stored_ids = snapshot.get("event_change_ids")
+    if previous is None and snapshot["event"] != "initial":
+        if not isinstance(stored_ids, list):
+            raise ContractError("current_change_population_unavailable")
+        if (
+            stored_ids != sorted(set(stored_ids))
+            or any(not isinstance(did, str) for did in stored_ids)
+            or not set(stored_ids).issubset(changes)
+            or set(stored_ids).intersection(superseded)
+        ):
+            raise ContractError("current_change_population_invalid")
+        return {did: changes[did] for did in stored_ids}
     previous_ids = (
         set(_rows(previous.get("changes"), "previous_changes", "DIF"))
         if previous is not None
@@ -301,6 +364,8 @@ def _current_changes(
             "after_revision"
         ] == sources[row["source_id"]].get("revision"):
             current[did] = row
+    if stored_ids is not None and stored_ids != sorted(current):
+        raise ContractError("current_change_population_mismatch")
     return current
 
 
@@ -309,6 +374,8 @@ def _change_revisions(
     previous: dict | None,
     sources: dict,
     changes: dict,
+    *,
+    current_change_ids: set[str] | None = None,
 ) -> list[str]:
     """Check only newly observed differences against the current source revision.
 
@@ -324,6 +391,8 @@ def _change_revisions(
     primary = _primary_code_source_id(snapshot)
     for did, row in changes.items():
         if did in prior or _superseded_ids(row):
+            continue
+        if current_change_ids is not None and did not in current_change_ids:
             continue
         source = sources[row["source_id"]]
         if source["status"] != "complete":
@@ -355,6 +424,7 @@ def _history(
     features: dict,
     *,
     idempotent: bool = False,
+    current_only: bool = False,
 ) -> None:
     events = _list(snapshot.get("history"), "history")
     event_ids: set[str] = set()
@@ -377,6 +447,15 @@ def _history(
             raise ContractError("split_requires_multiple_descendants")
         if event["kind"] == "merged" and (len(from_ids) < 2 or not to_ids):
             raise ContractError("merge_requires_multiple_ancestors")
+    if previous is None and current_only:
+        if snapshot.get("event") == "initial":
+            raise ContractError("current_only_initial_snapshot_invalid")
+        if snapshot.get("previous_artifact_revision") is None:
+            raise ContractError("saved_previous_artifact_revision_missing")
+        # The current file cannot prove how its past update was performed. Its
+        # event history is parsed above, while transition checks remain a
+        # pre-save responsibility when the actual previous file is available.
+        return
     if previous is None:
         if any(_superseded_ids(row) for row in snapshot["changes"]):
             raise ContractError("change_supersession_without_predecessor")
@@ -512,7 +591,9 @@ def _history(
                 raise ContractError(f"retirement_evidence_missing:{fid}")
 
 
-def _event_basis(snapshot: dict[str, Any], previous: dict | None) -> None:
+def _event_basis(
+    snapshot: dict[str, Any], previous: dict | None, *, current_only: bool = False
+) -> None:
     """Require actual event-bound revisions before calling a snapshot current."""
     event = snapshot["event"]
     basis = snapshot.get("event_basis")
@@ -556,12 +637,13 @@ def _event_basis(snapshot: dict[str, Any], previous: dict | None) -> None:
         if name.endswith("_sha") and not COMMIT.fullmatch(value):
             raise ContractError(f"event_basis_{name}_not_full_sha")
     if event == "analysis_update":
-        if previous is None:
+        if basis["source_revision"] != snapshot["source_revision"]:
+            raise ContractError("analysis_update_source_revision_changed")
+        if previous is None and not current_only:
             raise ContractError("analysis_update_requires_previous_snapshot")
-        if (
-            basis["source_revision"] != snapshot["source_revision"]
-            or previous.get("source_revision") != snapshot["source_revision"]
-        ):
+        if previous is None:
+            return
+        if previous.get("source_revision") != snapshot["source_revision"]:
             raise ContractError("analysis_update_source_revision_changed")
         old_sources = _rows(previous["sources"], "previous_sources", "SRC")
         new_sources = _rows(snapshot["sources"], "sources", "SRC")
@@ -572,21 +654,25 @@ def _event_basis(snapshot: dict[str, Any], previous: dict | None) -> None:
             raise ContractError("analysis_update_source_revisions_changed")
         return
     if event in {"pr_update", "rebase", "merge", "release"}:
-        if previous is None:
-            raise ContractError("event_previous_snapshot_required")
         head = basis.get(
             "head_sha", basis.get("merge_commit_sha", basis.get("commit_sha"))
         )
         if snapshot["source_revision"] != head:
             raise ContractError("event_source_revision_mismatch")
-        if event in {"pr_update", "rebase", "merge"}:
-            if previous.get("source_revision") != basis["previous_head_sha"]:
-                raise ContractError("event_previous_head_mismatch")
         code_sources = [row for row in snapshot["sources"] if row.get("kind") == "code"]
         if not code_sources or not any(
             row.get("revision") == head for row in code_sources
         ):
             raise ContractError("event_code_source_revision_mismatch")
+        if event == "rebase" and basis["base_sha"] == basis["previous_base_sha"]:
+            raise ContractError("rebase_base_unchanged")
+        if previous is None and not current_only:
+            raise ContractError("event_previous_snapshot_required")
+        if previous is None:
+            return
+        if event in {"pr_update", "rebase", "merge"}:
+            if previous.get("source_revision") != basis["previous_head_sha"]:
+                raise ContractError("event_previous_head_mismatch")
         primary_id = _primary_code_source_id(snapshot)
         if event in {"pr_update", "rebase", "merge"}:
             old_sources = _rows(previous["sources"], "previous_sources", "SRC")
@@ -595,8 +681,6 @@ def _event_basis(snapshot: dict[str, Any], previous: dict | None) -> None:
                 or old_sources[primary_id].get("revision") != basis["previous_head_sha"]
             ):
                 raise ContractError("event_primary_previous_source_mismatch")
-        if event == "rebase" and basis["base_sha"] == basis["previous_base_sha"]:
-            raise ContractError("rebase_base_unchanged")
     else:
         if basis["before_revision"] == basis["after_revision"]:
             raise ContractError("document_revision_unchanged")
@@ -607,8 +691,10 @@ def _event_basis(snapshot: dict[str, Any], previous: dict | None) -> None:
         ]
         if len(target) != 1 or target[0].get("revision") != basis["after_revision"]:
             raise ContractError("document_current_revision_mismatch")
-        if previous is None:
+        if previous is None and not current_only:
             raise ContractError("document_previous_snapshot_required")
+        if previous is None:
+            return
         old = [
             row
             for row in previous.get("sources", [])
@@ -618,7 +704,7 @@ def _event_basis(snapshot: dict[str, Any], previous: dict | None) -> None:
             raise ContractError("document_previous_revision_mismatch")
 
 
-def analyze(request: Any) -> dict[str, Any]:
+def analyze(request: Any, *, current_only: bool = False) -> dict[str, Any]:
     if not isinstance(request, dict) or set(request) != {
         "snapshot",
         "previous_snapshot",
@@ -643,7 +729,7 @@ def analyze(request: Any) -> dict[str, Any]:
         _text(snapshot.get(field), field)
     if snapshot.get("event") not in EVENTS:
         raise ContractError("event_invalid")
-    _event_basis(snapshot, previous)
+    _event_basis(snapshot, previous, current_only=current_only)
     if (
         _text(request["observed_head_revision"], "observed_head_revision")
         != snapshot["source_revision"]
@@ -661,12 +747,26 @@ def analyze(request: Any) -> dict[str, Any]:
     issues.extend(more)
     changes, more = _changes(snapshot, sources, features, previous)
     issues.extend(more)
-    issues.extend(_change_revisions(snapshot, previous, sources, changes))
-    _history(snapshot, previous, features, idempotent=idempotent)
+    current_changes = _current_changes(snapshot, previous, changes, sources)
+    issues.extend(
+        _change_revisions(
+            snapshot,
+            previous,
+            sources,
+            changes,
+            current_change_ids=set(current_changes) if current_only else None,
+        )
+    )
+    _history(
+        snapshot,
+        previous,
+        features,
+        idempotent=idempotent,
+        current_only=current_only,
+    )
     unknown = _refs(snapshot.get("unknown_areas"), "unknown_areas")
     if unknown:
         issues.append("unknown_areas_present")
-    current_changes = _current_changes(snapshot, previous, changes, sources)
     classified = sorted(
         did
         for did, row in current_changes.items()
@@ -727,6 +827,7 @@ def analyze(request: Any) -> dict[str, Any]:
             "artifact_ref": snapshot["artifact_ref"],
             "artifact_revision": snapshot["artifact_revision"],
             "source_revision": snapshot["source_revision"],
+            "current_change_ids": sorted(current_changes),
             "feature_ids": sorted(features),
             "feature_refs": [
                 {
@@ -1010,8 +1111,6 @@ def _verify_git_evidence(
 def _artifact_path(root: str | Path, artifact_ref: str) -> Path:
     if not isinstance(artifact_ref, str) or not artifact_ref.strip():
         raise ContractError("artifact_ref_invalid")
-    if unicodedata.normalize("NFC", artifact_ref) != artifact_ref:
-        raise ContractError("artifact_ref_not_nfc")
     relative = PurePosixPath(artifact_ref)
     if (
         relative.is_absolute()
@@ -1027,16 +1126,55 @@ def _artifact_path(root: str | Path, artifact_ref: str) -> Path:
         raise ContractError("artifact_root_unavailable") from exc
     if not base.is_dir():
         raise ContractError("artifact_root_invalid")
-    target = base.joinpath(*relative.parts)
     current = base
     for part in relative.parts:
-        current = current / part
+        wanted = unicodedata.normalize("NFC", part)
+        try:
+            children = list(current.iterdir()) if _path_exists(current) else []
+        except OSError as exc:
+            raise ContractError("artifact_ref_unreadable") from exc
+        matches = [
+            child.name
+            for child in children
+            if unicodedata.normalize("NFC", child.name) == wanted
+        ]
+        if len(matches) > 1:
+            raise ContractError("artifact_ref_normalization_ambiguous")
+        current = current / (matches[0] if matches else wanted)
         if current.is_symlink():
             raise ContractError("artifact_ref_symlink")
-    resolved = target.resolve(strict=False)
+    resolved = current.resolve(strict=False)
     if not resolved.is_relative_to(base):
         raise ContractError("artifact_ref_outside_root")
     return resolved
+
+
+def _same_artifact_ref(left: Any, right: Any) -> bool:
+    return (
+        isinstance(left, str)
+        and isinstance(right, str)
+        and bool(left.strip())
+        and bool(right.strip())
+        and unicodedata.normalize("NFC", left) == unicodedata.normalize("NFC", right)
+    )
+
+
+def _artifact_ref_for_path(root: str | Path, path: Path) -> str:
+    try:
+        base = Path(root).expanduser().resolve(strict=True)
+        return path.resolve(strict=False).relative_to(base).as_posix()
+    except (OSError, ValueError, TypeError) as exc:
+        raise ContractError("artifact_ref_outside_root") from exc
+
+
+def _path_exists(path: Path) -> bool:
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ContractError("artifact_path_unavailable") from exc
 
 
 def _canonical_snapshot(snapshot: dict[str, Any]) -> str:
@@ -1065,20 +1203,59 @@ def persist_snapshot(
 ) -> dict[str, Any]:
     """Validate and save the feature inventory as its ordinary JSON source of truth."""
     try:
-        report = handle(request)
+        if not isinstance(request, dict) or not isinstance(
+            request.get("snapshot"), dict
+        ):
+            raise ContractError("snapshot_invalid")
+        work_request = copy.deepcopy(request)
+        snapshot = work_request["snapshot"]
+        target = _artifact_path(root, artifact_ref)
+        if not _same_artifact_ref(artifact_ref, snapshot.get("artifact_ref")):
+            raise ContractError("artifact_identity_mismatch")
+        target_exists = _path_exists(target)
+        physical_ref = _artifact_ref_for_path(root, target)
+        if not _same_artifact_ref(artifact_ref, physical_ref):
+            raise ContractError("artifact_identity_mismatch")
+        if target_exists:
+            if not _same_artifact_ref(snapshot.get("artifact_ref"), physical_ref):
+                raise ContractError("artifact_identity_mismatch")
+            previous = work_request.get("previous_snapshot")
+            if isinstance(previous, dict) and "event_change_ids" in snapshot:
+                if snapshot["event_change_ids"] != previous.get("event_change_ids"):
+                    raise ContractError("current_change_population_mismatch")
+                # This field is derived from the validated event. A copied
+                # previous snapshot carries the prior event's population.
+                snapshot.pop("event_change_ids")
+        else:
+            # A new path is created in NFC form. Existing paths retain their
+            # actual spelling and are never renamed as a side effect of update.
+            snapshot["artifact_ref"] = physical_ref
+        report = handle(work_request)
         if report["status"] not in {"complete", "incomplete"}:
             return report
-        snapshot = request["snapshot"]
-        target = _artifact_path(root, artifact_ref)
-        if target.exists():
+        if target_exists:
             current, _ = _read_snapshot(target)
-            previous = request.get("previous_snapshot")
+            previous = work_request.get("previous_snapshot")
             if previous is None or current != previous:
                 raise ContractError("previous_snapshot_not_current")
-        elif request.get("previous_snapshot") is not None:
+            if not _same_artifact_ref(artifact_ref, current.get("artifact_ref")):
+                raise ContractError("artifact_identity_mismatch")
+        elif work_request.get("previous_snapshot") is not None:
             raise ContractError("previous_snapshot_missing")
 
-        _verify_git_evidence(request, report, git_inventory_requests)
+        current_ids = report.get("handoff", {}).get("current_change_ids")
+        if not isinstance(current_ids, list):
+            raise ContractError("current_change_population_unavailable")
+        if (
+            "event_change_ids" in snapshot
+            and snapshot["event_change_ids"] != current_ids
+        ):
+            raise ContractError("current_change_population_mismatch")
+        snapshot["event_change_ids"] = current_ids
+        report = handle(work_request)
+        if report["status"] not in {"complete", "incomplete"}:
+            return report
+        _verify_git_evidence(work_request, report, git_inventory_requests)
         target.parent.mkdir(parents=True, exist_ok=True)
         content = _canonical_snapshot(snapshot)
         temporary: str | None = None
@@ -1106,9 +1283,24 @@ def persist_snapshot(
         saved, digest = _read_snapshot(target)
         if saved != snapshot:
             raise ContractError("saved_snapshot_readback_mismatch")
+        current_report = analyze(
+            {
+                "snapshot": saved,
+                "previous_snapshot": None,
+                "observed_head_revision": saved["source_revision"],
+            },
+            current_only=saved.get("event") != "initial",
+        )
+        if current_report["status"] not in {"complete", "incomplete"}:
+            raise ContractError("saved_snapshot_current_validation_failed")
+        if (
+            current_report["handoff"]["snapshot_sha256"]
+            != hashlib.sha256(content.encode("utf-8")).hexdigest()
+        ):
+            raise ContractError("saved_snapshot_analysis_mismatch")
         return {
             "status": "stored",
-            "artifact_ref": artifact_ref,
+            "artifact_ref": snapshot["artifact_ref"],
             "revision": snapshot["artifact_revision"],
             "sha256": digest,
             "analysis_status": report["status"],
@@ -1128,13 +1320,22 @@ def candidate_handoff(
     """Read the saved JSON inventory and build a source-bound downstream handoff."""
     try:
         target = _artifact_path(root, artifact_ref)
+        if not _path_exists(target):
+            raise ContractError("saved_snapshot_missing")
         snapshot, digest = _read_snapshot(target)
+        physical_ref = _artifact_ref_for_path(root, target)
+        if not _same_artifact_ref(artifact_ref, physical_ref) or not _same_artifact_ref(
+            snapshot.get("artifact_ref"), physical_ref
+        ):
+            raise ContractError("artifact_identity_mismatch")
         analysis = analyze(
             {
                 "snapshot": snapshot,
                 "previous_snapshot": previous_snapshot,
                 "observed_head_revision": observed_head_revision,
-            }
+            },
+            current_only=previous_snapshot is None
+            and snapshot.get("event") != "initial",
         )
         if analysis["status"] not in {"complete", "incomplete"}:
             return {
@@ -1144,13 +1345,19 @@ def candidate_handoff(
             }
         if analysis["handoff"]["snapshot_sha256"] != digest:
             raise ContractError("snapshot_not_canonical")
+        if (
+            analysis["handoff"]["artifact_ref"] != snapshot["artifact_ref"]
+            or analysis["handoff"]["artifact_revision"] != snapshot["artifact_revision"]
+            or analysis["handoff"]["source_revision"] != snapshot["source_revision"]
+        ):
+            raise ContractError("handoff_identity_mismatch")
         return {
             "status": analysis["status"],
             "feature_inventory": {"snapshot": snapshot, "analysis": analysis},
             "feature_ref": {
                 "owner": "feature-analysis",
                 "scope": snapshot["project_ref"],
-                "artifact_ref": artifact_ref,
+                "artifact_ref": snapshot["artifact_ref"],
                 "revision": snapshot["artifact_revision"],
                 "content_hash": digest,
             },

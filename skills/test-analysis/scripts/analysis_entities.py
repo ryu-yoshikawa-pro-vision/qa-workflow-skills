@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -25,8 +27,40 @@ from runtime_contract import (
 
 SKILL = "test-analysis"
 GENERATOR = "analysis_entities"
-GENERATOR_CONTRACT_VERSION = "analysis-entities-v1"
+GENERATOR_CONTRACT_VERSION = "analysis-entities-v2"
 SCRIPT_PATH = Path(__file__).resolve()
+
+
+def _semantic_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return " ".join(value.split())
+    if isinstance(value, list):
+        return [_semantic_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _semantic_value(item) for key, item in value.items()}
+    return value
+
+
+def _semantic_fingerprint(entities: list[dict[str, Any]]) -> str:
+    projection = [
+        {
+            "skill": entity["skill"],
+            "entity_type": entity["entity_type"],
+            "entity_ref": entity["entity_ref"],
+            "content": _semantic_value(entity["content"]),
+        }
+        for entity in sorted(
+            entities, key=lambda row: (row["entity_type"], row["entity_ref"])
+        )
+    ]
+    encoded = json.dumps(
+        projection,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _runtime_refs(input_value: dict) -> list[dict[str, Any]]:
@@ -745,6 +779,7 @@ def generate(input_value: dict, metadata: dict) -> dict:
         "payload": {
             "machine_entities": entities,
             "expected_entity_identities": identities,
+            "semantic_fingerprint": _semantic_fingerprint(entities),
         },
         "issues": [],
     }

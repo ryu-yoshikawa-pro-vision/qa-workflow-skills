@@ -818,6 +818,7 @@ def _verify_architecture(scope: dict[str, Any]) -> dict[str, Any]:
                 "artifact": artifact,
                 **({"expected_revision": legacy_revision} if is_v1 else {}),
                 "approval_evidence": approvals,
+                "current_source_refs": refs,
             },
         )
     )

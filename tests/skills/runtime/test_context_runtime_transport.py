@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import sys
@@ -632,6 +633,62 @@ class ContextRuntimeTransportTests(unittest.TestCase):
                 }
             )
             self.assertTrue(resumed["valid"], resumed)
+
+            # Context-only workflows use persisted context state as the independent
+            # start set and intentionally omit started_requested_scopes. Frozen
+            # resume must still read that state instead of trusting the old result.
+            self.assertNotIn("started_requested_scopes", value)
+            stale_input = copy.deepcopy(value)
+            missing_state_root = str(Path(root) / "missing-workflow-state")
+            stale_input["context_workflow_state_root"] = missing_state_root
+            for scope in stale_input["workflow_scopes"]:
+                scope["normalized_input"]["context_workflow_state"][
+                    "workflow_state_root"
+                ] = missing_state_root
+            stale_result = copy.deepcopy(result)
+            input_fp = downstream_state.input_fingerprint(
+                "qa-workflow",
+                metadata["runtime_unit_key"],
+                metadata["input_mode"],
+                stale_input,
+                metadata["authority_refs"],
+                metadata["reference_refs"],
+                metadata["selection_source"],
+            )
+            model_fp = downstream_state.model_fingerprint(metadata, input_fp)
+            upstream = downstream_state.upstream_entity_fingerprints(
+                downstream_state.validate_upstream_entities(metadata)
+            )
+            stale_result["input_fingerprint"] = input_fp
+            stale_result["model_fingerprint"] = model_fp
+            stale_result["upstream_entity_fingerprints"] = upstream
+            stale_result["generation_fingerprint"] = (
+                downstream_state.generation_fingerprint(
+                    generator="workflow_runtime",
+                    input_fp=input_fp,
+                    model_fp=model_fp,
+                    runtime_contract_version="runtime-v2",
+                    generator_contract_version=metadata["generator_contract_version"],
+                    runtime_impl_fp=stale_result["runtime_implementation_fingerprint"],
+                    generator_impl_fp=stale_result[
+                        "generator_implementation_fingerprint"
+                    ],
+                    upstream=upstream,
+                    static_data_versions=metadata["static_data_versions"],
+                )
+            )
+            stale_markdown = (
+                f"### Machine Runtime Input: {root_id}\n\n```json\n"
+                + json.dumps(
+                    {"metadata": metadata, "input": stale_input},
+                    ensure_ascii=False,
+                )
+                + f"\n```\n\n### Machine Runtime Result: {root_id}\n\n```json\n"
+                + json.dumps(stale_result, ensure_ascii=False)
+                + "\n```\n"
+            )
+            with self.assertRaises(downstream_state.InvalidInput):
+                downstream_state._validate_frozen_pair(stale_markdown, workflow_ref)
 
     def test_all_skill_runtime_contract_copies_are_synchronized(self) -> None:
         copies = sorted((ROOT / "skills").glob("*/scripts/runtime_contract.py"))

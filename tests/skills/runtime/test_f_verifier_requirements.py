@@ -407,6 +407,59 @@ class RequirementPacketScriptTests(unittest.TestCase):
         self.assertEqual(result["status"], "unknown")
         self.assertEqual(result["impacted_requirement_ids"], ["QAR-001"])
 
+    def test_owner_semantic_fingerprints_track_requirement_meaning_not_whitespace(
+        self,
+    ) -> None:
+        packet = base_packet()
+        request = {
+            "operation": "impact",
+            "artifact": packet,
+            "current_source_refs": current_refs(packet),
+        }
+        baseline = call(request)
+        fingerprints = {
+            row["requirement_id"]: row["semantic_fingerprint"]
+            for row in baseline["requirement_semantic_fingerprints"]
+        }
+
+        display_update = copy.deepcopy(packet)
+        statement = display_update["requirements"][0]["statement"]
+        display_update["requirements"][0]["statement"] = (
+            "  " + "  ".join(statement.split()) + "  "
+        )
+        display_result = call(
+            {
+                **request,
+                "artifact": display_update,
+                "current_source_refs": current_refs(display_update),
+            }
+        )
+        self.assertEqual(
+            fingerprints,
+            {
+                row["requirement_id"]: row["semantic_fingerprint"]
+                for row in display_result["requirement_semantic_fingerprints"]
+            },
+        )
+
+        meaning_update = copy.deepcopy(packet)
+        meaning_update["requirements"][0]["statement"] = (
+            "注文状態の変更を監査記録へ残す"
+        )
+        meaning_result = call(
+            {
+                **request,
+                "artifact": meaning_update,
+                "current_source_refs": current_refs(meaning_update),
+            }
+        )
+        changed = {
+            row["requirement_id"]: row["semantic_fingerprint"]
+            for row in meaning_result["requirement_semantic_fingerprints"]
+        }
+        self.assertNotEqual(fingerprints["QAR-001"], changed["QAR-001"])
+        self.assertEqual(fingerprints["QAR-002"], changed["QAR-002"])
+
     # ---- completion gating --------------------------------------------------
 
     def test_completion_fails_closed_without_current_sources(self) -> None:

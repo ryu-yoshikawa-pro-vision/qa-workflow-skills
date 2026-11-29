@@ -99,6 +99,18 @@ def wf(scopes: list, requested: list | None, **extra: Any) -> tuple[dict, dict]:
     }
     if requested is not None:
         value["requested_scopes"] = requested
+        if requested:
+            value["started_requested_scopes"] = [
+                {
+                    "skill": row["skill"],
+                    "target": row["target"],
+                    "execution_range": row["execution_range"],
+                    "requirement": "required",
+                }
+                for row in requested
+                if isinstance(row, dict)
+                and all(key in row for key in ("skill", "target", "execution_range"))
+            ]
     value.update(extra)
     result = cli(WF_SCRIPT, {"metadata": copy.deepcopy(META), "input": value})
     return value, result
@@ -426,6 +438,7 @@ class IndependentResumeNegatives(unittest.TestCase):
                 "requirement": "required",
             }
         )
+        sync_started_requests(value)
         result["payload"]["verified_owner_scopes"].append(
             {
                 "skill": TCD,
@@ -455,6 +468,7 @@ class IndependentResumeNegatives(unittest.TestCase):
                 "requirement": "required",
             }
         )
+        sync_started_requests(value)
         result["payload"]["verified_owner_scopes"].append(
             {
                 "skill": TCD,
@@ -611,14 +625,6 @@ class IndependentResumeNegatives(unittest.TestCase):
                 "current_structure_state": None,
             }
         )
-        requested.append(
-            {
-                "skill": UNREG,
-                "target": "DM-1",
-                "execution_range": "plan",
-                "requirement": "required",
-            }
-        )
         _, result = wf(scopes, requested)
         self.assertTrue(result["payload"]["can_complete"], result)
         self.assertNotIn(
@@ -706,6 +712,7 @@ class IndependentResumeNegatives(unittest.TestCase):
         meta = copy.deepcopy(meta)
         meta["generator_contract_version"] = "workflow-runtime-v1"
         value.pop("requested_scopes")
+        value.pop("started_requested_scopes", None)
         result["generator_contract_version"] = "workflow-runtime-v1"
         for key in (
             "scope_set_declared",
@@ -937,6 +944,21 @@ def sync_requested(value: dict, result: dict) -> None:
     """改ざんで入力の要求集合を変えた場合、保存 result の宣言も同じ集合に揃える（宣言検査を通す）。"""
     if "requested_scopes" in value:
         result["payload"]["requested_scopes"] = copy.deepcopy(value["requested_scopes"])
+
+
+def sync_started_requests(value: dict) -> None:
+    """追加scopeを開始時要求にも含め、各負例を要求集合以外の構造検査へ到達させる。"""
+    if "started_requested_scopes" in value:
+        value["started_requested_scopes"] = [
+            {
+                "skill": row["skill"],
+                "target": row["target"],
+                "execution_range": row["execution_range"],
+                "requirement": "required",
+            }
+            for row in value["requested_scopes"]
+            if row["requirement"] == "required"
+        ]
 
 
 def resume_with_binding(binding_source: str, presented: str) -> dict:

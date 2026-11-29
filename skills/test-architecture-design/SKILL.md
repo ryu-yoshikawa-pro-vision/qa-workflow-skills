@@ -27,7 +27,7 @@ description: QA要求・製品構成・重要品質特性に対し、テスト�
 
 `assets/output-template.md`の形式を使います。割当IDはartifact系列内で安定させ、ref・revision・scopeと合わせます。環境準備や保存先が未接続の状態を成功としません。
 
-人間向け設計だけなら通常Markdownを正本にします。既存機械処理・下流集計が必要な場合は`references/data-contract.md`の`test-architecture-v2` JSONを使い、既存v1 JSONは旧契約で読みます。v2は`scripts/architecture_runtime.py`の`validate`・`validate_readback`・`impact`・`completion_check`で検証します。完了には各QA要求と決定済みlevelの確定割当が必要で、未承認案だけでは完了しません。通常保存のためのprovider revisionや保存承認は要求しません。validatorは渡された承認証拠の対象・内容との束縛を検査しますが、承認者本人性や証拠の真正性は確立しません。
+人間向け設計だけなら通常Markdownを正本にします。既存機械処理・下流集計が必要な場合は`references/data-contract.md`の`test-architecture-v2` JSONを使い、既存v1 JSONは旧契約で読みます。v2は`scripts/architecture_runtime.py`の`validate`・`validate_readback`・`impact`・`completion_check`で検証します。完了には各QA要求と決定済みlevelの確定割当が必要で、未承認案だけでは完了しません。承認が必要な割当は、根拠sourceの意味指紋と関連制約を含む証拠を使います。通常保存のためのprovider revisionや保存承認は要求しません。validatorは渡された承認証拠の意味上の束縛を検査しますが、意味指紋の出所、承認者本人性、証拠の真正性は確立しません。
 
 ## 次の担当
 

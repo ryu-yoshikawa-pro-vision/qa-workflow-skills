@@ -156,6 +156,18 @@ def wf_run(requested: list[dict] | None, scopes: list[dict]) -> dict:
     }
     if requested is not None:
         value["requested_scopes"] = requested
+        if requested:
+            value["started_requested_scopes"] = [
+                {
+                    "skill": row["skill"],
+                    "target": row["target"],
+                    "execution_range": row["execution_range"],
+                    "requirement": "required",
+                }
+                for row in requested
+                if isinstance(row, dict)
+                and all(key in row for key in ("skill", "target", "execution_range"))
+            ]
     return run_cli(
         WORKFLOW_SCRIPT, {"metadata": copy.deepcopy(METADATA), "input": value}
     )
@@ -172,6 +184,18 @@ def wf_input(requested: list[dict] | None, scopes: list[dict]) -> dict:
     }
     if requested is not None:
         value["requested_scopes"] = requested
+        if requested:
+            value["started_requested_scopes"] = [
+                {
+                    "skill": row["skill"],
+                    "target": row["target"],
+                    "execution_range": row["execution_range"],
+                    "requirement": "required",
+                }
+                for row in requested
+                if isinstance(row, dict)
+                and all(key in row for key in ("skill", "target", "execution_range"))
+            ]
     return value
 
 

@@ -213,6 +213,47 @@ def storage_content_sha256(artifact: dict[str, Any]) -> str:
     return hashlib.sha256(canonical_bytes(artifact)).hexdigest()
 
 
+def _semantic_value(value: Any) -> Any:
+    """Normalize presentation whitespace while preserving QA meaning and order."""
+    if isinstance(value, str):
+        return " ".join(value.split())
+    if isinstance(value, list):
+        return [_semantic_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _semantic_value(item) for key, item in value.items()}
+    return value
+
+
+def _requirement_semantic_fingerprints(packet: dict[str, Any]) -> list[dict[str, str]]:
+    """Owner-generated per-requirement meaning fingerprints for downstream approval."""
+    open_items = {row["requirement_id"]: row for row in packet["open_items"]}
+    rows = []
+    for requirement in sorted(
+        packet["requirements"], key=lambda row: row["requirement_id"]
+    ):
+        semantic_requirement = {
+            key: value for key, value in requirement.items() if key != "source_revision"
+        }
+        projection = _semantic_value(
+            {
+                "scope": packet["scope"],
+                "target_period": packet["target_period"],
+                "purpose": packet["purpose"],
+                "requirement": semantic_requirement,
+                "open_item": open_items.get(requirement["requirement_id"]),
+            }
+        )
+        rows.append(
+            {
+                "requirement_id": requirement["requirement_id"],
+                "semantic_fingerprint": hashlib.sha256(
+                    canonical_bytes(projection)
+                ).hexdigest(),
+            }
+        )
+    return rows
+
+
 def _issue(code: str, message: str, *, blocking: bool = True) -> dict[str, Any]:
     return {"code": code, "message": message, "blocking": blocking}
 
@@ -808,6 +849,7 @@ def impact(request: dict[str, Any]) -> dict[str, Any]:
         unknown_source_refs=state["unknown_source_refs"],
         impacted_requirement_ids=state["impacted_requirement_ids"],
         unaffected_requirement_ids=state["unaffected_requirement_ids"],
+        requirement_semantic_fingerprints=_requirement_semantic_fingerprints(packet),
     )
 
 
@@ -897,6 +939,7 @@ def completion_check(request: dict[str, Any]) -> dict[str, Any]:
         revision=packet["revision"],
         approval_state=approval_state,
         source_currentness=state["status"],
+        requirement_semantic_fingerprints=_requirement_semantic_fingerprints(packet),
         **authenticity,
     )
 

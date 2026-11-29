@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import subprocess
@@ -243,6 +244,7 @@ class WorkflowRuntimeTests(unittest.TestCase):
             "input": {
                 "workflow_ref": "00000000-0000-4000-8000-000000000016",
                 "requested_scopes": [required_scope("test-condition-design")],
+                "started_requested_scopes": [required_scope("test-condition-design")],
                 "workflow_scopes": [
                     {
                         "skill": "test-condition-design",
@@ -546,6 +548,10 @@ class WorkflowRuntimeTests(unittest.TestCase):
                     required_scope("test-condition-design", "TCN-001"),
                     required_scope("test-condition-design", "TCN-002"),
                 ],
+                "started_requested_scopes": [
+                    required_scope("test-condition-design", "TCN-001"),
+                    required_scope("test-condition-design", "TCN-002"),
+                ],
                 "workflow_scopes": [
                     {
                         "skill": "test-condition-design",
@@ -755,6 +761,9 @@ class WorkflowRuntimeTests(unittest.TestCase):
             "input": {
                 "workflow_ref": "00000000-0000-4000-8000-000000000016",
                 "requested_scopes": [
+                    required_scope("test-condition-design", "TCN-001"),
+                ],
+                "started_requested_scopes": [
                     required_scope("test-condition-design", "TCN-001"),
                 ],
                 "workflow_scopes": [
@@ -1067,6 +1076,36 @@ class RequestedScopeContractTests(unittest.TestCase):
 
     def _set_requested(self, request: dict, rows: list[dict]) -> None:
         request["input"]["requested_scopes"] = rows
+        started = []
+        for row in rows:
+            initial = copy.deepcopy(row)
+            if initial.get("requirement") == "excluded_by_approval":
+                initial["requirement"] = "required"
+                for field in (
+                    "approval_ref",
+                    "scope_change_ref",
+                    "scope_change_reason",
+                    "impact_summary",
+                    "original_requirement",
+                    "scope_change_action",
+                ):
+                    initial.pop(field, None)
+            started.append(initial)
+        if started:
+            request["input"]["started_requested_scopes"] = started
+        else:
+            request["input"].pop("started_requested_scopes", None)
+
+    def _concretize(self, scope: dict, target: str) -> dict:
+        return {
+            **scope,
+            "target": target,
+            "original_target": scope["target"],
+            "scope_change_action": "concretized",
+            "scope_change_ref": "request-change://resolve-artifact-ref",
+            "scope_change_reason": "実行前に仮targetを使用可能な成果物refへ解決した。",
+            "impact_summary": "対象内容と実行範囲は維持され、保存済み正本を使う。",
+        }
 
     def test_all_requested_scopes_verified_completes(self) -> None:
         request = self._base()
@@ -1095,6 +1134,125 @@ class RequestedScopeContractTests(unittest.TestCase):
         )
         self.assertIn(
             "required_scope_missing",
+            {issue["issue_type"] for issue in result["issues"]},
+        )
+
+    def test_start_scope_missing_from_both_final_sets_is_detected(self) -> None:
+        request = self._base()
+        original = [
+            required_scope("test-condition-design"),
+            required_scope("test-management"),
+        ]
+        request["input"]["started_requested_scopes"] = original
+        request["input"]["requested_scopes"] = [original[0]]
+        # test-management is removed from both final requested_scopes and workflow_scopes.
+        result = run(request)
+        self.assertEqual(result["runtime_status"], "ok", result)
+        self.assertFalse(result["payload"]["can_complete"], result)
+        self.assertIn(
+            {"skill": "test-management", "target": None, "execution_range": None},
+            result["payload"]["missing_requested_scopes"],
+        )
+        self.assertIn(
+            "started_scope_removed",
+            {issue["issue_type"] for issue in result["issues"]},
+        )
+
+    def test_started_placeholder_target_maps_to_verified_artifact_ref(self) -> None:
+        request = self._base()
+        original = required_scope("test-condition-design")
+        concrete_target = "artifact:condition-design:orders-r1"
+        request["input"]["started_requested_scopes"] = [original]
+        request["input"]["requested_scopes"] = [
+            self._concretize(original, concrete_target)
+        ]
+        request["input"]["workflow_scopes"][0]["target"] = concrete_target
+
+        result = run(request)
+        self.assertEqual(result["runtime_status"], "ok", result)
+        self.assertTrue(result["payload"]["can_complete"], result)
+        self.assertEqual(result["payload"]["missing_requested_scopes"], [])
+
+    def test_concretization_requires_unique_start_mapping_and_evidence(self) -> None:
+        original = required_scope("test-condition-design")
+        for label, final_rows in (
+            (
+                "wrong_start_target",
+                [
+                    {
+                        **self._concretize(original, "artifact:condition:r1"),
+                        "original_target": "artifact:other:r1",
+                    }
+                ],
+            ),
+            (
+                "duplicate_mapping",
+                [
+                    self._concretize(original, "artifact:condition:r1"),
+                    self._concretize(original, "artifact:condition:r2"),
+                ],
+            ),
+            (
+                "missing_evidence",
+                [
+                    {
+                        key: value
+                        for key, value in self._concretize(
+                            original, "artifact:condition:r1"
+                        ).items()
+                        if key not in {"scope_change_ref", "impact_summary"}
+                    }
+                ],
+            ),
+        ):
+            with self.subTest(label=label):
+                request = self._base()
+                request["input"]["started_requested_scopes"] = [original]
+                request["input"]["requested_scopes"] = final_rows
+                result = run(request)
+                if result["runtime_status"] == "invalid_input":
+                    self.assertEqual(label, "missing_evidence")
+                    continue
+                self.assertFalse(result["payload"]["can_complete"], result)
+                if label == "duplicate_mapping":
+                    self.assertIn(
+                        "scope_target_mapping_invalid",
+                        {issue["issue_type"] for issue in result["issues"]},
+                    )
+
+    def test_start_scope_exclusion_requires_explicit_change_record(self) -> None:
+        request = self._base()
+        initial = [
+            required_scope("test-condition-design"),
+            required_scope("test-management"),
+        ]
+        request["input"]["started_requested_scopes"] = initial
+        request["input"]["requested_scopes"] = [
+            initial[0],
+            {
+                **initial[1],
+                "requirement": "excluded_by_approval",
+                "scope_change_ref": "request-change://exclude-management",
+                "scope_change_reason": "Requester narrowed this run.",
+                "impact_summary": "No management plan is required in this run.",
+            },
+        ]
+        result = run(request)
+        self.assertTrue(result["payload"]["can_complete"], result)
+        self.assertEqual(result["payload"]["missing_requested_scopes"], [])
+
+    def test_final_scope_change_without_record_is_not_accepted(self) -> None:
+        request = self._base()
+        original = required_scope("test-condition-design")
+        request["input"]["started_requested_scopes"] = [original]
+        request["input"]["requested_scopes"] = [
+            original,
+            required_scope("test-management"),
+        ]
+        result = run(request)
+        self.assertFalse(result["payload"]["can_complete"], result)
+        self.assertIn(
+            "scope_change_missing",
             {issue["issue_type"] for issue in result["issues"]},
         )
 
@@ -1218,14 +1376,21 @@ class RequestedScopeContractTests(unittest.TestCase):
             {issue["issue_type"] for issue in result["issues"]},
         )
 
+        missing_start = self._base()
+        missing_start["input"].pop("started_requested_scopes", None)
+        result_missing_start = run(missing_start)
+        self.assertFalse(
+            result_missing_start["payload"]["can_complete"], result_missing_start
+        )
+        self.assertIn(
+            "start_scope_set_undeclared",
+            {issue["issue_type"] for issue in result_missing_start["issues"]},
+        )
+
         empty = self._base()
         self._set_requested(empty, [])
         result_empty = run(empty)
-        self.assertFalse(result_empty["payload"]["can_complete"])
-        self.assertIn(
-            "required_scopes_undeclared",
-            {issue["issue_type"] for issue in result_empty["issues"]},
-        )
+        self.assertEqual(result_empty["runtime_status"], "invalid_input", result_empty)
 
         unknown = self._base()
         unknown["input"]["all_scopes_confirmed"] = True
@@ -1421,6 +1586,33 @@ class RequestedScopeContractTests(unittest.TestCase):
         self.assertEqual(
             [row["skill"] for row in result["payload"]["semantic_scopes"]],
             ["defect-management"],
+        )
+
+    def test_same_skill_can_be_semantic_without_owner_verification_request(
+        self,
+    ) -> None:
+        request = self._base()
+        request["input"]["workflow_scopes"].append(
+            {
+                "skill": "test-architecture-design",
+                "target": "review-1",
+                "execution_range": "相談",
+                "input_mode": "direct",
+                "normalized_input": {"question": "方式選択を相談する"},
+                "current_structure_state": None,
+            }
+        )
+        result = run(request)
+        self.assertEqual(result["runtime_status"], "ok", result)
+        self.assertTrue(result["payload"]["can_complete"], result)
+        self.assertEqual(result["payload"]["unverified_scopes"], [])
+        self.assertIn(
+            {
+                "skill": "test-architecture-design",
+                "target": "review-1",
+                "execution_range": "相談",
+            },
+            result["payload"]["semantic_scopes"],
         )
 
 

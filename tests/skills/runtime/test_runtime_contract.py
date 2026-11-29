@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import re
@@ -2438,6 +2439,9 @@ class EntityAndEvidenceTests(unittest.TestCase):
                 "unsupported_item_closures": [],
             },
         }
+        workflow_request["input"]["started_requested_scopes"] = copy.deepcopy(
+            workflow_request["input"]["requested_scopes"]
+        )
         workflow_result = run_workflow(workflow_request)
         self.assertEqual(workflow_result["result_status"], "ready", workflow_result)
         self.assertEqual(workflow_result["payload"]["missing_entities"], [])

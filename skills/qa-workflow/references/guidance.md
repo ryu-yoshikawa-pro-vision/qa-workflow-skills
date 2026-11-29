@@ -117,13 +117,13 @@ Project ContextのSection 12 / 13が案件の決定事項・仮定の正本owner
 
 ### 横断コンテキスト分析
 
-単一のsourceから後のworkflowでも参照する中立な観察事実を抽出する要求、範囲確定済みbatchの再利用、一次情報で確認した抽出漏れ・誤抽出の訂正は`context-signal-audit`へroutingします。1回のA実行は単一sourceに限定し、別sourceや候補を横断した法則判断はしません。
+単一sourceから得られる事実を後続workflowで再利用する必要があり、有効な既存batchやKnowledgeで足りない場合は`context-signal-audit`へ補助routingします。通常の資料参照、既存batchの再利用、既に確認済みの知識の参照では起動しません。明示要求・保存済みbatchの訂正にも対応します。1回のA実行は単一sourceに限定し、別sourceや候補を横断した法則判断はしません。
 
-複数workflowのsignal・既存候補・Authority・回答・調査・Knowledgeの横断検索と分析、新機能QA開始時の再利用、重大な反例・競合、下流設計や仕様根拠を確定する直前の未処理signal確認、明示的な法則分析要求は`context-rule-synthesis`へroutingします。通常のA実行ごとには起動しません。complete 0件batchだけでBを起動せず、必須または明示要求のB実行が変更0件でも`completed_zero_changes` runとreadbackで今回の分析を区別します。
+複数workflowのsignal・候補・Authority・回答・調査・Knowledgeを横断して法則、反例、差異条件を調べる必要があり、有効な既存Knowledge・合意・batchだけでは足りない場合は`context-rule-synthesis`へ補助routingします。通常の複数資料参照、一機能の仕様整理、新機能QA開始という理由だけでは起動しません。明示要求にも対応し、通常のA実行後に自動起動しません。complete 0件batchだけでBを起動せず、必須または明示要求のB実行が変更0件でも`completed_zero_changes` runとreadbackで今回の分析を区別します。
 
 候補は独立仮説として保存し、正式仕様・Product Risk・テスト期待結果にはしません。Authorityの有効性は`spec-analysis`、未解決の仕様質問は`question-analysis`、実対象の調査は既存の`exploratory-testing`や適切なinspection ownerへ戻します。過去回答はQ / UNKNOWN、scope、revision、承認状態と現行Authorityをownerで確認し、回答受領だけで候補を解決しません。Knowledge・Risk・Project Context・defectは各既存ownerのread/lookup、意味的重複確認、承認経路、保存/readbackを使います。
 
-モードは既存のrequested scope契約に従います。無効 / 未指定はA/Bを起動せず、補助モードの未設定・失敗は既存完了を維持し、必須モードは未設定・不完全・認可不足でも要求から除外せず該当範囲だけ未完了にします。単体実行も正式保存・readback・owner verifierの条件を満たす範囲だけ完了します。Aの各試行状態は既存`state.context_signal_attempts`、Bのrun refは`state.context_synthesis_run_refs`へ記録します。第4 storeや独自workflow engineは追加しません。
+利用者の明示無効は起動しません。非保存指定では新規の永続batch/candidate/run/Knowledgeを作らず、既存成果物の参照や許可された一時分析だけを行います。明示された対象・範囲・必須/補助指定を優先します。未指定時は再利用価値と横断分析の必要性に基づき補助起動し、通常の資料参照では起動しません。有効な既存成果物で足りる場合は再分析しません。補助分析の保存先不明・失敗は分析上の制約として報告し、独立QAを継続します。必須分析は根拠不足・保存不能・検証未達なら該当scopeだけ未完了にします。Aの各試行状態は既存`state.context_signal_attempts`、Bのrun refは`state.context_synthesis_run_refs`へ記録します。第4 storeや独自workflow engineは追加しません。
 
 #### context stateとreadback
 
@@ -450,13 +450,14 @@ handoff identityはorigin artifact/revisionとartifact-local handoff refの組�
 ## 要求集合と「省略」
 
 - `workflow state.requested_scopes`は、継続workflowで再開に必要な場合にだけ保存する元要求集合です。各要素は`skill / target / execution_range / requirement`を持ちます。`requirement`は`required`（必須）または`excluded_by_approval`（明示変更・owner判断により対象外）です。対象外行には`scope_change_ref`、`scope_change_reason`、`impact_summary`を付けます。開始時の要求集合は仮targetを含めて保持し、ref具体化で元要求を上書きしません。
-- `workflow_runtime.py`へ渡す`requested_scopes`は、今回の機械完了判定に必要なscope集合です。Context A/Bでは開始時要求から保存stateの対応をたどり、実artifact ref・execution range・owner検証で裏付けられた最終scopeへ具体化します。要求の追加・除外・縮小は実際の変更参照・理由・影響を記録し、元要求を削除せず、関連範囲だけ反映します。runtime入力の`workflow_scopes`と最終要求は具体化後のscope identityを使い、completion gateは必要な開始要求・A/B保存記録・owner/readback証拠・最終scopeを照合します。
+- `workflow_runtime.py`へ渡す`started_requested_scopes`はContext A/B以外の機械検証必須scopeについて実行前に確定した独立集合、`requested_scopes`は今回の最終機械検証集合です。開始集合は元依頼・既存計画・既存stateから固定し、最終結果から作り直しません。開始scopeを最終要求から落とす場合は対象・理由・影響を伴う変更記録を要求し、追加には`added`/`reinstated`を要求します。Context A/Bだけの要求では既存context stateの開始要求・実batch/run・readbackが独立照合元となるため、同じ要求を`started_requested_scopes`へ重複記録する必要はありません。Context A/Bの実artifact refへの具体化は既存state mappingとreadbackで照合します。最終runtimeの`workflow_scopes`と`requested_scopes`の双方からscopeが消えても、開始集合との照合で未達を検出します。通常の機械検証scopeで開始集合を取得できない場合は完了不可です。
+- Context A/B以外で仮targetを実artifact refへ解決する場合は、final `requested_scopes`に`scope_change_action: concretized`、開始時の`original_target`（nullを含む）、具体的な変更参照・理由・影響を記録します。開始scopeから最終scopeへのmappingは一対一で照合し、`workflow_scopes`の実refとowner検証を通過するまで完了にしません。resume inputの検証も同じmapping契約を使います。
 - 要求集合は`workflow_runtime.py`の完了判定に必須の入力です。未宣言・空の集合は完了できません。呼び出し側が「全工程確認済み」と自己申告しても、要求集合の代わりにはなりません。
 - 完了判定の対象は要求集合に含めたscopeだけです。QA計画だけ、報告だけ、欠陥だけ、既存成果物を使う途中開始は、要求集合を小さく宣言して表します。qa-workflowは他Skillを推論で追加しません。
 - `excluded_by_approval`行は変更参照・理由・影響がすべて具体的な場合に限りscopeを除外できます。`approval_ref`だけ、placeholder、欠落した説明では除外しません。qa-workflowはこれらの欄を実際の利用者によるscope変更、または適用される担当ownerの正式判断から記録します。runtimeは利用者本人性・組織認可を検証せず、認証済み決裁が必要なscopeでは担当ownerの実承認確認を別途満たす必要があります。必要情報が不足すると`scope_change_missing`または`scope_change_incomplete`、approval refだけの場合は`approval_unverifiable`となり、対象scopeは必須のまま残ります。
 - 状態値「省略」は、最終要求集合で有効な変更記録により除外したscope、または要求集合に含まれないSkillの行に使います。要求されたscopeが未実行・未完了・未検証のままなら「省略」にはできません。元要求は維持し、除外理由と影響を残します。
 - 完了したワークフローに「未開始」の行を残してはいけません（`WF-D004`）。
-- `workflow_runtime.py`の出力で、要求集合に含まれず`workflow_scopes`にあるscopeは`unrequested_scopes`として記録されます。必須扱いはしませんが、既存の未検証・未登録ルールには従い、未検証なら完了不可です。
+- `workflow_runtime.py`の出力で、機械検証要求集合に含まれず`workflow_scopes`にあるscopeは`semantic_scopes`として記録され、担当Skillの実成果物と完了条件で判断します。同じSkillでもscope identityごとに機械検証要否が異なり、generic owner verifier未登録という理由だけで意味判断scopeの完了を妨げません。保存済みv2の再開でも要求scope identityを使って同じ区別を検証します。
 
 ## 保存済みworkflowの再開（runtime-v2）
 

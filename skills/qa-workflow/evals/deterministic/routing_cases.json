@@ -986,5 +986,49 @@
       "question-analysis"
     ],
     "overall": "実行中"
+  },
+  {
+    "id": "WF-PROCESS-019",
+    "input_conditions": "未指定。後続workflowでも再利用する必要がある単一の有効仕様から中立signalを抽出する。新規保存は許可されている",
+    "start": "context-signal-audit",
+    "final": "context-signal-audit",
+    "skills": [
+      "context-signal-audit"
+    ],
+    "overall": "実行中"
+  },
+  {
+    "id": "WF-PROCESS-020",
+    "input_conditions": "未指定。複数workflowの観察、反例、差異条件を照合しないと下流テストの前提を判断できず、既存Knowledgeやbatchでは不足する",
+    "start": "context-rule-synthesis",
+    "final": "question-analysis",
+    "skills": [
+      "context-rule-synthesis",
+      "spec-analysis",
+      "question-analysis"
+    ],
+    "overall": "実行中"
+  },
+  {
+    "id": "WF-PROCESS-021",
+    "input_conditions": "通常の仕様確認。複数の正式資料から適用中の仕様だけを特定し、横断法則や再利用signalは分析しない",
+    "start": "spec-analysis",
+    "final": "test-analysis",
+    "final_target": "テスト分析",
+    "skills": [
+      "spec-analysis",
+      "test-analysis"
+    ],
+    "overall": "実行中"
+  },
+  {
+    "id": "WF-PROCESS-022",
+    "input_conditions": "利用者が横断分析を明示的に無効化し、既存の承認済み仕様とQA要求だけでテスト要求を整理する",
+    "start": "test-requirements-analysis",
+    "final": "test-requirements-analysis",
+    "skills": [
+      "test-requirements-analysis"
+    ],
+    "overall": "実行中"
   }
 ]

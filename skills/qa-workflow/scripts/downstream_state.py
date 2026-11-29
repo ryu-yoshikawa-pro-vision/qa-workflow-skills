@@ -33,6 +33,12 @@ from runtime_contract import (
     validate_entity_collection,
     validate_upstream_entities,
 )
+from workflow_runtime import (
+    _requested_scope_rows,
+    _scope_transition_issues,
+    _started_requested_scope_rows,
+    _verify_context_synthesis_workflow_state,
+)
 
 _SKILL = "qa-workflow"
 _ROOT_ID = "qa-workflow::artifact:workflow_runtime:all"
@@ -50,7 +56,9 @@ _V1_INPUT_KEYS = frozenset(
     }
 )
 _V2_INPUT_KEYS = _V1_INPUT_KEYS | {"requested_scopes"}
-_V2_OPTIONAL_INPUT_KEYS = frozenset({"context_workflow_state_root"})
+_V2_OPTIONAL_INPUT_KEYS = frozenset(
+    {"context_workflow_state_root", "started_requested_scopes"}
+)
 _WORKFLOW_CONTRACTS = {_V1: _V1_INPUT_KEYS, _V2: _V2_INPUT_KEYS}
 _V2_PAYLOAD_KEYS = frozenset(
     {
@@ -72,16 +80,48 @@ def _v2_scope_declaration_complete(
     are judged by qa-workflow and their owning Skills rather than this runtime.
     """
     requested = input_value.get("requested_scopes")
+    if not isinstance(requested, list):
+        return False
+    # Historical v2 inputs did not have an independent start set. Continue to
+    # read their frozen results under the original skill-registration contract.
+    # New inputs carry the explicit machine-scope boundary.
+    has_start_set = "started_requested_scopes" in input_value
     machine_skills = OWNER_VERIFIED_SKILLS | RUNTIME_V2_SKILL_ROOTS
     expected = (
-        [
+        requested
+        if has_start_set
+        else [
             row
             for row in requested
             if isinstance(row, dict) and row.get("skill") in machine_skills
         ]
-        if isinstance(requested, list)
-        else None
     )
+    if has_start_set:
+        started = input_value.get("started_requested_scopes")
+        if not isinstance(started, list) or not started:
+            return False
+        context_skills = {"context-signal-audit", "context-rule-synthesis"}
+        context_state_available = input_value.get(
+            "context_workflow_state_root"
+        ) is not None or any(
+            isinstance(row, dict)
+            and isinstance(row.get("normalized_input"), dict)
+            and isinstance(row["normalized_input"].get("context_workflow_state"), dict)
+            for row in input_value.get("workflow_scopes", [])
+            if isinstance(row, dict) and row.get("skill") in context_skills
+        )
+
+        try:
+            started_rows = _started_requested_scope_rows(started)
+            requested_rows = _requested_scope_rows(requested)
+        except InvalidInput:
+            return False
+        if _scope_transition_issues(
+            started_rows,
+            requested_rows,
+            context_state_available=context_state_available,
+        ):
+            return False
     return (
         payload.get("scope_set_declared") is True
         and payload.get("missing_requested_scopes") == []
@@ -413,11 +453,15 @@ def _validate_frozen_pair(
         )
     if metadata.get("generator_contract_version") != version:
         raise InvalidInput("historical runtime generator version mismatch")
-    # v1とv2はそれぞれ固定のキー集合だけを受理する（版とキー集合の不一致は拒否）。
-    allowed_input_keys = _WORKFLOW_CONTRACTS[version]
-    if version == _V2 and "context_workflow_state_root" in input_value:
-        allowed_input_keys = allowed_input_keys | _V2_OPTIONAL_INPUT_KEYS
-    if set(input_value) != allowed_input_keys:
+    # v1/v2のrequired keysは固定し、v2だけ既知のoptional fieldを許可する。
+    required_input_keys = _WORKFLOW_CONTRACTS[version]
+    if not required_input_keys.issubset(input_value) or (
+        set(input_value) - required_input_keys
+        and (
+            version != _V2
+            or not (set(input_value) - required_input_keys) <= _V2_OPTIONAL_INPUT_KEYS
+        )
+    ):
         raise InvalidInput("historical workflow input schema is invalid")
     entities = input_value["current_entities"]
     if not isinstance(entities, list):
@@ -450,6 +494,15 @@ def _validate_frozen_pair(
     scopes = input_value["workflow_scopes"]
     if not isinstance(scopes, list) or not scopes:
         raise InvalidInput("historical workflow scopes are missing")
+    # Explicit-start v2 inputs use requested_scopes as the machine-verification
+    # boundary. A Skill may also have a separate direct/semantic scope in the
+    # same workflow, so registration by Skill name alone cannot classify it.
+    explicit_machine_scope_ids = None
+    if version == _V2 and "started_requested_scopes" in input_value:
+        explicit_machine_scope_ids = {
+            (row["skill"], row["target"], row["execution_range"])
+            for row in input_value["requested_scopes"]
+        }
     seen_scopes: set[tuple[str, str | None, str | None]] = set()
     owner_rows: list[dict[str, Any]] = []
     semantic_rows: list[dict[str, Any]] = []
@@ -474,6 +527,16 @@ def _validate_frozen_pair(
         if identity in seen_scopes or not isinstance(row["normalized_input"], dict):
             raise InvalidInput("historical workflow scope is duplicated or invalid")
         seen_scopes.add(identity)
+        if (
+            explicit_machine_scope_ids is not None
+            and identity not in explicit_machine_scope_ids
+        ):
+            if row["current_structure_state"] is not None:
+                raise InvalidInput(
+                    "historical semantic scope cannot carry machine structure state"
+                )
+            semantic_rows.append(row)
+            continue
         if version == _V2 and row["skill"] not in RUNTIME_V2_SKILL_ROOTS:
             # owner verifier で完了した scope は current_structure_state=null のみを持つ。
             # 非nullは偽造の入口になるため拒否し、登録済み Skill に限り、完了の証拠は
@@ -482,10 +545,14 @@ def _validate_frozen_pair(
                 raise InvalidInput(
                     "historical owner scope current_structure_state must be null"
                 )
-            if row["skill"] in OWNER_VERIFIED_SKILLS:
-                owner_rows.append(row)
-            else:
+            if row["skill"] not in OWNER_VERIFIED_SKILLS:
+                if explicit_machine_scope_ids is not None:
+                    raise InvalidInput(
+                        "historical machine scope has no registered owner verifier"
+                    )
                 semantic_rows.append(row)
+            else:
+                owner_rows.append(row)
             continue
         _validate_structure_state(row["skill"], row["current_structure_state"])
     if version == _V2:
@@ -495,6 +562,39 @@ def _validate_frozen_pair(
         _validate_semantic_scope_projection(
             result["payload"].get("semantic_scopes"), semantic_rows
         )
+        has_context_anchor = input_value.get(
+            "context_workflow_state_root"
+        ) is not None or any(
+            isinstance(row, dict)
+            and row.get("skill") in {"context-signal-audit", "context-rule-synthesis"}
+            and isinstance(row.get("normalized_input"), dict)
+            and isinstance(row["normalized_input"].get("context_workflow_state"), dict)
+            for row in scopes
+        )
+        if "started_requested_scopes" in input_value or has_context_anchor:
+            context_issues, context_completions = (
+                _verify_context_synthesis_workflow_state(
+                    scopes,
+                    input_value["workflow_ref"],
+                    result["payload"].get("unverified_scopes", []),
+                    requested_scopes=input_value["requested_scopes"],
+                    verified_owner_scopes=result["payload"].get(
+                        "verified_owner_scopes", []
+                    ),
+                    context_workflow_state_root=input_value.get(
+                        "context_workflow_state_root"
+                    ),
+                )
+            )
+            recorded_completions = result["payload"].get("context_workflow_completions")
+            if context_issues or (
+                recorded_completions is not None
+                and canonical_json_text(recorded_completions)
+                != canonical_json_text(context_completions)
+            ):
+                raise InvalidInput(
+                    "historical Context workflow completion is not current"
+                )
     return input_value, result["payload"]
 
 

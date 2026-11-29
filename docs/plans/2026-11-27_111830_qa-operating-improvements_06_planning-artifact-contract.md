@@ -21,7 +21,7 @@ Markdownは既存output-templateの自然な見出し・表を用い、必要な
 
 保存と承認は別。通常内容承認は実回答、対象、内容、適用範囲、必要な期限を記録する。正式決裁・リスク受容・操作認可が必要なら実権限を確認する。保存やhashを承認としない。
 
-承認対象は要求の目的・scope・成功条件・根拠、方式の割当・選択理由・共有制約と根拠、計画の対象・母集団・基準・項目・リスク対応等の意味。architecture_runtime._check_approvalは現行でassignment_idsに加え成果物全体のcontent_fingerprint/expected_revisionを要求する。旧JSON証拠は旧契約で検証し、改修後は実際の回答・決定、対象割当ID、適用範囲と根拠に基づく承認を使う。無関係な別割当・表示・実績追記で失効させず、共有制約・根拠の変更が及ぶ範囲だけ再評価する。承認対象hashの別基盤を新設せず、既存content_fingerprintの意味も無断変更しない。
+承認対象は要求の目的・scope・成功条件・根拠、方式の割当・選択理由・共有制約と根拠、計画の対象・母集団・基準・項目・リスク対応等の意味。2026-11-28実装記録時点の旧`architecture_runtime._check_approval`はassignment IDに成果物全体のcontent fingerprintとexpected revisionを束縛していた。現行v2はassignmentの判断projectionに加え、ownerが生成したsource/requirement semantic fingerprint、実際のcurrent source ref、関係する制約の意味projectionを照合する。必要な現行sourceまたは意味識別情報がない・変化した承認は無条件に再利用しない。旧JSON証拠は旧契約で読み、旧証拠だけで現在の変更根拠まで確認済みとしない。無関係な別割当・表示変更で失効させず、変更影響を受ける割当だけ再評価する。成果物全体のfingerprint束縛、承認対象hashの別基盤、provider revision、専用認証callbackは追加しない。
 
 必要な承認時の内容は既存Git履歴、正式決定・回答、当時の必要な版で保持する。全履歴・固定SHA snapshot directoryを要求しない。現在草案、過去の承認済み内容、下流が現在使える内容を区別し、承認された範囲だけ採用する。必要な旧版取得不能・根拠失効なら該当採用のみ保留し編集原文を残す。無断復元・上書き・全面再承認なし。
 
@@ -44,3 +44,9 @@ QA要求・方式・計画の通常Markdown/JSON正本、保存時承認と機�
 ## 検証
 
 既存3 owner verifier、cross-owner reporting、owner registry、runtime portability、依存/currentnessテストを利用する。通常Markdown編集、指定JSON・旧v1読取/更新、必要機械入力の欠落・曖昧さ・不正型、計画母集団・終了基準、部分承認・別割当・共有制約、表示変更と意味不変、旧承認版取得不能、草案と現在採用、権限・根拠失効、必要な過去版、保存失敗を対比する。全形式round-trip・共通parserの実装を受入条件にしない。01/02/05のATで実保存・編集・既存JSON利用を確認する。通常相談・MarkdownでID未発行の実根拠による専門判断、根拠自体の不足、後続の機械入力生成と正本の維持、必要snapshotの参照と再検証、機械JSONの不正・欠落source IDを対比する。派生snapshotとMarkdownが共存する場合の正本探索、実際の重複正本、厳密な旧schemaへの未定義項目の混入、参照元と利用時点の照合、別sessionでの再開を確認する。
+
+## 独立レビュー指摘への対応（2026-11-30）
+
+P1-02では、v2承認projectionにsource/constraintの意味を含めるだけでなく、current source refsと意味fingerprintを担当ownerの出力から供給するよう接続した。QRAとmachine Entityの意味fingerprintは表示空白を正規化し、内容変更を識別する。`completion_check()`は現行source refsとのimpact照合後だけ承認を確認する。無関係な割当を維持し、根拠不取得・fingerprint欠落・意味変更はstale/unknownとして扱う。旧版読取と旧承認recordは書き換えない。
+
+修正後の`test_f_verifier_architecture.py` 84件、`test_f_verifier_requirements.py` 45件、`test_test_analysis_entities.py` 18件、`test_independent_completion_negatives.py` 27件はPASS。変更対象の決定論的検証であり、実Agent/Judgeまたは正式な全体受入ではない。

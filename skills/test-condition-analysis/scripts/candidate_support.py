@@ -338,6 +338,7 @@ def feature_inventory(value: Any) -> dict[str, Any]:
         "artifact_ref",
         "artifact_revision",
         "source_revision",
+        "event",
         "sources",
         "expected_source_ids",
         "features",
@@ -444,9 +445,59 @@ def feature_inventory(value: Any) -> dict[str, Any]:
                 "feature_inventory_analysis_mismatch", "B candidate status is invalid"
             )
         candidate_rows[row["id"]] = row
+    superseded_ids: set[str] = set()
+    for row in change_rows.values():
+        one = row.get("supersedes_id")
+        many = row.get("supersedes_ids")
+        if one is not None and many is not None:
+            raise ContractError(
+                "feature_inventory_analysis_mismatch",
+                "change supersession is ambiguous",
+            )
+        if one is not None:
+            if not isinstance(one, str):
+                raise ContractError(
+                    "feature_inventory_analysis_mismatch", "superseded ID is invalid"
+                )
+            superseded_ids.add(one)
+        if many is not None:
+            parents = string_list(many, "change.supersedes_ids")
+            if len(parents) < 2:
+                raise ContractError(
+                    "feature_inventory_analysis_mismatch",
+                    "supersession group is invalid",
+                )
+            superseded_ids.update(parents)
+    if not superseded_ids.issubset(change_rows):
+        raise ContractError(
+            "feature_inventory_analysis_mismatch", "superseded change is missing"
+        )
+    active_change_ids = set(change_rows) - superseded_ids
+    stored_current_ids = snapshot.get("event_change_ids")
+    if stored_current_ids is None and snapshot.get("event") == "initial":
+        current_change_ids = sorted(active_change_ids)
+    elif isinstance(stored_current_ids, list):
+        current_change_ids = string_list(
+            stored_current_ids, "snapshot.event_change_ids"
+        )
+        if current_change_ids != sorted(current_change_ids) or not set(
+            current_change_ids
+        ).issubset(active_change_ids):
+            raise ContractError(
+                "feature_inventory_analysis_mismatch",
+                "current change population is incomplete or invalid",
+            )
+    else:
+        raise ContractError(
+            "feature_inventory_snapshot_incomplete",
+            "saved event change population is unavailable",
+        )
+    current_change_rows = {
+        change_id: change_rows[change_id] for change_id in current_change_ids
+    }
     classified_ids = sorted(
         change_id
-        for change_id, row in change_rows.items()
+        for change_id, row in current_change_rows.items()
         if row.get("classification") in {"impact", "no_impact", "out_of_scope"}
     )
     mapped_ids = sorted(
@@ -458,7 +509,7 @@ def feature_inventory(value: Any) -> dict[str, Any]:
         metrics["change_classification"], "change_classification", "DIF"
     ) != (
         classified_ids,
-        sorted(change_rows),
+        current_change_ids,
     ):
         raise ContractError(
             "feature_inventory_analysis_mismatch", "change metric differs from snapshot"
@@ -495,6 +546,7 @@ def feature_inventory(value: Any) -> dict[str, Any]:
         )
     if not isinstance(analysis["handoff"], dict) or set(analysis["handoff"]) != {
         "snapshot_sha256",
+        "current_change_ids",
         "source_inventory",
         "artifact_ref",
         "artifact_revision",
@@ -534,6 +586,11 @@ def feature_inventory(value: Any) -> dict[str, Any]:
         raise ContractError(
             "feature_inventory_revision_mismatch",
             "snapshot and handoff identity differ",
+        )
+
+    if handoff["current_change_ids"] != current_change_ids:
+        raise ContractError(
+            "feature_inventory_handoff_mismatch", "current change population differs"
         )
 
     expected_source_ids = string_list(
@@ -675,17 +732,17 @@ def feature_inventory(value: Any) -> dict[str, Any]:
     impacted = sorted(
         {
             feature_id
-            for row in change_rows.values()
+            for row in current_change_rows.values()
             if row.get("classification") == "impact"
             for feature_id in string_list(row["feature_ids"], "change.feature_ids")
         }
     )
     approval_required = sorted(
         change_id
-        for change_id, row in change_rows.items()
+        for change_id, row in current_change_rows.items()
         if row.get("classification") in {"no_impact", "out_of_scope"}
     )
-    unclassified = sorted(set(change_rows) - set(classified_ids))
+    unclassified = sorted(set(current_change_rows) - set(classified_ids))
     if (
         handoff["impacted_feature_ids"] != impacted
         or handoff["approval_required_change_ids"] != approval_required
@@ -738,6 +795,7 @@ def feature_inventory(value: Any) -> dict[str, Any]:
         "artifact_revision": artifact_revision,
         "source_revision": source_revision,
         "snapshot_sha256": snapshot_hash,
+        "current_change_ids": current_change_ids,
         "source_inventory": source_projection,
         "expected_source_ids": expected_source_ids,
         "feature_ids": feature_ids,
@@ -782,6 +840,7 @@ def validate_feature_inventory_context(
         "artifact_revision",
         "source_revision",
         "snapshot_sha256",
+        "current_change_ids",
         "source_inventory",
         "expected_source_ids",
         "feature_ids",
@@ -848,6 +907,15 @@ def validate_feature_inventory_context(
     unknown = string_list(
         value["unknown_areas"], "feature_inventory_context.unknown_areas"
     )
+    current_change_ids = string_list(
+        value["current_change_ids"], "feature_inventory_context.current_change_ids"
+    )
+    if current_change_ids != sorted(current_change_ids) or any(
+        not re.fullmatch(r"DIF-[0-9]{3,}", row) for row in current_change_ids
+    ):
+        raise ContractError(
+            "feature_inventory_context_invalid", "current change IDs are invalid"
+        )
     if any(not re.fullmatch(r"SRC-[0-9]{3,}", row) for row in expected):
         raise ContractError(
             "feature_inventory_context_invalid", "expected source IDs are invalid"
