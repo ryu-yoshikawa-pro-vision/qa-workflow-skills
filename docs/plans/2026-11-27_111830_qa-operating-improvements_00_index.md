@@ -132,6 +132,7 @@ Plan 05の同日監査記録を、過去の無効評価、未達sandbox起動、
 ### 2026-11-29 PR #42 公開HEADへの差分反映
 
 再開時にoriginとstashを再確認し、PR公開HEAD `b9bfb4ed707f2c4c91c2b5b4fc8c97ee75f7312d`から同名ローカルbranchを作成した。元の67 commitはbackup branchに保持し、stash `2b2f3fc2ec97deb4ddac4ff81350799f6b2560bd`も残している。stash差分の適用ではなく、公開treeとstash最終treeを比較し、必要な6ファイルの最終内容を反映した。復元直後は6ファイルがstash最終treeと一致し、公開treeとの差分は382 additions / 89 deletionsでこの6ファイルに限られた。本記録の追記もPlan 00/05に含め、他のpathは変更していない。Trigger unittest 34/34、対象2 PythonのRuff check/format、公開HEADとの差分checkは成功した。commit `95677f60e130708340f12d7461c60d21f34435f4`は既存PR headへ通常push済みで、Code Quality、Validate Agent Skills、Validate Semantic Output Evals、Validate Deterministic Output Evals、Codex Harnessの5 workflowすべてが成功した。AT-21正式Trigger、独立holdout、実Agent/Judge、AT-22正式効率比較、最終受入は引き続き未完了とする。
+
 ### 2026-11-30 PR #42 独立レビュー指摘8件の対応状況
 
 レビュー対象HEAD `017412000041c9a1b671d158f0af746f7cd2ddfb`、作業branch `feat/qa-operating-improvements-implementation`。P1-01〜05、P2-01〜03について、Plan 01/02/03/06の個別記録に従ってSkill本文・Runtime・validator・成果物契約・routing/統合fixtureを修正した。横断分析の自律起動条件、方式承認の現在根拠・共有制約の意味照合、独立開始scopeとContext A/Bの完了・再開照合、feature registryの更新前比較/保存後readback、上流下流の今回変更母集団、既存非NFC path、保存先とidentityの対応、意味scopeと機械scopeの分離を同期した。専用Artifact Storeや全履歴DBなどを追加せず、旧成果物のread互換、stable ID、正式な承認・操作境界を維持した。
