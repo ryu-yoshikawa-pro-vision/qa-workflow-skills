@@ -165,4 +165,8 @@ semantic dataset validatorは39 Skill / 227 casesを検証し、runner 27 tests�
 
 ### 2026-11-30 独立レビュー P1-13・P1-14・P2-05
 
+P1-13のContext run完了、P2-05のContext guidance、P1-14のWCAG Partial Statementを既存Runtime・通常JSON・現行referenceで修正し、詳細・修正前再現・回帰・独立reviewはPlan 03〜05に記録した。修正commit `5b7b0c0d8ab8d82d4c9abcfbd31b7fe00b839a00` は既存Draft PR branchへ通常push済み。変更後HEADのCode Quality、Validate Agent Skills、Validate Semantic Output Evals、Validate Deterministic Output Evals、Codex Harnessはすべてsuccess（run IDs 46415647130、46415646995、46415647032、46415647146、46415646935）。AT-21実Agent観測、AT-22正式効率比較、独立Judge、実務QA holdout、最終受入は未完了。
+
+### 2026-11-30 独立レビュー P1-13・P1-14・P2-05
+
 レビュー基準HEAD `6af16be3bdfff9f4b7fb78c3e2c3f8ead22ac7f9`に対し、現行Context candidate更新で開始時sourceと更新後readbackを分離し、candidate successor relationをrun完了時に検証する修正、WCAG Partial Statementの全不適合finding・例外理由・直接根拠照合、廃止済み通常保存契約のguidance整理を行った。修正前再現、回帰、独立レビュー、変更後CIの実際の結果はPlan 03〜05に記録し、公開後のCI結果で本節を確定する。AT-21実Agent観測、AT-22正式効率比較、独立Judge、実務QA holdout、最終受入は引き続き未完了であり、局所回帰やCIをその代替としない。
