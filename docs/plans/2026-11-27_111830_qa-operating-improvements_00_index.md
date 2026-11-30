@@ -82,6 +82,18 @@ Skillの単体利用、現行schema内の再利用・ID・履歴、正式仕様�
 
 完了は、全18 OPSの目的と適用される受入が満たされ、直接利用・人間編集・自律判断・既存資産再利用・必要な品質/安全保証を実証し、関連するCIと実評価が成功した場合に限る。対象外は本Planの対象範囲に従う。必要な未実施・失敗・blockedを対象外へ読み替えない。実装完了とmerge判断は別である。
 
+## PR #42 最終受入方針（2026-11-30 利用者判断）
+
+この節はPR #42の受入に限って適用し、`EVALS.md`が定める一般のTrigger評価契約や将来の評価を廃止しない。
+
+- baselineは`003bbc7a32bf5b4605696564a9254dd5053ccf5f`、評価対象candidateは`13f6fd70260179b2c68873fc04bf9eef4ca1a136`。コードを変更した場合は別candidateとして記録し、異なるcandidateの試行を混ぜない。
+- 変更Skillの全validation queryを使う独立Trigger全件評価は、このPRの必須受入から除外する。AT-21は全39 Skillが同時に利用可能な実務QA活動中のSkill読込・routing・担当処理・必要Runtime・不要起動と、既存の構造・routing・配布・移植性検証で判断する。一般のTrigger dataset、runner、契約テスト、過去結果・失敗記録は保持する。
+- 8種類のQA活動はPlan 05の表に従って確認する。改修前後の効率比較は5シナリオを各群2独立試行、合計20試行から開始する。2組の対応する測定で主要な利用者負担指標の増減方向が逆、または独立品質判定が試行間で不一致となったシナリオに限りbaseline/candidate各1試行を追加できる。各群3試行、全体30試行を上限とし、第3試行で結果を選別せず全試行を残す。
+- 未使用事例評価は、独立評価者が事前に選んだ合成の実務QA事例約2件（初回QAと更新・再利用・再開等を含む）を、候補固定後に一度だけ行う。調整に使った事例をholdoutへ流用せず、結果確認後に変更した場合も再使用しない。
+- 評価開始から準備、試行、Judge、集計、評価に伴う局所修正・再試験、記録までを最大4時間とする。安全な既存の独立環境・行動証拠・独立Judgeが使えない、評価不能の同原因が繰り返す、又は残り時間で意味のある結果を得られない場合は早期停止する。独自Codex Home、sandbox、runner、認証・権限機構は追加しない。
+- 試行前にbaseline/candidate、製品fixtureとsource revision、QA目的・scope・期待・test set、Codex/モデル設定、全39 Skill、tool/権限、保存先・初期状態、固定回答・認可、Judge基準、試行時間・追加条件を固定する。固定できない項目や安全条件を満たせない試行は開始しない。
+- 実Agent、独立Judge、品質・安全・追跡性、効率比較の必要証拠が未取得なら未実施/未達のままとし、CI・静的レビュー・過去candidateの結果で代替しない。必須条件が残れば受入完了とせず、PRをDraftのまま維持する。
+
 ## 実装状況と全体検証記録（2026-11-28）
 
 PR #41の合意済みPlanを含む作業branch `feat/qa-operating-improvements-implementation` で実装した。基準main / 実装開始HEADは `003bbc7a32bf5b4605696564a9254dd5053ccf5f` / `9500998b456711ccbe6cc3aac247e7a70e69a6e7`。実装snapshot `c35c38632f9164c689a337a802076d126169a7ec` と後続の評価runner / Skill description修正は作業branch内で固定した。最新formal trigger候補`c24346f4`も未達で、failure clusterに基づくdescription修正が未commit worktreeにある。push・mergeは行っていない。

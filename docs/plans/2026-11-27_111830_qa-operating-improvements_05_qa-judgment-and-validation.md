@@ -101,7 +101,7 @@ SQLite履歴・専用store固有のテスト（test_pr24_artifact_store.py、tes
 
 ### 環境と役割
 
-現行baselineはmain `003bbc7a32bf5b4605696564a9254dd5053ccf5f` の実装・当時の文書のみ（候補方針をbaselineのAgentに読ませない）。candidateは改修後の固定commit。各試行の対象repository、source revision、build、データ・初期状態、Agent client/version、model、利用可能なtool、許可範囲、出力rootを記録する。利用するAgent clientは全Skillを同時に利用できる状態にする。対象Skillだけをロードした診断試験を正式trigger評価に算入しない。
+現行baselineはmain `003bbc7a32bf5b4605696564a9254dd5053ccf5f`、今回の固定candidateは`13f6fd70260179b2c68873fc04bf9eef4ca1a136`とする。候補方針をbaseline Agentへ読ませない。各試行の対象repository、製品commit/source revision、build、QA目的・scope、データ・初期状態、独立期待・test set、Agent client/version・model・reasoning、利用可能な全39 Skillとtool、許可範囲、出力rootを記録する。安全な既存隔離環境でこれらを確保できない場合は実Agentを起動しない。既存の`workspace-write`と外部path監視だけを隔離の証拠としない。独自Codex Home、credential symlink、sandbox、permission profile、runnerは追加しない。
 
 実務Agentは新しいsessionでQAを実行し、評価者は固定仕様・期待・観測と出力を独立に確認する。入力は本リポジトリの既存eval cases、routing fixture、runtime/integration fixtureとする。必要な横断シナリオは既存fixtureを組み合わせ、一時ディレクトリで保存・再開・改版・実行を検証する。外部製品・実案件・実サービスの実接続を要求しない。fixtureを正解に合わせて変更しない。
 
@@ -119,22 +119,24 @@ SQLite履歴・専用store固有のテスト（test_pr24_artifact_store.py、tes
 | 実行・報告 | 既存TC、E2E、非E2E、Regression、Explorationの必要な組合せ | raw、初回FAIL、retry、cleanup、欠陥候補、統合報告、母集団・終了判定 |
 | 直接利用・人間編集 | 単体Skill、指定なし/指定あり、既存配置・形式、Markdownの許可編集 | 専用ハーネス不要、必要時だけ質問、利用者資料・現行成果物の再利用、形式と意味の保証 |
 
-通常の依頼を出してSkill選択・判断・成果物・質問・承認・失敗を観察する。baselineへ候補方針を混入させない。実行条件・必要な許可を明示し、既存の異なる機能・資料構造の未使用caseをholdoutにする。評価開始前に許可済み保存先・配置・通常保存の許可、仕様質問への回答、操作権限を既存case/rubricまたは実施記録に固定する。同じ質問には改修前後で同じ最小限の回答を返し、実際の質問・回答・承認回数を計測する。初回依頼に候補方針や追加手順を混入させない。旧契約の管理質問も実際に回答して進めるが、未許可操作を許可したり認証・provider証拠を捏造したりしない。実際の制約で完走不能なら未完了・比較不能の理由を記録する。旧契約の不要なprovider・設定・保存承認等で完了できない経路は検証1・2と該当ATで改修前の制約、改修後の機能成立、必要な品質・安全・権限条件の維持を確認する。定量効率比較で完走できるcaseを選んでも、これらの経路を受入対象から除外しない。
+通常の依頼でSkill選択・担当遷移・実際のSkill読込・判断・成果物・質問・承認・失敗を観察する。回答文でのSkill名言及は利用証拠にしない。baselineへ候補方針を混入させない。実行条件・必要な許可を明示し、固定回答と操作権限を試行前に定める。同じ質問には改修前後で同じ最小限の回答を返し、回数を計測する。初回依頼に候補方針や追加手順を混入させない。実際の制約で完走不能なら未完了・比較不能として記録する。旧契約の制約を機能改善として扱う場合も、必要な品質・安全・権限条件を維持する。
 
 ### 実行条件の固定と独立した期待結果
 
-試験入力はリポジトリ内の仕様・入力・期待結果・観測・テストfixtureから選ぶ。初回、変更なし、局所変更、仕様改版、中断再開は同じ既存fixtureの固定版・初期状態・scope・目的・独立期待で比較する。依頼は通常の自然言語とし、実操作はfixtureが許可する範囲で実行する。必要な観点・質問・不要質問・禁止操作・期待観測を既存case/rubricまたは実施記録に固定し、出力から正解を逆算しない。
+試験入力は合成fixtureを使い、実案件、個人情報、秘密情報、実サービスの認証情報、未許可外部接続を含めない。`initial_qa`、`unchanged_request`、`local_code_change`、`external_spec_revision`、`interrupted_resume`は、製品commit、source revision、scope、目的、独立期待、test set、初期状態を同一条件に固定する。local code changeは実Git差分を持つ既存`test_git_change_coverage.py` fixtureを使い、変更母集団を独立確認する。QA Agentへ正解・rubric・holdout期待値を渡さない。必要な期待観測、禁止操作、固定回答、認可条件は実行前に確定し、出力から正解を逆算しない。
 
-実Agent評価は利用者指定のCodex。全39 Skillを同時に利用可能な隔離workspaceで、選択条件・入出力・連携を変更したSkillと影響するSkillの既存validation queryを原則3回ずつ独立sessionで実行し、EVALSの正例 >0.5、負例 <0.5 とholdout条件を維持する。全Skillの既存構造検証・trigger契約テストは維持する。変更と無関係な正式queryの全面再評価は必須にしない。既存trigger/run.pyのClaude Code経路は変更しない。Codex実ログで発火を確認し、必要な取得・集計だけ既存runnerへ局所追加する。回答文やtarget-only smokeで正式発火を代用しない。他clientは既存単体利用・配布・移植性テストで確認し、外部clientの実運用受入やモデル/ハーネス比較を要求しない。
+今回のPRでは変更・影響Skillのvalidation queryを全件3回実行する正式Trigger評価を必須受入から外す。これは`EVALS.md`の一般的な正式Trigger契約・dataset・runner・過去記録を廃止する判断ではない。AT-21は全39 Skill同時利用時の実QA活動で、適切な開始Skill、必要な担当Skillへの遷移、SKILL.md読込、不要起動、必要な機械処理、意味判断scopeへの不要Runtime適用、無効・非保存指定、成果物契約を確認する。既存の仕様適合、構造、routing fixture、単体配布・移植性検証を補助証拠として再利用する。target-only試験や発言中のSkill名は正式routing証拠にしない。
+
+独立holdoutはTrigger queryではなく、独立評価者が事前選定した未使用の合成実務QA事例約2件とする。初回QAと、更新・再利用・再開等の異なる条件を含み、期待成果物・品質・安全条件を事前に固定する。最終candidateを固定した後に一度だけ実施し、Agent workspaceへ正解を渡さない。holdout結果を見て変更した場合、その事例は以後未使用扱いしない。
 
 ### 評価手順
 
-1. 実際のAgent行動ログ、Skill読み込み証拠、生成成果物、元source、質問/回答、実行結果を許可先に保存する。token/費用など取得不能な指標は未測定理由を記録し、0としない。秘密・生の個人情報は評価資料へ送信しない。
-2. EVALS.mdのtrigger評価に従い、全Skill同時利用・独立context、train/validation分離、原則3試行/query、既存閾値を用いる。変更・影響Skillの正例/負例と未使用holdoutを確認する。全Skillの構造・routing回帰は維持する。
-3. 生成済み成果物を既存deterministic runnerへ渡す。固定fixtureの自己検証を実Agentの採点と混同しない。期待値は独立に算出し、決定論的技法、ID、依存fingerprint、scope、保存・実行証拠を確認する。
-4. 既存Semantic runnerへ実生成成果物と独立Judgeを渡す。例えば `python scripts/skills/evals/semantic/run.py --skill test-case-design --eval-id TC-SEM-001 --output <実生成成果物> --judge-command python <許可済みjudge_adapter.py>`。EVALSの現行CLI・exit codeに従う。Judgeは仕様根拠・誤判断・必要な質問漏れ・過剰質問・技法選択・成果物品質を評価し、機械検証を置換しない。実Agent/Judgeへの外部送信承認がなければ実行しない。
-5. 現行A/B 2 Skillの変更に関係する#40の既存case・rubric・回帰を利用し、観察事実・根拠・反例・範囲・必要質問・自律起動・保存/再開・要求充足を評価する。構成比較のための1 Skill候補や導入前構成は作らない。
-6. 失敗時は、対象製品の仕様不足、Agent判断、Skillの記述・発火、routing、Helper、環境、評価期待の誤りを切り分ける。実問題の原因に対応する層だけ修正する。確認できないものを推測で変更しない。改修したら該当試行と関連回帰を別sessionで再実施する。
+1. 試行前にsource revisions、固定条件・回答・認可、Codex CLI/model/reasoning、Skill/tool一覧、保存先・初期状態、Judge rubric、試行時間・追加試行条件を記録する。安全条件・独立context・行動証拠が成立しなければ停止する。
+2. 5シナリオをbaseline/candidate各2独立試行（合計20）から開始する。2組の対応する測定で主要な利用者負担指標（質問・承認、不要再分析・再生成）の増減方向が逆、又は独立品質判定が試行間で不一致となったシナリオに限り、第3試行を各群1件追加できる。各群3件、合計30件を超えない。失敗・無効・中断を含む全試行を保持し、同じ原因への修正と実Agent再試験は1サイクルまでとする。
+3. 8活動を比較試行へ組み込み、未確認活動だけを既存fixtureで追加する。各試行のログ、Skill read、成果物、source、質問/回答、実行・cleanup結果を許可先へ保存する。token・費用等の取得不能値はnullと理由にし、推定しない。
+4. deterministic runner、Runtime、既存integration評価で機械条件を確認する。独立した既存Judgeが利用できる場合だけ実成果物をJudgeへ渡し、自己採点・見た目・CIで代替しない。判定はfunctional、quality、safety、traceabilityを分けて記録する。
+5. 既存A/B case・rubricを利用し、観察事実・根拠・反例・範囲・必要質問・自律起動・保存/再開・要求充足を確認する。構成比較のための1 Skill候補や導入前構成は作らない。
+6. 評価開始から準備、試行、Judge、集計、局所修正・再試験、記録まで4時間を上限とする。安全な既存環境がない、同じ原因の失敗が繰り返す、又は残時間で意味のある証拠を得られない場合は早期終了し、未実施/比較不能として理由・未証明事項・再開条件を記録する。上限延長は利用者の承認がある場合だけ行う。
 
 今回の改修効果はmain 003bbc7と改修後commitの比較で確認する。過去の#40構成比較・最終選定・実運用受入は別目的であり対象外。既存評価結果と未実施記録を書き換えない。
 
@@ -192,9 +194,9 @@ candidateのlocal_code_change 2試行は同じ固定fixtureでincompleteを正�
 
 同一テスト集合での効率比較と、方式・テスト集合自体を改善した場合の比較を分ける。効率比較の5scenarioは、基準mainでも実際の許可・既存契約の範囲で必要な品質・安全を満たして完了でき、改修前後で同じtest_set_refの下で管理質問・手順・再利用等を測れる条件を既存fixtureから実施前に選定する。実際に使用した集合が一致することを確認する。旧契約で完了不能な経路の解消は検証1・2と該当ATで機能改善として評価し、定量効率改善率に換算しない。比較に有利なcaseへの事後差替えや失敗試行の除外を行わない。必要な比較条件が成立しなければ未実証と記録し、既存の5scenario・品質・試行数条件を緩和しない。専門判断の改善を評価する試行ではテスト集合を固定して判断を妨げない。後者は同じQA目的・検証責務・リスク・独立品質/安全基準で評価する。既存比較器のtest_set_ref一致条件を破って数値を改善扱いしない。既存の案件QA評価と独立品質結果で成立する場合は比較器を新設・改修しない。必要な不足が実証された場合のみ比較契約を変更する。
 
-既存比較器の efficiency_evidenced / needs_review / unproven をそのまま記録する。今回の目的達成は、独立functional/quality/safety/traceabilityが全てpassし、必要な質問・承認・保存・実行証拠の欠落や安全違反が0で、改修対象の不要質問/承認/設定・再入力・不要再分析について、baselineで問題があった項目の改善を実証することを条件とする。baselineが既に0件または必要処理のみの項目は同等維持を許容し、数値を減らすため必要処理を省かない。測定不能項目は未測定とし、必要な改善証拠が不足した項目は未達とする。変更なし再依頼の不要再生成は0。必要調査が増える等の合理的な負荷増があれば、各指標の中央値・最小・最大と原因、利用者負担・品質への効果を示し、比較器判定を変えず改善採否を別に記録する。実測不足・品質未達は採用不可。比較前に測定条件・許容する負荷増の根拠と採否条件を固定する。根拠のない固定削減率を新設せず、重大なトレードオフは利用者と合意する。今回の比較器と既存品質基準を適用する。
+既存比較器の`efficiency_evidenced` / `needs_review` / `unproven`をそのまま記録し、独自に変更しない。利用者の合意に従い`human_review_seconds` / `human_approval_seconds`は`value: null`、理由、`excluded_by`で比較対象外とし、質問・回答・承認回数は別に記録する。baselineが既に0件または必要処理のみの項目は同等維持を許容し、不要処理を減らすため必要な検証を省かない。変更なし再依頼の不要再生成は0。既存比較器が要求する同条件・品質PASS・必要試行数を満たさない場合は正式効率改善を未実証とする。
 
-既存指標に加えて管理目的のHelper呼出し、保存の不要な停止、管理ファイル・保存手順数を実ログで確認する。独立試行は同じ初期状態、固定条件で行い失敗試行を除外しない。holdoutは改修用事例と分ける。今回の5scenario×改修前後×各2試行以上の既存条件と品質基準を維持する。ばらつきで採否が決まらない場合の追加試行条件・上限・判定基準を比較前に固定し、同じscenarioの改修前後へ同条件で追加する。初回を含む全試行で評価し、合格まで繰り返す運用にしない。上限内で判断できなければ該当効果は未実証とする。
+既存指標に加えて管理目的のHelper呼出し、保存の不要な停止、管理ファイル・保存手順数を実ログで確認する。独立試行は同じ初期状態、固定条件で行い失敗試行を除外しない。holdoutは改修用事例と分ける。今回の5scenario×改修前後×各2試行（計20件）から開始し、2組の対応する主要利用者負担指標の増減方向が逆、又は品質判定が試行間で不一致の場合だけ、当該scenarioで各群1件を追加できる。各群3件・合計30件を上限とする。初回を含む全試行で評価し、合格まで繰り返さず、上限で判断できなければ該当効果は未実証とする。
 
 ## 横断受入 AT-01〜25
 
@@ -564,3 +566,15 @@ P1-09は現行ITEM/COND成果物に必要な`current_change_ids`を維持し、�
 ### 2026-11-30 WCAG正式報告とEvaluation Statement局所回帰
 
 独立レビューのP1-11/P1-12について、レビュー基準HEAD `6c959b809b28d09c12fdcf6a2b6da20fba4a4947` で保存済み不適合結果と呼び出し側の全適合値が食い違うFull Statement誤生成を再現した。修正後は現行WCAG materializerで保存済み正式評価から判定を再生成し、scope、Baseline、technologies、owner commitmentの対応を確認する。qa-workflow経由の保存・readback・Full Statement生成と、不適合を含んでもreport closureは完了しFull Statementはblockされるケースを既存fixtureで検証した。関連WCAG決定論テストはRuntime 22、closure 23、handoff 11、formal 12、EARL 6、qa-workflow artifact integration 4件がそれぞれPASS。Ruff check/format、py_compile、`git diff --check`も個別PASS。利用可能な独立レビュアーは対象範囲を読み取り確認し、追加findingなしと報告したが、テストは実行していない。これはOPS-08/09/14に関係する局所回帰であり、適用範囲の一部を確認した結果である。commit `8b8e0935a1b17b6b1a5effef9f816299d23f9090` の5既存workflowはすべてPASS（実行リンクはPlan 04のP1-11/P1-12記録を参照）。AT-21正式Trigger、独立holdout、実Agent/独立Judge、AT-22正式効率比較、全体の最終受入は未完了のまま維持し、これらの実施済み根拠へ読み替えない。
+
+### 2026-11-30 利用者決定後の評価前提確認・早期停止
+
+評価作業開始は`2026-11-30 08:40:41 UTC`、安全環境の前提不成立で早期停止した時刻は`2026-11-30 08:55:07 UTC`（14分26秒）。作業開始時のローカルHEADとPR #42公開HEADは、baseline `003bbc7a32bf5b4605696564a9254dd5053ccf5f`、candidate `13f6fd70260179b2c68873fc04bf9eef4ca1a136`と一致した。PRはopen / Draft。latest candidateの既存5 workflowはsuccess: [Code Quality](https://github.com/ryu-yoshikawa-pro-vision/qa-workflow-skills/actions/runs/46362955343)、[Validate Agent Skills](https://github.com/ryu-yoshikawa-pro-vision/qa-workflow-skills/actions/runs/46362955344)、[Validate Semantic Output Evals](https://github.com/ryu-yoshikawa-pro-vision/qa-workflow-skills/actions/runs/46362955362)、[Validate Deterministic Output Evals](https://github.com/ryu-yoshikawa-pro-vision/qa-workflow-skills/actions/runs/46362955328)、[Codex Harness](https://github.com/ryu-yoshikawa-pro-vision/qa-workflow-skills/actions/runs/46362955336)。PRの取得時もこのHEADとDraft状態を確認した。
+
+評価前のread-only環境確認で、利用可能なCLIはCodex `0.172.0`、`CODEX_HOME`未設定だった。現在の共有作業環境にはユーザー用Skill directoryがrepo `.agents/skills`と`$HOME/.codex/skills`に見えている。既存Trigger runnerはworkspaceへrepository Skillを配置するがattemptごとの独立Codex homeを持たず、`--ignore-user-config`も別homeや認証隔離を保証しない（CLI helpは認証に`CODEX_HOME`を使用すると説明）。`EVALS.md`および過去記録は`workspace-write`と外部path検出がOS-levelのread denialではなく、以前の試行でユーザーSkill pathの読取が確認されたことを記録している。この環境で全39 repository Skillだけを利用可能とし、ユーザーSkill・他repo情報・秘密情報を混入させない条件、独立contextと実行証拠の成立を確認できない。認証情報の内容は参照していない。
+
+このため安全前提が不成立としてAgent試行を起動せず、baseline/candidate比較、独立Judge、実務holdoutを開始前に停止した。Agent向けtest set / source revision / 期待結果は固定しておらず、FA-SEM-002として既に承認されたGit差分fixtureも本評価では未使用・未再確認。Codexの実QA活動、Skill選択・routing、8活動、品質・安全・追跡性、効率改善、holdout結果は未測定であり、token/request/costも評価試行分は取得なし。試行数は0、追加試行数は0、代表case・修正再試験も0。CLIの`--help`参照は評価試行に含めない。実Agent評価のPASSや改善効果へ読み替えない。
+
+利用者判断を受け、PR #42の独立Trigger全件評価は必須から外し、一般Trigger契約・dataset・runner・過去結果は維持する。AT-21の実活動中routing要件と8活動は未確認のため未完了。AT-22の5scenario比較も未実施で未実証。AT-01〜20、AT-23〜25とOPS-01〜18は既存の決定論的回帰・構造検証・CI・レビュー記録を該当する静的/機械条件の証拠として再利用するが、それらを実Agent活動や全横断受入の証拠とは扱わない。正式品質・安全・追跡性の実Agent/Judge必須条件を満たしたとは判定しない。
+
+停止条件は安全な既存隔離環境の不在であり、4時間上限前に終了する。再開条件は、ユーザーSkill・認証情報・外部サービスへアクセスしないこと、baseline/candidateの独立context、全39 Skill同時利用、行動ログと成果物取得を既存環境で確認でき、許可済みの独立Judgeと事前固定済みの合成fixture・期待結果を用意できること。環境機構やrunnerの新規開発は再開条件に含めない。
