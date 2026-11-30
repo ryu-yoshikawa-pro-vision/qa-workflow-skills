@@ -62,7 +62,6 @@ class StoredOwnerCases:
     example = ""
     # 承認証拠を packet の外で渡す（TA）か
     approval_evidence = False
-    legacy_approval_revision = False
 
     # --- Skillごとのhook -------------------------------------------------------
     def packet(self) -> dict:
@@ -114,7 +113,6 @@ class StoredOwnerCases:
         stored: str | None = None,
     ) -> dict:
         text = stored if stored is not None else canonical(packet)
-        revision = self.revision_of(packet)
         claim = {
             "owner": self.owner,
             "scope": packet["scope"],
@@ -129,12 +127,7 @@ class StoredOwnerCases:
                 self.refs_of(packet) if current is _UNSET else current
             ),
         }
-        if (
-            self.legacy_approval_revision
-            and packet.get("schema") == "test-architecture-v1"
-        ):
-            evidence["expected_revision"] = revision if expected is _UNSET else expected
-        elif expected is not _UNSET:
+        if expected is not _UNSET:
             evidence["expected_revision"] = expected
         if self.approval_evidence:
             evidence["approval_evidence"] = (
@@ -206,20 +199,12 @@ class StoredOwnerCases:
     def test_revision_mismatch_is_not_verified(self) -> None:
         packet = self.packet()
         other = self.other_revision()
-        if self.legacy_approval_revision:
-            self.assert_unverified(
-                self.run_verify(
-                    self.evidence(packet, expected=other), packet["artifact_ref"]
-                ),
-                "approval_not_satisfied",
-            )
-        else:
-            self.assert_unverified(
-                self.run_verify(
-                    self.evidence(packet, expected=other), packet["artifact_ref"]
-                ),
-                "owner_verification_schema_invalid",
-            )
+        self.assert_unverified(
+            self.run_verify(
+                self.evidence(packet, expected=other), packet["artifact_ref"]
+            ),
+            "owner_verification_schema_invalid",
+        )
         self.assert_unverified(
             self.run_verify(
                 self.evidence(packet, readback={"revision": other}),
@@ -228,21 +213,8 @@ class StoredOwnerCases:
             "stored_artifact_readback_not_verified",
         )
 
-    def test_expected_revision_must_be_a_real_saved_revision(self) -> None:
+    def test_expected_revision_is_not_a_current_verification_input(self) -> None:
         packet = self.packet()
-        if not self.legacy_approval_revision:
-            verified = self.run_verify(self.evidence(packet), packet["artifact_ref"])
-            self.assertEqual(verified["status"], "verified", verified)
-            for expected in (None, "", "   ", 1):
-                with self.subTest(expected=expected):
-                    self.assert_unverified(
-                        self.run_verify(
-                            self.evidence(packet, expected=expected),
-                            packet["artifact_ref"],
-                        ),
-                        "owner_verification_schema_invalid",
-                    )
-            return
         for expected in (None, "", "   ", 1):
             with self.subTest(expected=expected):
                 self.assert_unverified(
@@ -251,12 +223,6 @@ class StoredOwnerCases:
                     ),
                     "owner_verification_schema_invalid",
                 )
-        missing = self.evidence(packet)
-        del missing["expected_revision"]
-        self.assert_unverified(
-            self.run_verify(missing, packet["artifact_ref"]),
-            "owner_verification_schema_invalid",
-        )
 
     def test_artifact_for_another_scope_target_is_rejected(self) -> None:
         packet = self.packet()
@@ -497,11 +463,10 @@ class ArchitectureRegistrationTests(StoredOwnerCases, unittest.TestCase):
     script = "test-architecture-design/scripts/architecture_runtime.py"
     example = "packet-example.json"
     approval_evidence = True
-    legacy_approval_revision = True
     required_field = "constraints"
 
     def revision_of(self, packet: dict) -> str:
-        return "ta-r1"
+        return packet["content_fingerprint"]
 
     def other_revision(self) -> str:
         return "ta-r2"
@@ -515,24 +480,7 @@ class ArchitectureRegistrationTests(StoredOwnerCases, unittest.TestCase):
         packet["assignments"][0]["measurement"] = "改ざん後の測定"
 
     def approval_rows(self, packet: dict) -> list[dict]:
-        return [
-            {
-                "approval_id": approval_id,
-                "artifact_ref": packet["artifact_ref"],
-                "scope": packet["scope"],
-                "content_fingerprint": packet["content_fingerprint"],
-                "revision": "ta-r1",
-                "assignment_ids": [assignment_id],
-                "approver": "QA責任者",
-                "approver_role": "QA責任者",
-                "evidence_ref": f"evidence:{approval_id}",
-                "state": "承認済み",
-            }
-            for approval_id, assignment_id in (
-                ("APR-001", "ARCH-002"),
-                ("APR-002", "ARCH-003"),
-            )
-        ]
+        return self.specialist_approval_rows(packet)
 
     def specialist_approval_rows(self, packet: dict) -> list[dict]:
         grouped: dict[str, list[dict]] = {}
@@ -567,7 +515,7 @@ class ArchitectureRegistrationTests(StoredOwnerCases, unittest.TestCase):
             constraints = sorted(
                 (
                     constraint
-                    for constraint in packet["constraints"]
+                    for constraint in packet.get("constraints", [])
                     if row["assignment_id"] in constraint["assignment_ids"]
                 ),
                 key=lambda constraint: constraint["constraint_id"],
@@ -652,23 +600,26 @@ class ArchitectureRegistrationTests(StoredOwnerCases, unittest.TestCase):
             "approval_not_satisfied",
         )
 
-    def test_approval_for_an_old_revision_or_fingerprint_is_not_reused(self) -> None:
+    def test_approval_for_changed_assignment_meaning_is_not_reused(self) -> None:
         packet = self.packet()
-        old_revision = self.approval_rows(packet)
-        for row in old_revision:
-            row["revision"] = "ta-r0"
+        approvals = self.approval_rows(packet)
+        packet["assignments"][1]["method"] = "changed method"
+        self.sealed(packet)
         self.assert_unverified(
             self.run_verify(
-                self.evidence(packet, approvals=old_revision), packet["artifact_ref"]
+                self.evidence(packet, approvals=approvals), packet["artifact_ref"]
             ),
             "approval_not_satisfied",
         )
-        old_fingerprint = self.approval_rows(packet)
-        for row in old_fingerprint:
-            row["content_fingerprint"] = "0" * 64
+
+    def test_old_revision_approval_reuse_is_schema_invalid(self) -> None:
+        packet = self.packet()
+        approvals = self.approval_rows(packet)
+        packet["assignments"][1]["measurement"] = "changed measurement"
+        self.sealed(packet)
         self.assert_unverified(
             self.run_verify(
-                self.evidence(packet, approvals=old_fingerprint), packet["artifact_ref"]
+                self.evidence(packet, approvals=approvals), packet["artifact_ref"]
             ),
             "approval_not_satisfied",
         )
@@ -729,7 +680,10 @@ class ArchitectureRegistrationTests(StoredOwnerCases, unittest.TestCase):
                 packet["artifact_ref"],
             )
         )
-        self.assertIsNotNone(record["verified_artifact"]["candidate_fingerprint"])
+        self.assertEqual(
+            record["verified_artifact"]["artifact_revision"],
+            packet["content_fingerprint"],
+        )
 
     def test_v2_targeted_approval_works_without_provider_revision(self) -> None:
         packet = load_example(self.skill, "packet-example-v2.json")
@@ -738,7 +692,10 @@ class ArchitectureRegistrationTests(StoredOwnerCases, unittest.TestCase):
             packet["artifact_ref"],
         )
         record = self.assert_verified(outcome)
-        self.assertNotIn("artifact_revision", record["verified_artifact"])
+        self.assertEqual(
+            record["verified_artifact"]["artifact_revision"],
+            packet["content_fingerprint"],
+        )
         self.assertEqual(
             record["verified_artifact"]["content_hash"], sha(canonical(packet))
         )

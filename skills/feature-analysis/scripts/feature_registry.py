@@ -333,12 +333,31 @@ def _current_changes(
         if not isinstance(stored_ids, list):
             raise ContractError("current_change_population_unavailable")
         if (
-            stored_ids != sorted(set(stored_ids))
-            or any(not isinstance(did, str) for did in stored_ids)
+            any(not isinstance(did, str) for did in stored_ids)
+            or stored_ids != sorted(set(stored_ids))
             or not set(stored_ids).issubset(changes)
             or set(stored_ids).intersection(superseded)
         ):
             raise ContractError("current_change_population_invalid")
+        if snapshot["event"] == "analysis_update":
+            current_source_revisions = {
+                sid: source.get("revision")
+                for sid, source in sources.items()
+                if source.get("status") == "complete"
+                and isinstance(source.get("revision"), str)
+            }
+            active = set(changes) - superseded
+            if all(
+                changes[did]["source_id"] in current_source_revisions for did in active
+            ):
+                expected = sorted(
+                    did
+                    for did in active
+                    if changes[did]["after_revision"]
+                    == current_source_revisions[changes[did]["source_id"]]
+                )
+                if stored_ids != expected:
+                    raise ContractError("current_change_population_mismatch")
         return {did: changes[did] for did in stored_ids}
     previous_ids = (
         set(_rows(previous.get("changes"), "previous_changes", "DIF"))
@@ -1328,6 +1347,8 @@ def candidate_handoff(
             snapshot.get("artifact_ref"), physical_ref
         ):
             raise ContractError("artifact_identity_mismatch")
+        if not isinstance(snapshot.get("event_change_ids"), list):
+            raise ContractError("current_change_population_unavailable")
         analysis = analyze(
             {
                 "snapshot": snapshot,

@@ -48,7 +48,7 @@ QA_REV = "qra-r3"
 QA_REF = f"{QA_ART}#QAR-001@{QA_REV}"
 TARGET_CONFIRM = "item:order-confirm"
 TARGET_PAYMENT = "item:order-payment"
-LEGACY_APPROVAL_TARGET_FIELDS = (
+ASSIGNMENT_APPROVAL_FIELDS = (
     "assignment_id",
     "target_ref",
     "target_kind",
@@ -145,7 +145,7 @@ def source(
 
 
 def sources() -> list[dict]:
-    return [
+    rows = [
         source(
             "SRC-001",
             "qa_requirement",
@@ -166,6 +166,9 @@ def sources() -> list[dict]:
             "ta-content",
         ),
     ]
+    for row in rows:
+        row["semantic_fingerprint"] = sha(f"meaning:{row['source_id']}:v1")
+    return rows
 
 
 def assignment(
@@ -195,6 +198,7 @@ def assignment(
         "automation": "自動",
         "measurement": "注文完了状態の観測",
         "selection_basis": basis,
+        "selection_reason": None,
         "basis_source_ids": list(basis_sources),
         "source_ids": ["SRC-001"] + [sid for sid in basis_sources if sid != "SRC-001"],
         "approval_id": approval_id,
@@ -229,6 +233,8 @@ def priority(target, *, explicit=(), approved=(), default=(), conflict=None) -> 
         "levels": levels,
         "decision": decision,
         "conflict_resolution": conflict_text,
+        "specialist_levels": [],
+        "specialist_reason": None,
     }
 
 
@@ -250,7 +256,7 @@ def coverage_for(packet: dict) -> None:
 
 def base_packet() -> dict:
     packet = {
-        "schema": "test-architecture-v1",
+        "schema": "test-architecture-v2",
         "owner": OWNER,
         "artifact_ref": ART,
         "scope": SCOPE,
@@ -264,8 +270,11 @@ def base_packet() -> dict:
         "constraints": [],
         "open_items": [],
         "change_impacts": [],
-        "history": [],
     }
+    for source_row in packet["sources"]:
+        source_row["semantic_fingerprint"] = sha(
+            f"meaning:{source_row['source_id']}:v1"
+        )
     coverage_for(packet)
     return seal(packet)
 
@@ -294,17 +303,7 @@ def payment_packet(*, levels=("API", "システム")) -> dict:
 
 
 def base_packet_v2() -> dict:
-    packet = base_packet()
-    packet["schema"] = "test-architecture-v2"
-    packet.pop("history")
-    for row in packet["sources"]:
-        row["semantic_fingerprint"] = sha(f"meaning:{row['source_id']}:v1")
-    for row in packet["assignments"]:
-        row["selection_reason"] = None
-    for row in packet["level_priority"]:
-        row["specialist_levels"] = []
-        row["specialist_reason"] = None
-    return seal(packet)
+    return base_packet()
 
 
 def current_refs_for(packet: dict) -> list[dict]:
@@ -349,54 +348,17 @@ def architecture_owner_scope(packet: dict, approvals: list[dict]) -> dict:
 
 
 def payment_packet_v2(*, levels=("API", "システム")) -> dict:
-    packet = base_packet_v2()
-    approval_ids = {"API": "APR-001", "システム": "APR-002"}
-    packet["assignments"].extend(
-        assignment(
-            f"ARCH-00{index + 2}",
-            TARGET_PAYMENT,
-            level,
-            "承認済みarchitecture",
-            basis_sources=("SRC-001",),
-            approval_id=approval_ids[level],
-        )
-        | {"selection_reason": None}
-        for index, level in enumerate(levels)
-    )
-    row = priority(TARGET_PAYMENT, approved=list(levels), default=["システム"])
-    row.update({"specialist_levels": [], "specialist_reason": None})
-    packet["level_priority"].append(row)
-    coverage_for(packet)
-    return seal(packet)
+    return payment_packet(levels=levels)
 
 
-def evidence_for(
-    packet: dict, *, revision: str = REV, ids: dict | None = None
-) -> list[dict]:
-    pairs = ids or {"APR-001": ["ARCH-002"], "APR-002": ["ARCH-003"]}
-    rows = []
-    for approval_id, assignment_ids in pairs.items():
-        rows.append(
-            {
-                "approval_id": approval_id,
-                "artifact_ref": packet["artifact_ref"],
-                "scope": packet["scope"],
-                "content_fingerprint": packet["content_fingerprint"],
-                "revision": revision,
-                "assignment_ids": assignment_ids,
-                "approver": "品質責任者",
-                "approver_role": "qa_manager",
-                "evidence_ref": f"evidence:{approval_id.lower()}",
-                "state": "承認済み",
-            }
-        )
-    return rows
+def evidence_for(packet: dict, *, ids: dict | None = None) -> list[dict]:
+    return evidence_v2(packet, ids=ids)
 
 
 def approval_target(row: dict, packet: dict) -> dict:
     target = {
         key: row[key]
-        for key in LEGACY_APPROVAL_TARGET_FIELDS
+        for key in ASSIGNMENT_APPROVAL_FIELDS
         if key != "qa_requirement_ref"
     }
     artifact_ref, local_id_revision = row["qa_requirement_ref"].split("#", 1)
@@ -420,20 +382,19 @@ def approval_target(row: dict, packet: dict) -> dict:
         for item in constraints
         if item["threshold_source_id"] is not None
     )
-    target["basis_sources"] = [
-        {
-            key: source_rows[source_id][key]
-            for key in (
-                "source_id",
-                "role",
-                "owner",
-                "scope",
-                "artifact_ref",
-                "semantic_fingerprint",
-            )
+    target["basis_sources"] = []
+    for source_id in sorted(source_ids):
+        source = source_rows[source_id]
+        basis_source = {
+            key: source[key]
+            for key in ("source_id", "role", "owner", "scope", "artifact_ref")
         }
-        for source_id in sorted(source_ids)
-    ]
+        if "semantic_fingerprint" in source:
+            basis_source["semantic_fingerprint"] = source["semantic_fingerprint"]
+        else:
+            basis_source["revision"] = source["revision"]
+            basis_source["content_hash"] = source["content_hash"]
+        target["basis_sources"].append(basis_source)
     target["constraints"] = copy.deepcopy(constraints)
     return target
 
@@ -490,6 +451,8 @@ def current_refs(
             key: source_row[key]
             for key in ("owner", "scope", "artifact_ref", "revision", "content_hash")
         }
+        if "semantic_fingerprint" in source_row:
+            row["semantic_fingerprint"] = source_row["semantic_fingerprint"]
         if overrides and source_row["source_id"] in overrides:
             row.update(overrides[source_row["source_id"]])
         rows.append(row)
@@ -519,13 +482,16 @@ class ValidateTests(unittest.TestCase):
         self.assertFalse(result["complete"])
         self.assertIn("approval_missing", codes(result))
 
-    def test_v2_example_validates_and_v1_remains_readable(self) -> None:
-        legacy = json.loads(EXAMPLE.read_text(encoding="utf-8"))
-        current = json.loads(EXAMPLE_V2.read_text(encoding="utf-8"))
-        self.assertEqual(legacy["schema"], "test-architecture-v1")
+    def test_current_example_validates_and_old_schema_is_unsupported(self) -> None:
+        current = json.loads(EXAMPLE.read_text(encoding="utf-8"))
         self.assertEqual(current["schema"], "test-architecture-v2")
-        self.assertTrue(call(validate_request(legacy))["valid"])
         self.assertTrue(call(validate_request(current))["valid"])
+        old = copy.deepcopy(current)
+        old["schema"] = "test-architecture-v1"
+        seal(old)
+        result = call(validate_request(old))
+        self.assertFalse(result["valid"])
+        self.assertIn("artifact_identity_invalid", codes(result))
 
     def test_specialist_level_uses_reason_and_actual_sources_before_default(
         self,
@@ -953,11 +919,7 @@ class CompletionTests(unittest.TestCase):
 
     def test_bound_approval_completes_approved_assignments(self) -> None:
         packet = payment_packet()
-        result = call(
-            completion(
-                packet, expected_revision=REV, approval_evidence=evidence_for(packet)
-            )
-        )
+        result = call(completion(packet, approval_evidence=evidence_for(packet)))
         self.assertTrue(result["complete"], result)
         self.assertEqual(result["approved_assignment_ids"], ["ARCH-002", "ARCH-003"])
         self.assertEqual(
@@ -1096,32 +1058,56 @@ class CompletionTests(unittest.TestCase):
             ["ARCH-002", "ARCH-003"],
         )
 
-    def test_v2_legacy_evidence_is_readable_but_cannot_confirm_unknown_basis(
-        self,
-    ) -> None:
+    def test_old_approval_evidence_is_rejected(self) -> None:
         packet = payment_packet_v2()
         evidence = evidence_v2(packet)
         legacy = copy.deepcopy(evidence)
         for row in legacy:
-            for approved in row["approved_assignments"]:
-                row_target = next(
-                    item
-                    for item in packet["assignments"]
-                    if item["assignment_id"] == approved["assignment_id"]
-                )
-                approved["approved_target"] = {
-                    key: row_target[key] for key in LEGACY_APPROVAL_TARGET_FIELDS
-                }
+            row.pop("approved_assignments")
+            row["content_fingerprint"] = packet["content_fingerprint"]
+            row["revision"] = REV
         result = call(completion(packet, approval_evidence=legacy))
         self.assertFalse(result["complete"], result)
-        self.assertIn("approval_basis_unverifiable", codes(result))
+        self.assertIn("field_schema_invalid", codes(result))
 
-    def test_v2_missing_semantic_fingerprint_does_not_reuse_approval(self) -> None:
+    def test_v2_source_without_owner_fingerprint_binds_exact_source_bytes(self) -> None:
         packet = payment_packet_v2()
         packet["sources"][0].pop("semantic_fingerprint")
         seal(packet)
-        evidence = evidence_v2(payment_packet_v2())
+        evidence = evidence_v2(packet)
         result = call(completion(packet, approval_evidence=evidence))
+        self.assertTrue(result["complete"], result)
+
+        changed = copy.deepcopy(packet)
+        changed["sources"][0]["revision"] = "qra-r4"
+        changed["sources"][0]["content_hash"] = sha("updated QRA bytes")
+        for row in changed["assignments"]:
+            artifact_ref, local_id_revision = row["qa_requirement_ref"].split("#", 1)
+            local_id, _revision = local_id_revision.split("@", 1)
+            row["qa_requirement_ref"] = f"{artifact_ref}#{local_id}@qra-r4"
+        for row in changed["requirement_coverage"]:
+            artifact_ref, local_id_revision = row["qa_requirement_ref"].split("#", 1)
+            local_id, _revision = local_id_revision.split("@", 1)
+            row["qa_requirement_ref"] = f"{artifact_ref}#{local_id}@qra-r4"
+        seal(changed)
+        result = call(completion(changed, approval_evidence=evidence))
+        self.assertFalse(result["complete"], result)
+        self.assertIn("approval_target_changed", codes(result))
+
+    def test_v2_missing_current_meaning_fingerprint_does_not_reuse_approval(
+        self,
+    ) -> None:
+        packet = payment_packet_v2()
+        evidence = evidence_v2(packet)
+        current_refs = current_refs_for(packet)
+        current_refs[0].pop("semantic_fingerprint")
+        result = call(
+            completion(
+                packet,
+                approval_evidence=evidence,
+                current_source_refs=current_refs,
+            )
+        )
         self.assertFalse(result["complete"], result)
         self.assertIn("approval_basis_unverifiable", codes(result))
 
@@ -1197,50 +1183,32 @@ class CompletionTests(unittest.TestCase):
 
     def test_approval_missing_or_unapproved_or_expired_is_incomplete(self) -> None:
         packet = payment_packet()
-        self.assertIn(
-            "approval_missing", codes(call(completion(packet, expected_revision=REV)))
-        )
+        self.assertIn("approval_missing", codes(call(completion(packet))))
         for state in ("未承認", "失効", "未設定"):
             with self.subTest(state=state):
                 evidence = evidence_for(packet)
                 evidence[0]["state"] = state
-                result = call(
-                    completion(
-                        packet, expected_revision=REV, approval_evidence=evidence
-                    )
-                )
+                result = call(completion(packet, approval_evidence=evidence))
                 self.assertFalse(result["complete"])
                 self.assertIn("approval_not_approved", codes(result))
 
     def test_missing_approver_identity_is_incomplete(self) -> None:
         packet = payment_packet()
-        for field in ("approver", "approver_role", "evidence_ref"):
+        for field in ("approver", "evidence_ref"):
             with self.subTest(field=field):
                 evidence = evidence_for(packet)
                 evidence[0][field] = "未設定"
-                result = call(
-                    completion(
-                        packet, expected_revision=REV, approval_evidence=evidence
-                    )
-                )
+                result = call(completion(packet, approval_evidence=evidence))
                 self.assertIn("approval_identity_missing", codes(result))
 
-    def test_approval_for_old_content_or_old_revision_is_not_reused(self) -> None:
+    def test_approval_for_changed_assignment_meaning_is_not_reused(self) -> None:
         packet = payment_packet()
         evidence = evidence_for(packet)
         changed = copy.deepcopy(packet)
         changed["assignments"][1]["measurement"] = "注文決済の観測を追加"
         seal(changed)
-        result = call(
-            completion(changed, expected_revision=REV, approval_evidence=evidence)
-        )
-        self.assertIn("approval_revision_mismatch", codes(result))
-        result = call(
-            completion(packet, expected_revision="arch-r0", approval_evidence=evidence)
-        )
-        self.assertIn("approval_revision_mismatch", codes(result))
-        result = call(completion(packet, approval_evidence=evidence))
-        self.assertIn("expected_revision_missing", codes(result))
+        result = call(completion(changed, approval_evidence=evidence))
+        self.assertIn("approval_target_changed", codes(result))
 
     def test_approval_for_other_artifact_or_scope_is_rejected(self) -> None:
         packet = payment_packet()
@@ -1251,11 +1219,7 @@ class CompletionTests(unittest.TestCase):
             with self.subTest(field=field):
                 evidence = evidence_for(packet)
                 evidence[0][field] = value
-                result = call(
-                    completion(
-                        packet, expected_revision=REV, approval_evidence=evidence
-                    )
-                )
+                result = call(completion(packet, approval_evidence=evidence))
                 self.assertIn("approval_identity_mismatch", codes(result))
 
     def test_approval_for_another_assignment_is_not_reused(self) -> None:
@@ -1264,12 +1228,10 @@ class CompletionTests(unittest.TestCase):
         # APR-001 covers ARCH-002 only; ARCH-003 must not be borrowed onto it.
         packet["assignments"][2]["approval_id"] = "APR-001"
         seal(packet)
-        result = call(
-            completion(packet, expected_revision=REV, approval_evidence=evidence)
-        )
+        result = call(completion(packet, approval_evidence=evidence))
         self.assertIn("approval_assignment_mismatch", codes(result))
 
-    def test_explicit_choice_outside_default_still_needs_approval_evidence(
+    def test_explicit_choice_outside_default_does_not_need_extra_approval(
         self,
     ) -> None:
         packet = payment_packet()
@@ -1282,17 +1244,9 @@ class CompletionTests(unittest.TestCase):
         )
         seal(packet)
         self.assertTrue(call(validate_request(packet))["valid"])
-        result = call(completion(packet, expected_revision=REV))
-        self.assertFalse(result["complete"])
-        self.assertIn("approval_missing", codes(result))
-        self.assertEqual(
-            [
-                issue["subject_id"]
-                for issue in result["issues"]
-                if issue["code"] == "approval_missing"
-            ],
-            ["ARCH-002"],
-        )
+        result = call(completion(packet))
+        self.assertTrue(result["complete"])
+        self.assertNotIn("approval_missing", codes(result))
 
     def test_approved_basis_without_approval_id_is_invalid(self) -> None:
         packet = payment_packet()
@@ -1341,7 +1295,6 @@ class CompletionTests(unittest.TestCase):
         result = call(
             completion(
                 packet,
-                expected_revision=REV,
                 approval_evidence=evidence_for(packet, ids={"APR-002": ["ARCH-003"]}),
             )
         )
@@ -1386,7 +1339,6 @@ class CompletionTests(unittest.TestCase):
         result = call(
             completion(
                 packet,
-                expected_revision=REV,
                 approval_evidence=evidence_for(packet),
             )
         )
@@ -1507,7 +1459,6 @@ class CompletionTests(unittest.TestCase):
         result = call(
             completion(
                 packet,
-                expected_revision=REV,
                 approval_evidence=evidence_for(packet, ids={"APR-001": ["ARCH-002"]}),
             )
         )
@@ -1591,9 +1542,7 @@ class CompletionTests(unittest.TestCase):
         coverage_for(packet)
         seal(packet)
         evidence = evidence_for(packet)
-        result = call(
-            completion(packet, expected_revision=REV, approval_evidence=evidence)
-        )
+        result = call(completion(packet, approval_evidence=evidence))
         self.assertTrue(result["complete"], result)
         self.assertEqual(
             result["confirmed_assignment_ids"], ["ARCH-001", "ARCH-002", "ARCH-003"]
@@ -1684,11 +1633,7 @@ class CompletionTests(unittest.TestCase):
                 packet = payment_packet()
                 evidence = evidence_for(packet)
                 evidence[0]["approver"] = approver
-                result = call(
-                    completion(
-                        packet, expected_revision=REV, approval_evidence=evidence
-                    )
-                )
+                result = call(completion(packet, approval_evidence=evidence))
                 self.assertFalse(result["complete"], result)
                 self.assertIn("approval_identity_missing", codes(result))
 
@@ -1797,15 +1742,7 @@ class FailClosedTests(unittest.TestCase):
 
     def test_row_limit_is_enforced(self) -> None:
         packet = base_packet()
-        packet["history"] = [
-            {
-                "content_fingerprint": "0" * 64,
-                "replaces": None,
-                "change_reason": "x",
-                "impact_scope": "x",
-                "reconfirm_refs": [],
-            }
-        ] * 501
+        packet["open_items"] = [{}] * 501
         self.assert_blocked(
             json.dumps({"operation": "validate", "artifact": seal(packet)}).encode(),
             "limit_exceeded",

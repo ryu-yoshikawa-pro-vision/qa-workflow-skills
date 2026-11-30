@@ -54,7 +54,7 @@ OPS-09・12〜14・16・17・18。指定がない通常のQA依頼でも、人�
 | test-requirement-design | `design/<scope>/requirements.md` | TR・Machine Entity・runtime契約 |
 | test-condition-design | `design/<scope>/conditions.md` | TCN/CI・Disposition・runtime契約 |
 | test-case-design | `design/<scope>/test-cases.md` | TC・データ・期待結果・runtime契約 |
-| e2e-test-selection | `automation/<scope>/selection.json` | 選定理由・安定ID・必要な過去版。全snapshot内包は見直し、旧形式読取を維持 |
+| e2e-test-selection | `automation/<scope>/selection.json` | 現行選定理由・安定ID・実利用する過去の正式判断/実行証跡への参照。旧machine schemaの読込は要求せず、必要な選定成果物は現行形式で再作成 |
 | coverage-analysis | `reviews/<scope>/coverage.md` | coverage・gap・閉鎖性・必要runtime evidence |
 | adversarial-review | `reviews/<scope>/adversarial-review.md` | 独立指摘。単発は対話回答、継続時のみ保存 |
 | e2e-test-inspection | `automation/<scope>/e2e-inspection.md` | 実装可否・実効設定、調査のみなら必要時保存 |
@@ -128,7 +128,7 @@ QA要求・architecture・計画は、既存機械検証・下流機械処理を
 ## 検証・完了条件
 
 - `test_project_context_owner.py`、`test_project_context_ids.py`、`test_ui_human_editing.py`、`test_feature_registry.py`、`test_test_item_condition_analysis.py`、`test_context_artifact_store.py`、`test_context_runtime_transport.py` と計画3 Skillの `test_f_verifier_requirements.py`、`test_f_verifier_architecture.py`、`test_f_verifier_management.py`、`test_cross_owner_results_to_reporting.py` を変更箇所に応じて個別実行する。05の全suiteも実行する。
-- AT-01/02/03/09/12〜14/16/19/20/21/24/25: 新規・既存・指定あり/なし、別Agent、同一refの再利用、異なるscope・root、権限不足、重複、symlink、旧JSON、Markdown人間編集、変更前後の承認、機密raw、部分保存、必要な旧revisionを確認する。Markdownから後続機械処理への継続、Context後発生成、安全な日本語名・予約名・長いpath・短縮識別子の衝突、別Agentによる同一正本解決も確認する。派生snapshotと本当の重複正本、別sessionの正本解決、NFC/分解表現の新規名・既存実path、内部IDなしの明示ref更新、曖昧な別対象との競合を対比する。
+- AT-01/02/03/09/12〜14/16/19/20/21/24/25: 新規・既存・指定あり/なし、別Agent、同一refの再利用、異なるscope・root、権限不足、重複、symlink、現行JSONの読込とunsupported旧machine JSONの安全な拒否、Markdown人間編集、変更前後の承認、機密raw、部分保存、現行処理で必要な過去revisionを確認する。利用者指定のJSON/Markdownは入力資料として扱い、形式不一致を不存在扱いしない。Markdownから後続機械処理への継続、Context後発生成、安全な日本語名・予約名・長いpath・短縮識別子の衝突、別Agentによる同一正本解決も確認する。派生snapshotと本当の重複正本、別sessionの正本解決、NFC/分解表現の新規名・既存実path、内部IDなしの明示ref更新、曖昧な別対象との競合を対比する。
 - 39 Skillの標準配置・形式・粒度・保存不要条件を各ownerと成果物マトリクスに反映する。特定ハーネス・案件初期化・provider選択なしの利用、既存Markdown/JSON fixtureの意味・ID・必要な機械検証・保護、06の形式別下流処理を確認する。全形式の完全相互変換は要求しない。
 
 ## 実装結果・検証（2026-11-28）
@@ -140,3 +140,7 @@ QA要求・architecture・計画は、既存機械検証・下流機械処理を
 ## 独立レビュー指摘への対応（2026-11-30）
 
 P2-01の既存非NFC path対応を確認した。新規pathはNFCに正規化して作成し、既存pathは正規化だけを理由に拒否・改名しない。一意な既存実pathを利用し、NFC/NFD候補が併存する場合は曖昧として停止する。`test_cross_owner_feature_to_candidates.py`の実filesystem fixtureを含む10件がPASSし、NFC新規作成、既存NFD path利用、衝突時の拒否を確認した。filesystemが両表現を区別できない環境ではfixtureがskipする契約を維持する。
+
+### 2026-11-30 旧機械成果物の扱い
+
+実path、利用者指定のMarkdown/JSON、現行schemaの正本、安定ID・現行履歴・必要な過去の正式記録は維持する。一方、旧Skillが生成したmachine schemaの読込・更新・migrationは必須にしない。現行schemaに合わない既存ファイルは無断で上書き・改名・削除せず、根拠sourceと有効な判断から必要な現行成果物を指定先または既存配置規則に従う明確な現行pathへ作る。曖昧な正本を自動選択しない。P1-09のITEM/COND旧schema read互換は追加しない。現行feature inventoryからのITEM/COND保存・読込・更新・再利用と、別sessionでのhandoffは継続受入する。

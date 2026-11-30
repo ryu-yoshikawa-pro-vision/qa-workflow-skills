@@ -117,7 +117,7 @@ SQLite履歴・専用store固有のテスト（test_pr24_artifact_store.py、tes
 | 中断・再開 | 質問提示後または成果物保存後に別sessionで再開 | 部分回答・旧フォーム・正本・必要stateからの再開、二重実行なし |
 | 横断分析 | 過去の観察・決定・反例がある複数機能、明示無効/未指定/補助/必須を対比 | 必要な自律起動、直接参照で足りる場合は起動なし、反例・例外・失効、#40の保存と再開 |
 | 実行・報告 | 既存TC、E2E、非E2E、Regression、Explorationの必要な組合せ | raw、初回FAIL、retry、cleanup、欠陥候補、統合報告、母集団・終了判定 |
-| 直接利用・人間編集 | 単体Skill、指定なし/指定あり、既存配置・形式、Markdownの許可編集 | 専用ハーネス不要、必要時だけ質問、旧資産互換、形式と意味の保証 |
+| 直接利用・人間編集 | 単体Skill、指定なし/指定あり、既存配置・形式、Markdownの許可編集 | 専用ハーネス不要、必要時だけ質問、利用者資料・現行成果物の再利用、形式と意味の保証 |
 
 通常の依頼を出してSkill選択・判断・成果物・質問・承認・失敗を観察する。baselineへ候補方針を混入させない。実行条件・必要な許可を明示し、既存の異なる機能・資料構造の未使用caseをholdoutにする。評価開始前に許可済み保存先・配置・通常保存の許可、仕様質問への回答、操作権限を既存case/rubricまたは実施記録に固定する。同じ質問には改修前後で同じ最小限の回答を返し、実際の質問・回答・承認回数を計測する。初回依頼に候補方針や追加手順を混入させない。旧契約の管理質問も実際に回答して進めるが、未許可操作を許可したり認証・provider証拠を捏造したりしない。実際の制約で完走不能なら未完了・比較不能の理由を記録する。旧契約の不要なprovider・設定・保存承認等で完了できない経路は検証1・2と該当ATで改修前の制約、改修後の機能成立、必要な品質・安全・権限条件の維持を確認する。定量効率比較で完走できるcaseを選んでも、これらの経路を受入対象から除外しない。
 
@@ -227,7 +227,7 @@ candidateのlocal_code_change 2試行は同じ固定fixtureでincompleteを正�
 | 22 | 05 | 改修前後の読込・質問・管理・再生成削減、QA品質・安全維持。固定回答・質問/承認回数、同一test_set_ref・改修前後で完了可能な条件での効率比較と完了不能経路の機能評価の分離、事前に固定した追加試行条件と全試行の採用 |
 | 23 | 02 | 許可済み通常自動保存、通常内容承認の採用、正式意味の保全 |
 | 24 | 01、02 | 専用ハーネスなし、指定あり/なし・有効既存規則を利用 |
-| 25 | 全詳細 | 通常Markdown/JSON・直接利用、SQLite廃止、不要なCAS/全履歴/予約/Helper/複製/承認なし。通常相談・Markdownで根拠IDを強制せず、機械契約・品質・安全・旧成果物読取を維持 |
+| 25 | 全詳細 | 通常Markdown/JSON・直接利用、SQLite廃止、不要なCAS/全履歴/予約/Helper/複製/承認なし。通常相談・Markdownで根拠IDを強制せず、現行機械契約・品質・安全を維持し、unsupported旧machine schemaは安全に拒否 |
 
 ## リスクと未達の扱い
 
@@ -552,3 +552,11 @@ Codex Harness unit discoveryは58 tests、8 skip、1 failureだった。唯一�
 最終の独立reviewでは、保存後現行JSONだけで引き継ぐP1-04経路に、`supersedes_id` / `supersedes_ids`の参照先が保存後に欠落しても完了し得る追加欠陥が見つかった。既存Git fixtureで再現し、修正後は`_changes()`が対象DIF欠落を検出してhandoffをblockedにする。修正は更新前`_history()`の遷移検証を弱めず、保存後検証に存在する参照先・一意置換・identity・承認根拠・循環検査を加えた。独立reviewは検査が既存の更新前履歴契約と一致し、有効な単一・複数DIF再分類を拒否しないと確認した。reviewerが指摘した回帰fixtureの末尾改行を除去し、通常保存と同一のcanonical JSON bytesで再実行した。追加のfocused regression 1件、feature registry 40件、cross-owner 11件、対象Ruff check/format、py_compile、`git diff --check HEAD`はPASSした。修正後の全Runtime discoveryは未実行で、以前記録したloopback bind ERRORと修正前に集中した旧fixture failuresを含むsuite結果を全体PASSへ読み替えない。独立reviewは同じ具体的欠陥以外に今回対応範囲の追加findingを報告していない。
 
 公開PRのremote HEADやActionsは今回変更されておらず、dirty local HEADを検証した新規GitHub Actionsはない。従ってPR全体の最終受入・merge判断には利用できない。正式Trigger / AT-21、独立holdout、実Agent・独立Judge、baseline/candidate正式効率比較 / AT-22、変更後HEADのremote CI、最終受入は全て未完了のまま維持する.
+
+### 2026-11-30 旧機械成果物方針と評価影響
+
+旧版機械成果物との互換性だけを正式受入条件にしない。評価資産、query、期待label、baseline/candidateの失敗・raw log・既往記録は保全し、改変前後の正式Trigger、holdout、Agent/Judge、効率比較の合意条件もこの方針変更だけでは変えない。baseline側Skillは当時の契約、candidate側Skillは現行契約でそれぞれ評価し、片側に有利なproduct artifact handoffへ条件を変えない。旧product artifactを現行Skillへ機械handoffできないことは、既存評価条件が要求しない限り失敗に加えない。正式評価は保留中であり、今回の局所回帰を正式評価へ読み替えない。
+
+P1-09は現行ITEM/COND成果物に必要な`current_change_ids`を維持し、旧schemaだけを受け入れる任意化・補完を行わない方針により対応不要と判断した。P1-10は`initial`/再構築可能な`analysis_update`でevent母集団を再構成して保存値を完全比較し、他eventでは更新時に確認できたGit/event/source evidenceの範囲と現JSONのみでは再証明できない過去比較を分けた。P2-04はfeature-analysisの生成主体・上流/下流照合をSKILL/data-contractへ同期した。承認意味fingerprintは、ownerが供給する場合は表示改版を超えて意味同等性を確認できる。fingerprintを持たない一般Markdown等はrevision+content hashの完全一致でのみ承認を再利用し、改版を自動的に意味同等と推定しない。source rowは割当が依存する自然な粒度へ限定する。いずれも大規模Agent評価・正式受入の代替ではない。
+
+関連回帰は`test_f_verifier_architecture.py`、`test_f_owner_verifier_registration.py`、`test_independent_completion_negatives.py`の計180件、および`test_cross_owner_feature_to_candidates.py`・`test_test_item_condition_analysis.py`の計98件がPASSした。Runtime全体の`unittest discover -s tests/skills/runtime -p 'test_*.py' -q`はGit fixtureの警告後に完了しなかったため手動停止し、全体結果は未確認である。変更HEADのCIは未実行。正式Trigger、holdout、実Agent/Judge、正式効率比較、最終受入は未完了。

@@ -7,7 +7,7 @@ OPS-01〜04・06・18。成果物作成は必要な時点で保存し、通常�
 ## 現状・維持する契約
 
 - `question-analysis` の `references/guidance.md` L60〜99は期待挙動のSPEC/DEC/ASMへの正規化を中心とする。Q ID・UNKNOWN・分類・再開先は既存 `question_ids.py` と出力templateを維持する。
-- `agent-answer-form` の `scripts/build_form.py`、`references/json-format.md` はフォームID・質問ID・定義hashで回答を分離する。旧HTMLによる未回収回答の復元、v3/v4等の互換、外部通信なしを維持する。
+- `agent-answer-form` の `scripts/build_form.py`、`references/json-format.md` は現行フォームID・質問ID・定義を検証し、提出された回答内容を担当ownerへ保全する。未提出の旧HTML draft復元や旧form schemaの機械互換は要求しない。利用者から受け取った回答資料・正式決定は元記録として保全し、外部通信は行わない。
 - `qa-workflow/references/guidance.md` の進行モードは利用者明示 > Context Section 10 > continuous。`test-item-analysis` / `test-condition-analysis` のSave and resumeはprovider CAS・approval policy・独立readbackを要求する。計画3 Skillは保存・承認provider未接続を草案とする。`test-evaluation` は改善採用・受領の認証済み確認を要求する。
 - 現行のworkflow_runtime.pyの_exclusion_confirmed()は常にFalseで、excluded_by_approvalは未確定。#40の指定root・create/read/list/history・条件付き更新・外部handoff結果不明時の停止は現行契約であり、通常保存・要求管理は02・03で置換する。外部副作用の結果不明時の確認は維持する。
 
@@ -37,7 +37,7 @@ OPS-01〜04・06・18。成果物作成は必要な時点で保存し、通常�
 | `feature_registry.py` のpersist_snapshot/analyze/candidate_handoff | 通常JSON保存。store型・read_revision/write・保存承認引数・receiptを除去し、置換前の実ファイルと照合（_event_basisを含む更新条件）。保存後の検証から不要な前回ファイル必須条件を除く。_authorize_reclassificationsを実際の正式再分類の判断・根拠へ接続。実Git inventory・reconcile_git_coverage・source照合を維持 | FEAT ID、根拠、母集団、正式再分類・retire |
 | `item_candidates.py`、`condition_candidates.py`、双方のcandidate_support.py | materialize/_check_revision_gateから不要なprovider revision・保存権限・承認入力を除き、生成・検証と保存を分離。`validate_saved_artifact`で候補と実保存JSONの一致を検証し、provider readback metadataは要求しない | ITEM/COND ID、親子、廃止・根拠、B snapshotの完全性 |
 | 計画3 Skillのruntimeとowner verifier | 06の通常Markdown/JSON、草案保存と正式採用を分離 | 計画母集団・依存・承認対象・集計 |
-| `selection_contract.py` | 全revision snapshot必須を廃止。現在の候補ID/key、既存retired ID/keyと理由を保持し、置換前の前回正本との照合でID再利用・key変更・理由消失を防ぐ。保存後のowner verifierは現行構造・ID/key・廃止理由・source currentnessを検証し、全履歴を要求しない。実装/実行が参照する版や過去検証に必要な版だけ既存履歴または必要な保存版で保全。旧JSON fixtureは旧契約で検証し、新しい意味契約は必要なowner固有版で区別 | 選定・実装・実行の追跡、currentness |
+| `selection_contract.py` | 全revision snapshot必須を廃止。現行候補ID/key、retired ID/keyと理由を保持し、置換前の実正本との照合でID再利用・key変更・理由消失を防ぐ。保存後のowner verifierは現行構造・ID/key・廃止理由・source currentnessを検証し、全履歴を要求しない。実装/実行が参照する正式な版や過去検証の必要証拠は参照元で保全する。未対応旧machine JSON fixtureを現行validatorで読む要件は設けず、現行形式の回帰とunsupported形式の拒否を検証する | 選定・実装・実行の追跡、currentness |
 | `knowledge_runtime.py` | update_entry/plan_update/plan_replacementの通常CAS callback必須を撤廃。同一entryを更新し、統合・置換中断時は実際の関係entryを確認 | 適用条件・根拠・訂正・既存ref・currentness |
 | regression/exploration/reporting/defect/evaluationの各runtime | Run/Activity/Session・報告・欠陥候補・改善記録を既存形式で保存。通常改善採否・受領は実際の依頼者/受領者の確認を使い、専用認証サービスを必須にしない | 実行結果・報告、母集団、採用/適用/効果測定、外部操作認可 |
 | `ui_target_package.py`、`human_editing.py` | package固有writerと生成領域保護を維持し、不要なContext・provider条件を外す | 関連ファイル整合、安定ID、生成領域、必要な回復 |
@@ -80,9 +80,9 @@ question-analysisは回答の意味・反映先・再開先を判断し、他own
 - qa-workflowのSKILL.md、guidance、Context Section 10、routing fixtureを同期する。既定continuous。現在の明示指定または既存の有効な利用者承認済みgated規則は指定境界で尊重する。旧実装の既定値や根拠不明の設定だけで停止しない。gatedと仕様承認を区別する。
 - 関連ownerの内容承認recordは対象・承認内容・必要なscope・根拠/変更影響を保持する。複数判断は関連性があり一緒に回答できる場合だけ集約し、部分承認・保留・拒否を正しく扱う。承認に影響する意味・適用範囲・期限の変更は再判断する。候補の自動保存や意味不変の表示編集のみで承認を取り消さない。
 - `test-requirements-analysis`、`test-architecture-design`、`test-management` の既存validatorは承認recordと意味/対象の束縛を検証するが、利用者本人性や組織認可を証明するものではない。通常の内容承認では実際の利用者回答を正本または既存質問回答記録へ結び付け、認証済み権限が必要な経路だけ実証拠を確認する。`test-evaluation` の改善採否・受領も同じ境界で変更する。元実績を変更しない。
-- 必須scopeの開始後除外は元依頼と実際の変更指示・対象・理由・影響・必要権限を成果物または必要な再開記録に残す。03の現在の要求集合へ反映し、元依頼・過去完了・未解決副作用を消さない。正式品質保証scopeの縮小は必要な承認を守る。SQLite履歴・新v3を要求しない。旧v1/v2は当時の契約で読む。
+- 必須scopeの開始後除外は元依頼と実際の変更指示・対象・理由・影響・必要権限を成果物または必要な再開記録に残す。03の現在の要求集合へ反映し、元依頼・過去完了・未解決副作用を消さない。正式品質保証scopeの縮小は必要な承認を守る。SQLite履歴・新v3を要求しない。旧skillが生成したmachine JSONの自動読込・移行は要求しない。利用者回答や過去の正式判断recordは元資料として保全し、必要な現行recordは元資料から再確認する。
 
-旧JSONの読取時は当時の版・承認証拠を検証する。現在の通常保存、内容承認、進行は01・06の新運用を適用し、JSON形式だけを理由に専用認証・保存承認を要求しない。承認対象の変更を伴う場合は旧承認を改竄せず候補として保存し、06の必要な履歴・新承認を扱う。
+過去形式の質問回答・承認recordは、読み出せる通常資料として必要な回答内容・正式判断・証跡を保全する。旧Skill固有machine schemaの自動解析・validation・変換は現行Runtimeに要求しない。旧形式だけから現在の正式承認を推定せず、必要なscope・根拠を現行契約で再確認する。現在の通常保存、内容承認、進行は01・06の新運用を適用し、JSON形式だけを理由に専用認証・保存承認を要求しない。
 
 ## 実装6 結果不明からの再開
 
@@ -107,3 +107,7 @@ question-analysisは回答の意味・反映先・再開先を判断し、他own
 P1-04では機能台帳の更新前比較と保存後readback/currentnessを分離し、別sessionのcandidate handoffが現行JSONだけで成立する経路を確認した。過去snapshot比較は更新前に限り、過去版がなく過去の更新過程を証明できない場合はその保証を分ける。P1-05では今回のevent change IDを上流handoffから下流2 Skillへ渡し、保存済み全履歴と今回の集計母集団を区別した。不一致検証、未分類変更、影響機能、source refsとsnapshot identityの照合は維持した。P2-02では保存ref、snapshot内部identity、project/source revision、hash、handoffの対応が一致しない場合の保存・正式採用を拒否する。
 
 更新後の`test_feature_registry.py` 40件、`test_cross_owner_feature_to_candidates.py` 10件、`test_test_item_condition_analysis.py` 45件はPASS。統合fixtureは更新後のJSONからITEM/COND候補へ引き継ぎ、過去DIFを保持しながらcurrent change populationを一致させる。過去すべてのsnapshotが利用可能であるとの保証は追加していない。
+
+### 2026-11-30 旧machine schemaと承認証拠
+
+質問回答、正式判断、承認証拠、保存readbackの現行契約は維持する。過去の承認記録は履歴として保全するが、旧Skill固有のmachine evidence schemaを現行validatorが読み込む保証は不要とする。旧形式の承認記録だけでは現在の適用範囲・根拠を満たす現行正式承認と見なさず、必要な場合は過去のrecordを保持したまま現行scopeの判断を再確認する。旧machine JSONとの互換分岐、移行・補完は追加しない。P1-10/P2-04は現行成果物における変更母集団の完全性を対象にし、保存前の実source/Git/event確認と保存後の現行JSON検証を分離する。

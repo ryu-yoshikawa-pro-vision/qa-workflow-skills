@@ -26,7 +26,7 @@ Do not start for product feature discovery alone (`feature-analysis`), UI struct
 7. Report uncovered known feature candidates and source uncertainty separately. Only calculate feature-to-item candidate identification over a complete, nonempty, current feature inventory. Do not turn unknown scope, unknown-status features, stale items, or a zero denominator into 100%. Retired items are excluded from stale/unknown/recheck state and need no revalidation.
 8. Hand `ITEM-*` refs, candidate revision fingerprint, source refs/revisions, validator evidence, gaps, and unknowns to `test-condition-analysis` and `test-condition-design`. Candidate correspondence is advisory; do not decide item-condition applicability, formal coverage, expected results, or execution.
 
-Older v1 artifacts without `feature_inventory_context` remain readable and retain their IDs/history. They cannot establish a complete source population in crosscheck; the next successful materialization adds current B context without rewriting prior events.
+`feature_inventory_context.current_change_ids` is required and is the exact event population produced as `feature-analysis.event_change_ids`, including unclassified changes; it is not the full retained DIF history. The saved B snapshot and analysis handoff must agree, and consumers do not re-fetch Git. A prior machine artifact that does not meet this current contract is not read or migrated automatically; preserve it unchanged and rebuild a current candidate only from available source material and still-valid decisions/evidence. Current-format items keep stable IDs and append-only history across ordinary updates.
 
 ## Save and resume
 

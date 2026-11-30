@@ -27,7 +27,7 @@ description: QA要求・製品構成・重要品質特性に対し、テスト�
 
 `assets/output-template.md`の形式を使います。割当IDはartifact系列内で安定させ、ref・revision・scopeと合わせます。環境準備や保存先が未接続の状態を成功としません。
 
-人間向け設計だけなら通常Markdownを正本にします。既存機械処理・下流集計が必要な場合は`references/data-contract.md`の`test-architecture-v2` JSONを使い、既存v1 JSONは旧契約で読みます。v2は`scripts/architecture_runtime.py`の`validate`・`validate_readback`・`impact`・`completion_check`で検証します。完了には各QA要求と決定済みlevelの確定割当が必要で、未承認案だけでは完了しません。承認が必要な割当は、根拠sourceの意味指紋と関連制約を含む証拠を使います。通常保存のためのprovider revisionや保存承認は要求しません。validatorは渡された承認証拠の意味上の束縛を検査しますが、意味指紋の出所、承認者本人性、証拠の真正性は確立しません。
+人間向け設計だけなら通常Markdownを正本にします。機械処理・下流集計が必要な場合は`references/data-contract.md`の現行`test-architecture-v2` JSONを使い、`scripts/architecture_runtime.py`の`validate`・`validate_readback`・`impact`・`completion_check`で検証します。未対応schemaの機械成果物は自動変換せず、必要な現行成果物だけを元資料・有効な判断・証跡から再作成します。元資料や過去の正式判断・実行証跡は保持し、旧ファイルを無断変更しません。完了には各QA要求と決定済みlevelの確定割当が必要で、未承認案だけでは完了しません。承認が必要な割当は、割当が参照する根拠の意味と関連制約を含む証拠を使います。source ownerの意味fingerprintを得られない入力は、現在のrevisionとcontent hashが承認時と一致する場合に限り再利用できます。通常保存のためのprovider revisionや保存承認は要求しません。validatorは渡された承認証拠の意味上の束縛を検査しますが、意味fingerprintの出所、承認者本人性、証拠の真正性は確立しません。
 
 ## 次の担当
 

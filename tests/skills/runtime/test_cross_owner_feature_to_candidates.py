@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import subprocess
 import sys
@@ -16,6 +17,7 @@ for skill in ("feature-analysis", "test-item-analysis", "test-condition-analysis
     sys.path.insert(0, str(ROOT / "skills" / skill / "scripts"))
 sys.path.insert(0, str(ROOT / "tests" / "skills" / "runtime"))
 
+from candidate_support import ContractError  # noqa: E402
 from condition_candidates import run as run_conditions  # noqa: E402
 from feature_registry import (  # noqa: E402
     _artifact_path,
@@ -154,6 +156,77 @@ class FeatureToCandidateHandoffTests(unittest.TestCase):
             "retirements": [],
         }
 
+    def _population_handoff(
+        self,
+        handoff: dict,
+        *,
+        event: str,
+        changes: list[dict],
+        current_ids: list[str],
+    ) -> dict:
+        result = copy.deepcopy(handoff)
+        inventory = result["feature_inventory"]
+        snapshot = inventory["snapshot"]
+        analysis = inventory["analysis"]
+        snapshot["event"] = event
+        if event == "analysis_update":
+            snapshot["event_basis"] = {
+                "source_revision": snapshot["source_revision"],
+                "evidence_ref": "review/current-population",
+            }
+        snapshot["changes"] = changes
+        snapshot["event_change_ids"] = current_ids
+        current_rows = {row["id"]: row for row in changes}
+        numerator = sorted(
+            change_id
+            for change_id in current_ids
+            if change_id in current_rows
+            and current_rows[change_id]["classification"]
+            in {"impact", "no_impact", "out_of_scope"}
+        )
+        unclassified = sorted(set(current_ids) - set(numerator))
+        reasons = [f"change_unclassified:{change_id}" for change_id in unclassified]
+        if not current_ids:
+            reasons.append("change_denominator_zero")
+        analysis["status"] = "incomplete" if reasons else "complete"
+        analysis["reasons"] = sorted(reasons)
+        analysis["metrics"]["change_classification"] = {
+            "numerator_ids": numerator,
+            "denominator_ids": current_ids,
+            "rate": len(numerator) / len(current_ids) if current_ids else None,
+        }
+        analysis["handoff"].update(
+            snapshot_sha256=hashlib.sha256(
+                json.dumps(
+                    snapshot,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest(),
+            current_change_ids=current_ids,
+            impacted_feature_ids=sorted(
+                {
+                    feature_id
+                    for change_id in current_ids
+                    if change_id in current_rows
+                    if current_rows[change_id]["classification"] == "impact"
+                    for feature_id in current_rows[change_id]["feature_ids"]
+                }
+            ),
+            approval_required_change_ids=sorted(
+                change_id
+                for change_id in current_ids
+                if change_id in current_rows
+                if current_rows[change_id]["classification"]
+                in {"no_impact", "out_of_scope"}
+            ),
+            unclassified_change_ids=unclassified,
+        )
+        result["feature_ref"]["content_hash"] = analysis["handoff"]["snapshot_sha256"]
+        self.assertEqual(current_ids, sorted(current_ids))
+        return result
+
     def test_saved_json_snapshot_is_accepted_by_both_candidate_owners(self) -> None:
         saved, _ = self._save_and_read()
         self.assertEqual(saved["status"], "stored", saved)
@@ -220,6 +293,141 @@ class FeatureToCandidateHandoffTests(unittest.TestCase):
                     "candidates": request["candidates"],
                 }
             )
+
+    def test_downstream_owners_reject_incomplete_reconstructible_populations(self):
+        saved, _ = self._save_and_read()
+        self.assertEqual(saved["status"], "stored", saved)
+        handoff = candidate_handoff(
+            root=self.root,
+            artifact_ref=ARTIFACT_REF,
+            previous_snapshot=None,
+            observed_head_revision=self.head,
+        )
+        current = handoff["feature_inventory"]["snapshot"]["changes"][0]
+        old_revision_change = copy.deepcopy(current)
+        old_revision_change.update(
+            id="DIF-002",
+            before_revision="head-v0",
+            after_revision="head-v0",
+            locator="src/auth-old.py",
+            evidence_ref="evidence/old-diff",
+        )
+        superseding_change = copy.deepcopy(current)
+        superseding_change.update(
+            id="DIF-002",
+            evidence_ref="evidence/corrected-diff",
+            supersedes_id="DIF-001",
+            approval_ref="approval/reclassification",
+            approval_revision="approval-r1",
+        )
+        invalid_cases = (
+            ("missing-required", "initial", [current], []),
+            ("duplicate", "initial", [current], ["DIF-001", "DIF-001"]),
+            ("unknown", "initial", [current], ["DIF-999"]),
+            (
+                "superseded",
+                "initial",
+                [current, superseding_change],
+                ["DIF-001"],
+            ),
+            (
+                "historical-change-in-current-event",
+                "analysis_update",
+                [current, old_revision_change],
+                ["DIF-001", "DIF-002"],
+            ),
+        )
+        for name, event, changes, ids in invalid_cases:
+            with self.subTest(name=name):
+                forged = self._population_handoff(
+                    handoff, event=event, changes=changes, current_ids=ids
+                )
+                self.assert_rejected(lambda: run_items(self.item_request(forged)))
+                feature_ids = [
+                    row["id"]
+                    for row in forged["feature_inventory"]["snapshot"]["features"]
+                ]
+                condition_result = {
+                    "operation": "materialize",
+                    "scope": "Sample",
+                    "artifact_ref": "qa/conditions/candidates.json",
+                    "feature_inventory": forged["feature_inventory"],
+                    "source_refs": [forged["feature_ref"]],
+                    "previous_artifact": None,
+                    "candidates": [
+                        {
+                            "candidate_key": "auth-access",
+                            "identity_action": "new",
+                            "condition_id": None,
+                            "related_condition_ids": [],
+                            "reason": "feature inventory source",
+                            "name": "authorization access",
+                            "intent": "verify current access control",
+                            "kind": "api",
+                            "applicable_item_kinds": ["api"],
+                            "feature_refs": feature_ids,
+                            "item_refs": [],
+                            "authority_refs": [],
+                            "evidence_refs": [forged["feature_ref"]],
+                            "candidate_state": "unconfirmed",
+                            "unknowns": ["formal Authority is not supplied"],
+                        }
+                    ],
+                    "retirements": [],
+                }
+                self.assert_rejected(lambda: run_conditions(condition_result))
+
+    def assert_rejected(self, operation):
+        try:
+            result = operation()
+        except ContractError:
+            return
+        self.assertFalse(result["valid"], result)
+
+    def test_unclassified_and_zero_change_populations_remain_explicit(self):
+        saved, _ = self._save_and_read()
+        self.assertEqual(saved["status"], "stored", saved)
+        handoff = candidate_handoff(
+            root=self.root,
+            artifact_ref=ARTIFACT_REF,
+            previous_snapshot=None,
+            observed_head_revision=self.head,
+        )
+        unclassified = copy.deepcopy(
+            handoff["feature_inventory"]["snapshot"]["changes"][0]
+        )
+        unclassified["classification"] = "unclassified"
+        incomplete = self._population_handoff(
+            handoff,
+            event="initial",
+            changes=[unclassified],
+            current_ids=["DIF-001"],
+        )
+        self.assertEqual(
+            incomplete["feature_inventory"]["analysis"]["handoff"][
+                "current_change_ids"
+            ],
+            ["DIF-001"],
+        )
+        self.assertEqual(
+            incomplete["feature_inventory"]["analysis"]["handoff"][
+                "unclassified_change_ids"
+            ],
+            ["DIF-001"],
+        )
+        self.assertTrue(run_items(self.item_request(incomplete))["valid"])
+
+        no_change = self._population_handoff(
+            handoff, event="initial", changes=[], current_ids=[]
+        )
+        self.assertEqual(
+            no_change["feature_inventory"]["analysis"]["status"], "incomplete"
+        )
+        self.assertEqual(
+            no_change["feature_inventory"]["analysis"]["handoff"]["current_change_ids"],
+            [],
+        )
+        self.assertTrue(run_items(self.item_request(no_change))["valid"])
 
     def test_updated_snapshot_reuses_one_current_change_population_downstream(
         self,

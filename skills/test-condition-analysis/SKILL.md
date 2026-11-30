@@ -25,7 +25,7 @@ Do not start for formal TCN / CI / disposition / expected-result design (`test-c
 6. Report possible missing item refs, item candidates without a pair proposal, condition candidates without a pair proposal, incomplete source population, and unconfirmed candidates as review prompts. Do not decide applicability, exclusion, duplication, or coverage.
 7. Keep candidate counts, E-owned applicability/formal-design results, and execution counts separate. D outputs `null`/not-provided for measurements owned by E or execution owners; zero candidates do not mean 100% coverage.
 
-Older v1 item and condition artifacts without `feature_inventory_context` remain readable with IDs/history preserved, but their crosscheck is incomplete until a new materialization carries current B context. A well-formed item ID that is not present is reported as unconfirmed with a recheck request; D does not create the item or decide that it is formally rejected.
+`feature_inventory_context.current_change_ids` is required for both item and condition candidates and is the exact event population from `feature-analysis.event_change_ids`, including unclassified changes; it is not all retained DIF history. The snapshot and analysis handoff must match, and consumers do not re-fetch Git. Prior machine artifacts without the current context/history contract are not read or migrated automatically; preserve them unchanged and rebuild current candidates from available source material and valid decisions/evidence. Current-format IDs and append-only history remain stable across ordinary updates. A well-formed item ID that is not present is reported as unconfirmed with a recheck request; D does not create the item or decide that it is formally rejected.
 
 ## Save and resume
 

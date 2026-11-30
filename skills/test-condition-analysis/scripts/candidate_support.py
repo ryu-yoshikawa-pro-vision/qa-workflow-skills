@@ -145,13 +145,11 @@ def identification_coverage(
 
 
 def validate_history_event_ids(events: list[dict[str, Any]]) -> None:
-    """Accept legacy event hashes, then require linked IDs for new appended events."""
+    """Require every current history event to bind its sequence and predecessor."""
     previous_event_id = None
-    linked_history_started = False
     for sequence, event in enumerate(events):
         body = {key: value for key, value in event.items() if key != "event_id"}
         event_id = event["event_id"]
-        legacy_id = fingerprint(body)
         linked_id = fingerprint(
             {
                 "event": body,
@@ -159,18 +157,10 @@ def validate_history_event_ids(events: list[dict[str, Any]]) -> None:
                 "previous_event_id": previous_event_id,
             }
         )
-        if linked_history_started:
-            if event_id != linked_id:
-                raise ContractError(
-                    "history_event_integrity",
-                    "linked history event is altered or missing",
-                )
-        elif event_id == linked_id:
-            linked_history_started = True
-        elif event_id != legacy_id:
+        if event_id != linked_id:
             raise ContractError(
                 "history_event_integrity",
-                "legacy history event does not match its content",
+                "history event is altered or missing its sequence link",
             )
         previous_event_id = event_id
 
@@ -339,6 +329,7 @@ def feature_inventory(value: Any) -> dict[str, Any]:
         "artifact_revision",
         "source_revision",
         "event",
+        "event_change_ids",
         "sources",
         "expected_source_ids",
         "features",
@@ -473,24 +464,47 @@ def feature_inventory(value: Any) -> dict[str, Any]:
             "feature_inventory_analysis_mismatch", "superseded change is missing"
         )
     active_change_ids = set(change_rows) - superseded_ids
-    stored_current_ids = snapshot.get("event_change_ids")
-    if stored_current_ids is None and snapshot.get("event") == "initial":
-        current_change_ids = sorted(active_change_ids)
-    elif isinstance(stored_current_ids, list):
-        current_change_ids = string_list(
-            stored_current_ids, "snapshot.event_change_ids"
-        )
-        if current_change_ids != sorted(current_change_ids) or not set(
-            current_change_ids
-        ).issubset(active_change_ids):
-            raise ContractError(
-                "feature_inventory_analysis_mismatch",
-                "current change population is incomplete or invalid",
-            )
-    else:
+    stored_current_ids = snapshot["event_change_ids"]
+    if not isinstance(stored_current_ids, list):
         raise ContractError(
             "feature_inventory_snapshot_incomplete",
             "saved event change population is unavailable",
+        )
+    current_change_ids = string_list(stored_current_ids, "snapshot.event_change_ids")
+    if current_change_ids != sorted(current_change_ids) or not set(
+        current_change_ids
+    ).issubset(active_change_ids):
+        raise ContractError(
+            "feature_inventory_analysis_mismatch",
+            "current change population is incomplete or invalid",
+        )
+    expected_current_ids: list[str] | None = None
+    if snapshot["event"] == "initial":
+        expected_current_ids = sorted(active_change_ids)
+    elif snapshot["event"] == "analysis_update":
+        source_revisions = {
+            row.get("id"): row.get("revision")
+            for row in snapshot["sources"]
+            if isinstance(row, dict)
+            and row.get("status") == "complete"
+            and isinstance(row.get("id"), str)
+            and isinstance(row.get("revision"), str)
+        }
+        reconstructible = all(
+            change_rows[did].get("source_id") in source_revisions
+            for did in active_change_ids
+        )
+        if reconstructible:
+            expected_current_ids = sorted(
+                did
+                for did in active_change_ids
+                if change_rows[did].get("after_revision")
+                == source_revisions[change_rows[did].get("source_id")]
+            )
+    if expected_current_ids is not None and current_change_ids != expected_current_ids:
+        raise ContractError(
+            "feature_inventory_analysis_mismatch",
+            "stored change population differs from the current event",
         )
     current_change_rows = {
         change_id: change_rows[change_id] for change_id in current_change_ids
@@ -1009,11 +1023,7 @@ def validate_item_artifact(value: Any) -> dict[str, Any]:
         "history",
         "content_fingerprint",
     }
-    legacy_required = required - {"feature_inventory_context"}
-    if not isinstance(value, dict) or frozenset(value) not in {
-        frozenset(required),
-        frozenset(legacy_required),
-    }:
+    if not isinstance(value, dict) or set(value) != required:
         raise ContractError(
             "item_artifact_schema", "item artifact fields do not match v1"
         )

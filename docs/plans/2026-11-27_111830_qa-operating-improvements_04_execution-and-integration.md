@@ -80,3 +80,7 @@ WCAG-EM工程、sample/variation/process、ランダム選択の実結果、現�
 直接TC/E2E/非E2E実行、raw保護・cleanup・結果不明、既存CI handoff、reportingとowner結果連携を維持した。WCAG正式評価/報告のSQLite依存と不要なCAS/全履歴を除き、実際に保存されたPlan・評価結果・closureを既存runtimeで検証する契約へ同期した。browser handoffの開始前安全制御だけに使うtest-only SQLite providerはproduction保存と分離して維持した。最終差分reviewで見つけた旧claim field、削除済みclaim-provider reason、generic conditional-write/CAS/reservation説明を現行handoff guidance・output template・Markdown rendererから除去し、browser ownerのatomic start/releaseと実際に共有されたresourceのrelease確認を残した。外部runner、owner、issue serviceへの実接続はPlan対象外で未実施。
 
 WCAG runtime contractは19件PASS。非E2E runner、workflow integration、CI handoffを含むruntime suiteは1,415/1,416件PASS。残る `test_real_local_http_status_200_with_wrong_body_fails` はloopback socket bindがsandboxに拒否され、未検証。許可範囲・実接続を広げていない。remote CIはpushをしていないため未実行。
+
+### 2026-11-30 実行raw evidenceと旧機械schema
+
+実際のテスト結果、raw evidence、欠陥情報、cleanup結果、権限・外部副作用の記録は旧schema互換方針の対象外であり保全する。旧機械成果物のschemaを実行Runtimeが読込・変換する必要はない。形式不一致の過去実行artifactから実行結果・cleanup成功を推定・再生成しない。現行実行契約で必要な結果が不足し、再実行が安全かつ必要な場合に限り、担当Skillの現行手順で実施する。機密rawの保護、未実行/FAIL/不明の区別、実際のcleanup確認は維持する。

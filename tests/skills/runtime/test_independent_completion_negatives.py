@@ -217,6 +217,7 @@ def qa_source(sid: str, art: str, rev: str, local: str, scope: str = SCOPE) -> d
         "artifact_ref": art,
         "revision": rev,
         "content_hash": sha(f"{art}-content"),
+        "semantic_fingerprint": sha(f"meaning:{sid}:v1"),
         "acquisition": "取得済",
         "approval_state": "承認済み",
         "approval_evidence_ref": f"evidence:{art}-approval",
@@ -233,6 +234,7 @@ def ta_source() -> dict:
         "artifact_ref": TA_SRC_ART,
         "revision": "ta-r1",
         "content_hash": sha("ta-content"),
+        "semantic_fingerprint": sha("meaning:SRC-002:v1"),
         "acquisition": "取得済",
         "approval_state": "不要",
         "approval_evidence_ref": None,
@@ -268,6 +270,7 @@ def asg(
         "automation": "自動",
         "measurement": "完了状態の観測",
         "selection_basis": basis,
+        "selection_reason": None,
         "basis_source_ids": list(bases),
         "source_ids": src
         if src is not None
@@ -299,6 +302,8 @@ def prio(target: str, *, explicit=(), approved=(), default=()) -> dict:
         "levels": levels,
         "decision": decision,
         "conflict_resolution": None,
+        "specialist_levels": [],
+        "specialist_reason": None,
     }
 
 
@@ -327,7 +332,7 @@ def coverage(packet: dict) -> None:
 def base_packet() -> dict:
     """QA要求1件（SRC-001）、既定値の確定割当1件（ARCH-001, システム）の完了可能な packet。"""
     packet = {
-        "schema": "test-architecture-v1",
+        "schema": "test-architecture-v2",
         "owner": OWNER,
         "artifact_ref": ART,
         "scope": SCOPE,
@@ -339,8 +344,9 @@ def base_packet() -> dict:
         "constraints": [],
         "open_items": [],
         "change_impacts": [],
-        "history": [],
     }
+    for source in packet["sources"]:
+        source["semantic_fingerprint"] = sha(f"meaning:{source['source_id']}:v1")
     coverage(packet)
     return seal(packet)
 
@@ -378,7 +384,6 @@ def approved_packet() -> dict:
 def approvals_for(
     packet: dict,
     *,
-    revision: str = REV,
     pairs=None,
     scope: str | None = None,
     artifact: str | None = None,
@@ -388,14 +393,82 @@ def approvals_for(
     pairs = pairs or {"APR-001": ["ARCH-002"], "APR-002": ["ARCH-003"]}
     rows = []
     for approval_id, assignment_ids in pairs.items():
+        approved_assignments = []
+        for assignment_id in assignment_ids:
+            assignment = next(
+                row
+                for row in packet["assignments"]
+                if row["assignment_id"] == assignment_id
+            )
+            artifact_ref, local_revision = assignment["qa_requirement_ref"].split(
+                "#", 1
+            )
+            local_id, _revision = local_revision.split("@", 1)
+            constraints = sorted(
+                (
+                    row
+                    for row in packet["constraints"]
+                    if assignment_id in row["assignment_ids"]
+                ),
+                key=lambda row: row["constraint_id"],
+            )
+            source_rows = {row["source_id"]: row for row in packet["sources"]}
+            source_ids = set(assignment["source_ids"])
+            source_ids.update(
+                row["threshold_source_id"]
+                for row in constraints
+                if row["threshold_source_id"] is not None
+            )
+            target = {
+                key: assignment[key]
+                for key in (
+                    "assignment_id",
+                    "target_ref",
+                    "target_kind",
+                    "level",
+                    "test_type",
+                    "method",
+                    "verification_responsibility",
+                    "environment",
+                    "data",
+                    "runner_tool",
+                    "automation",
+                    "measurement",
+                    "selection_basis",
+                    "selection_reason",
+                    "basis_source_ids",
+                    "source_ids",
+                )
+            }
+            target["qa_requirement_identity"] = {
+                "artifact_ref": artifact_ref,
+                "local_id": local_id,
+            }
+            target["basis_sources"] = [
+                {
+                    key: source_rows[source_id][key]
+                    for key in (
+                        "source_id",
+                        "role",
+                        "owner",
+                        "scope",
+                        "artifact_ref",
+                        "semantic_fingerprint",
+                    )
+                }
+                for source_id in sorted(source_ids)
+            ]
+            target["constraints"] = copy.deepcopy(constraints)
+            approved_assignments.append(
+                {"assignment_id": assignment_id, "approved_target": target}
+            )
         rows.append(
             {
                 "approval_id": approval_id,
                 "artifact_ref": artifact or packet["artifact_ref"],
                 "scope": scope or packet["scope"],
-                "content_fingerprint": packet["content_fingerprint"],
-                "revision": revision,
                 "assignment_ids": assignment_ids,
+                "approved_assignments": approved_assignments,
                 "approver": approver,
                 "approver_role": "approver",
                 "evidence_ref": f"evidence:{approval_id.lower()}",
@@ -406,6 +479,23 @@ def approvals_for(
 
 
 def cc(packet: dict, **extra) -> dict:
+    extra.setdefault(
+        "current_source_refs",
+        [
+            {
+                key: source[key]
+                for key in (
+                    "owner",
+                    "scope",
+                    "artifact_ref",
+                    "revision",
+                    "content_hash",
+                    "semantic_fingerprint",
+                )
+            }
+            for source in packet["sources"]
+        ],
+    )
     return run_cli(
         ARCH_SCRIPT, {"operation": "completion_check", "artifact": packet, **extra}
     )
@@ -433,7 +523,6 @@ def owner_evidence(
     *,
     approvals=None,
     stored: str | None = None,
-    expected: str = REV,
 ) -> dict:
     text = stored if stored is not None else canon(packet)
     refs = [
@@ -443,6 +532,7 @@ def owner_evidence(
             "artifact_ref": s["artifact_ref"],
             "revision": s["revision"],
             "content_hash": s["content_hash"],
+            "semantic_fingerprint": s["semantic_fingerprint"],
         }
         for s in packet["sources"]
     ]
@@ -454,7 +544,6 @@ def owner_evidence(
             "artifact_ref": packet["artifact_ref"],
             "content_hash": sha(text),
         },
-        "expected_revision": expected,
         "current_source_refs": refs,
         "approval_evidence": approvals if approvals is not None else [],
     }
@@ -656,9 +745,7 @@ class ArchitectureCompletionNegatives(unittest.TestCase):
         packet = approved_packet()
         packet["assignments"][1]["disposition"] = "未承認案"  # ARCH-002 (API)
         seal(packet)
-        result = cc(
-            packet, expected_revision=REV, approval_evidence=approvals_for(packet)
-        )
+        result = cc(packet, approval_evidence=approvals_for(packet))
         self.assertFalse(result["complete"], result)
         self.assertIn("level_unconfirmed", arch_codes(result))
         self.assertEqual(arch_subjects(result, "level_unconfirmed"), [T_PAY])
@@ -736,24 +823,24 @@ class ArchitectureCompletionNegatives(unittest.TestCase):
     ) -> None:
         # 期待結果（正常系）: 承認済みの2 levelがいずれも確定割当＋一致する承認証拠を持てば complete=true。
         packet = approved_packet()
-        result = cc(
-            packet, expected_revision=REV, approval_evidence=approvals_for(packet)
-        )
+        result = cc(packet, approval_evidence=approvals_for(packet))
         self.assertTrue(result["complete"], result)
         self.assertEqual(
             result["confirmed_assignment_ids"], ["ARCH-001", "ARCH-002", "ARCH-003"]
         )
 
-    def test_approval_for_old_revision_is_incomplete(self) -> None:
-        # 期待結果: 承認証拠が旧revision（arch-r0）向けなら complete=false（approval_revision_mismatch）。
+    def test_approval_for_changed_assignment_meaning_is_incomplete(self) -> None:
+        # 期待結果: 承認後に対象assignmentの意味が変われば旧承認を再利用できない。
         packet = approved_packet()
+        approvals = approvals_for(packet)
+        packet["assignments"][1]["method"] = "changed method"
+        seal(packet)
         result = cc(
             packet,
-            expected_revision=REV,
-            approval_evidence=approvals_for(packet, revision="arch-r0"),
+            approval_evidence=approvals,
         )
         self.assertFalse(result["complete"], result)
-        self.assertIn("approval_revision_mismatch", arch_codes(result))
+        self.assertIn("approval_target_changed", arch_codes(result))
 
     def test_approval_for_other_scope_or_artifact_is_incomplete(self) -> None:
         # 期待結果: 承認証拠が別scope・別artifact向けなら complete=false。
@@ -765,7 +852,6 @@ class ArchitectureCompletionNegatives(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 result = cc(
                     packet,
-                    expected_revision=REV,
                     approval_evidence=approvals_for(packet, **kwargs),
                 )
                 self.assertFalse(result["complete"], result)
@@ -786,7 +872,6 @@ class ArchitectureCompletionNegatives(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 result = cc(
                     packet,
-                    expected_revision=REV,
                     approval_evidence=approvals_for(packet, **kwargs),
                 )
                 self.assertFalse(result["complete"], result)
@@ -801,7 +886,6 @@ class ArchitectureCompletionNegatives(unittest.TestCase):
                 seal(packet)
                 result = cc(
                     packet,
-                    expected_revision=REV,
                     approval_evidence=approvals_for(
                         packet, pairs={bad: ["ARCH-002"], "APR-002": ["ARCH-003"]}
                     ),
@@ -926,8 +1010,8 @@ class OwnerVerifierAndResumeNegatives(unittest.TestCase):
 
     def test_known_limit_old_self_consistent_evidence_still_verifies(self) -> None:
         # 既知の制約（報告に明記）: owner verifier は現行の readback を再取得しない。
-        # 古い revision の stored_content と、それに一致する readback・expected_revision の組は
-        # 自己整合するため verified になる。現行 readback を取得して渡すのは呼出し側の責務。
+        # supplied stored contentとreadback hashの整合は検証するが、実ファイル取得元の真正性は
+        # validatorの保証外であり、信頼できる呼出し側が現在のreadbackを渡す責務を持つ。
         old = approved_packet()
         old_ev = ta_scope_with(old, approvals=approvals_for(old))
         self.assertEqual(owner_verifiers.verify(TA, old_ev)["status"], "verified")

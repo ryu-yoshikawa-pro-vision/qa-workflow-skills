@@ -234,6 +234,7 @@ def feature_inventory(*, features=None, status="complete", source_status="comple
         "source_revision": "commit:abc123",
         "operation_id": "fixture:feature-1",
         "event": "initial",
+        "event_change_ids": ["DIF-001"],
         "expected_source_ids": ["SRC-001"],
         "sources": [
             {
@@ -291,6 +292,7 @@ def feature_inventory(*, features=None, status="complete", source_status="comple
     elif effective_status == "incomplete" and complete_source:
         snapshot["changes"] = []
         snapshot["candidates"] = []
+    snapshot["event_change_ids"] = sorted(row["id"] for row in snapshot["changes"])
     return {
         "snapshot": snapshot,
         "analysis": _feature_analysis(snapshot, effective_status),
@@ -2672,7 +2674,7 @@ class TestReviewRegressionFindings(unittest.TestCase):
             lambda: self.crosscheck(invalid, condition),
         )
 
-    def test_history_ids_are_unique_idempotent_and_legacy_compatible(self):
+    def test_history_ids_are_unique_idempotent_and_linked(self):
         first_item = _materialize_item(
             item_request(candidates=[item_candidate("seed", reason="same reason")])
         )["candidate"]
@@ -2785,27 +2787,10 @@ class TestReviewRegressionFindings(unittest.TestCase):
                 {key: value for key, value in event.items() if key != "event_id"}
             )
         _refresh_artifact_fingerprint(legacy_item)
-        validate_item_artifact(legacy_item)
-        migrated_item = _materialize_item(
-            item_request(
-                candidates=[
-                    item_candidate(
-                        "legacy-next",
-                        action="reuse",
-                        item_id="ITEM-001",
-                        name="migrated without rewriting history",
-                    )
-                ],
-                previous=legacy_item,
-            )
-        )["candidate"]
-        self.assertEqual(
-            migrated_item["history"][0]["event_id"],
-            legacy_item["history"][0]["event_id"],
-        )
-        self.assertNotEqual(
-            migrated_item["history"][1]["event_id"],
-            migrated_item["history"][0]["event_id"],
+        _assert_contract_code(
+            self,
+            "history_event_integrity",
+            lambda: validate_item_artifact(legacy_item),
         )
 
         legacy_condition = copy.deepcopy(first_condition)
@@ -2814,28 +2799,9 @@ class TestReviewRegressionFindings(unittest.TestCase):
                 {key: value for key, value in event.items() if key != "event_id"}
             )
         _refresh_artifact_fingerprint(legacy_condition)
-        validate_crosscheck_item_artifact(legacy_item)
-        validate_condition_artifact = run_conditions(
-            {"operation": "validate", "artifact": legacy_condition}
-        )
-        self.assertTrue(validate_condition_artifact["valid"])
-        migrated_condition = _materialize_condition(
-            condition_request(
-                candidates=[
-                    condition_candidate(
-                        "legacy-next",
-                        action="reuse",
-                        condition_id="COND-001",
-                        name="migrated without rewriting history",
-                    )
-                ],
-                previous=legacy_condition,
-            )
-        )["candidate"]
-        self.assertEqual(
-            migrated_condition["history"][0]["event_id"],
-            legacy_condition["history"][0]["event_id"],
-        )
+        with self.assertRaises(ContractError) as caught:
+            run_conditions({"operation": "validate", "artifact": legacy_condition})
+        self.assertEqual(caught.exception.code, "history_event_integrity")
 
         altered = copy.deepcopy(third_item)
         altered["history"][0]["reason"] = (
@@ -3374,7 +3340,7 @@ class TestReviewRegressionFindings(unittest.TestCase):
             result["candidate"]["feature_inventory_context"]["artifact_revision"],
         )
 
-    def test_legacy_v1_artifacts_read_without_rewriting_history(self):
+    def test_artifacts_without_current_feature_context_are_rejected(self):
         item = _materialize_item(
             item_request(candidates=[item_candidate("legacy-item")])
         )["candidate"]
@@ -3389,43 +3355,14 @@ class TestReviewRegressionFindings(unittest.TestCase):
         _refresh_artifact_fingerprint(legacy_condition)
         item_history = copy.deepcopy(legacy_item["history"])
         condition_history = copy.deepcopy(legacy_condition["history"])
-        self.assertIsNotNone(validate_item_artifact(legacy_item))
-        self.assertIsNotNone(validate_crosscheck_item_artifact(legacy_item))
-        self.assertTrue(
-            run_conditions({"operation": "validate", "artifact": legacy_condition})[
-                "valid"
-            ]
-        )
-
-        legacy_crosscheck = self.crosscheck(legacy_item, legacy_condition)
-        self.assertEqual(legacy_crosscheck["status"], "incomplete")
-        self.assertTrue(
-            any(
-                issue["code"] == "source_population_incomplete"
-                for issue in legacy_crosscheck["issues"]
-            )
-        )
-
-        migrated_item = _materialize_item(
-            item_request(
-                candidates=[],
-                previous=legacy_item,
-            )
-        )["candidate"]
-        migrated_condition = _materialize_condition(
-            condition_request(
-                candidates=[],
-                previous=legacy_condition,
-            )
-        )["candidate"]
-        self.assertEqual(migrated_item["history"], item_history)
-        self.assertEqual(migrated_condition["history"], condition_history)
-        self.assertEqual(migrated_item["id_history"], legacy_item["id_history"])
-        self.assertEqual(
-            migrated_condition["id_history"], legacy_condition["id_history"]
-        )
-        self.assertIn("feature_inventory_context", migrated_item)
-        self.assertIn("feature_inventory_context", migrated_condition)
+        with self.assertRaises(ContractError):
+            validate_item_artifact(legacy_item)
+        with self.assertRaises(ContractError):
+            validate_crosscheck_item_artifact(legacy_item)
+        with self.assertRaises(ContractError):
+            run_conditions({"operation": "validate", "artifact": legacy_condition})
+        self.assertEqual(legacy_item["history"], item_history)
+        self.assertEqual(legacy_condition["history"], condition_history)
 
 
 if __name__ == "__main__":

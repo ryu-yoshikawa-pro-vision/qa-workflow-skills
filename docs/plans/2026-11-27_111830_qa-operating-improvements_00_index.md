@@ -21,7 +21,7 @@ PRN-01〜09、Q01〜12、ISTQB・IVECを参照するQA活動の基本原則は�
 
 単発相談・レビュー・調査は対話回答を基本とするが、許可済み保存先があり再利用価値を確認した知識は必要分だけ自律的に保存する。非保存指定・A/B無効指定・機密保護を尊重する。今回の正式実Agent評価はCodexで行い、他clientはリポジトリ内の単体配布・移植性テストで確認する。明示指定がない限りハーネス・モデルの選定、比較、最適化を行わない。
 
-Skillの単体利用、既存のschema・ID・履歴の読取互換、正式仕様のAuthority、実行結果のraw保存と合否、必要な独立検証、開発用Git保護は維持する。形式・配置・Runtimeの変更は本Planで指定する範囲に限り、旧Planを無条件に無効化しない。改修済み経路では旧契約と新契約が同時に有効にならないよう、正本を置き換える。
+Skillの単体利用、現行schema内の再利用・ID・履歴、正式仕様のAuthority、実行結果のraw保存と合否、必要な独立検証、開発用Git保護は維持する。過去の元資料・正式判断・実行証跡も保全する。旧Skillが生成したmachine schemaの読込互換は必須にせず、形式不一致の旧生成物は必要な範囲だけ元根拠から現行形式で再作成する。形式・配置・Runtimeの変更は本Planで指定する範囲に限り、旧Planを無条件に無効化しない。改修済み経路では旧契約と新契約が同時に有効にならないよう、正本を置き換える。
 
 ### 既存契約の置換範囲
 
@@ -72,7 +72,7 @@ Skillの単体利用、既存のschema・ID・履歴の読取互換、正式仕�
 
 ## リスク・未確定事項
 
-- 計画3 Skillの通常Markdown/JSON、成果物中心の完了、SQLite廃止を改修契約とする。基準mainのGit treeにSQLite資産はない。旧DB移行・export・永続互換writerは追加しない。既存JSON/Markdownの意味、ID、必要な過去成果物の読取を維持する。
+- 計画3 Skillの通常Markdown/JSON、成果物中心の完了、SQLite廃止を改修契約とする。基準mainのGit treeにSQLite資産はない。旧DB移行・export・永続互換writerは追加しない。現行JSON/Markdownの意味・ID・現行成果物の再利用を維持し、過去の元資料・正式判断・必要な実行証跡は機械schema互換と分けて保全する。
 - 全Skill定義、実行用スクリプトの関連コード走査、主要関数・関連テスト・CIを確認した。全reference・fixtureの行単位照合、改修後の回帰・実Agent効果は未確認。変更経路の呼出し元・先と評価資産を照合する。
 - 実Agent評価はCodexを使用し、入力はリポジトリ内の評価資産に限定する。他clientは既存単体配布・移植性検証を利用する。実行条件を記録し、実行不能・未認可の評価は未実施とする。外部運用受入やモデル・ハーネス比較を要求しない。
 
@@ -142,3 +142,11 @@ Plan 05の同日監査記録を、過去の無効評価、未達sandbox起動、
 semantic dataset validatorは39 Skill / 227 casesを検証し、runner 27 testsとrepository 14 testsがPASS。deterministic eval runner 12 testsとrouting回帰21 testsがPASSし、repository deterministic suiteは674 tests中673 PASS、loopback bindの1 error。Code Qualityのformat-tracked契約19、patch-whitespace 3、security contract 2 tests、変更Python 33 filesのRuff check/format、compile、`git diff --check HEAD`はPASSした。Ruffはローカル0.15.2でCI pinned 0.16.8とは不一致。`skills-ref`と`dprint`は未導入のため実検証していない。現在のdirty HEADに対するGitHub Actionsは未実行で、既存公開HEADのCI結果を流用しない。
 
 独立reviewの追跡確認で、P1-04の保存後現行JSON引継ぎにdangling `supersedes_id` / `supersedes_ids`を受け入れる追加欠陥を確認した。過去行を除いた保存JSONを現行handoffへ渡すと、修正前は誤って完了経路に進むことを再現した。`_changes()`で参照先存在、置換一意性、同一変更identity、再分類根拠、循環のないsupersessionを検査し、canonical JSON fixtureで当該理由を確認する回帰を追加した。独立reviewは既存の履歴検査との整合と有効な単一・複数変更の再分類互換を確認し、ほかに今回範囲の具体的欠陥を見つけなかった。fixtureから末尾改行を除き、旧コードではcanonicality理由に隠れずdangling参照を通る構造に修正した。最終の局所検証はP1-04回帰1件、feature registry 40件、cross-owner 11件、対象Ruff check/format、py_compile、`git diff --check HEAD`が成功した。ローカル差分は未commit・未pushのまま保持している。正式Trigger、holdout、実Agent/独立Judge、正式効率比較、変更HEADのremote CI、最終受入は未達であり、PR全体を完了とは扱わない.
+
+### 2026-11-30 旧機械成果物互換方針の適用
+
+本節は、過去の実装記録にある「旧成果物読取を維持した」という当時の状態を変更せず、現在の互換性要求を置き換える。本Planと詳細Plan 01〜06にある「既存schema・旧JSON・旧workflow stateを現行Runtimeで読み、更新・再開する」要求のうち、旧Skill生成の機械処理用成果物との版間互換に限って優先する。最新版の機械成果物については、現行schemaでの保存・読込・更新・別session再開・Skill間handoff・source currentness・stable ID・必要な履歴・変更根拠を引き続き保証する。利用者指定のMarkdown/JSON、元source、正式判断・過去承認、実行raw evidence、失敗/評価/実装記録は旧機械schemaと別に保全し、互換性を理由に破棄しない。
+
+現行契約に適合しない旧機械成果物は、自動変換・補完・上書きせず、形式不一致を識別して必要な範囲だけ現行Skillで再作成する。過去記録と有効な判断・根拠は再利用する。OPS・ATの目的、安全条件、正式受入基準は削減しない。P1-09はこの合意に基づき対応不要、P1-10とP2-04は現行成果物の母集団完全性・Skill間連携の問題として対応する。既存評価資産・baseline・raw記録は保全し、各版の正式評価条件は変更しない。Trigger、holdout、Agent/Judge、正式効率比較、最終受入は引き続き未完了。
+
+今回、P1-10の保存後母集団確認とITEM/CONDの同一handoff検証、P2-04の現行契約を実装・記述へ反映した。architecture承認fingerprintは既存ownerが提供する意味範囲に限り、fingerprintのない通常Markdownはrevisionとcontent hashの完全一致を使う。関連runtime modules 180件、feature/candidate連携2 modules 98件、対象Ruff check/format、py_compileはPASS。Runtime全体discoverは実行したが、Git fixtureの警告後に完了せず手動中断し、test resultなし。変更は未commit・未pushであり、変更HEADのCI、正式評価は未実施。

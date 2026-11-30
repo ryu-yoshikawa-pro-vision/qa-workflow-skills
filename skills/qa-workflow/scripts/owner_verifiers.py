@@ -776,29 +776,13 @@ def _verify_requirements(scope: dict[str, Any]) -> dict[str, Any]:
 def _verify_architecture(scope: dict[str, Any]) -> dict[str, Any]:
     """test-architecture-design: stored assignment packet (architecture_runtime.py).
 
-    Evidence adds ``approval_evidence`` (supplied outside the packet). V2 approvals
-    bind to the approved assignment meaning. V1 evidence retains its legacy saved
-    revision and whole-packet fingerprint checks.
+    Evidence adds ``approval_evidence`` (supplied outside the packet). Current
+    approvals bind to the approved assignment meaning and its current sources.
     """
     evidence = _evidence(scope)
-    stored = _evidence(scope)
-    artifact_preview, _ = _canonical_stored_json(
-        stored.get("stored_content"), "stored_content"
-    )
-    is_v1 = (
-        isinstance(artifact_preview, dict)
-        and artifact_preview.get("schema") == "test-architecture-v1"
-    )
     keys = STORED_OWNER_KEYS | {"approval_evidence"}
-    if is_v1:
-        keys |= {"expected_revision"}
-        legacy_revision = stored.get("expected_revision")
-        if not isinstance(legacy_revision, str) or not legacy_revision.strip():
-            raise VerificationFailed("owner_verification_schema_invalid")
-    else:
-        legacy_revision = None
-    artifact, digest, _semantic_revision, readback = _stored_owner_artifact(
-        stored, scope["target"], TA_SCRIPT, keys
+    artifact, digest, _, _ = _stored_owner_artifact(
+        evidence, scope["target"], TA_SCRIPT, keys
     )
     refs = _current_source_refs(evidence)
     _require_current(
@@ -816,7 +800,6 @@ def _verify_architecture(scope: dict[str, Any]) -> dict[str, Any]:
             {
                 "operation": "completion_check",
                 "artifact": artifact,
-                **({"expected_revision": legacy_revision} if is_v1 else {}),
                 "approval_evidence": approvals,
                 "current_source_refs": refs,
             },
@@ -825,8 +808,7 @@ def _verify_architecture(scope: dict[str, Any]) -> dict[str, Any]:
     return _stored_identity(
         artifact,
         digest,
-        legacy_revision,
-        candidate_fingerprint=readback.get("candidate_fingerprint"),
+        artifact["content_fingerprint"],
     )
 
 

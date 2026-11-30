@@ -6,7 +6,7 @@ test-requirements-analysis、test-architecture-design、test-managementの保存
 
 ## 形式と必要な情報
 
-指定・既存正本を優先する。未指定で既存機械検証・下流集計を必要とする依頼はJSONを正本、人間向け文書だけなら通常Markdownを正本とする。Markdownに専用JSON block、escape、固定列、全fieldの完全round-tripを要求しない。既存v1 JSONのschema・ID・必要な過去承認を旧契約で読む。新規JSONは既存schemaを優先し、意味変更に必要な場合だけowner固有版を追加する。
+指定・既存正本を優先する。未指定で既存機械検証・下流集計を必要とする依頼はJSONを正本、人間向け文書だけなら通常Markdownを正本とする。Markdownに専用JSON block、escape、固定列、全fieldの完全round-tripを要求しない。現行JSONは現行schemaで検証する。未対応の旧machine JSONは自動読込・変換せず、必要な現行成果物を元資料・有効な判断から作成する。旧ファイルと過去承認は履歴として保全する。新規JSONは既存schemaを優先し、意味変更に必要な場合だけowner固有版を追加する。
 
 <!-- dprint-ignore -->
 | 担当 | 必要な意味情報 |
@@ -21,7 +21,7 @@ Markdownは既存output-templateの自然な見出し・表を用い、必要な
 
 保存と承認は別。通常内容承認は実回答、対象、内容、適用範囲、必要な期限を記録する。正式決裁・リスク受容・操作認可が必要なら実権限を確認する。保存やhashを承認としない。
 
-承認対象は要求の目的・scope・成功条件・根拠、方式の割当・選択理由・共有制約と根拠、計画の対象・母集団・基準・項目・リスク対応等の意味。2026-11-28実装記録時点の旧`architecture_runtime._check_approval`はassignment IDに成果物全体のcontent fingerprintとexpected revisionを束縛していた。現行v2はassignmentの判断projectionに加え、ownerが生成したsource/requirement semantic fingerprint、実際のcurrent source ref、関係する制約の意味projectionを照合する。必要な現行sourceまたは意味識別情報がない・変化した承認は無条件に再利用しない。旧JSON証拠は旧契約で読み、旧証拠だけで現在の変更根拠まで確認済みとしない。無関係な別割当・表示変更で失効させず、変更影響を受ける割当だけ再評価する。成果物全体のfingerprint束縛、承認対象hashの別基盤、provider revision、専用認証callbackは追加しない。
+承認対象は要求の目的・scope・成功条件・根拠、方式の割当・選択理由・共有制約と根拠、計画の対象・母集団・基準・項目・リスク対応等の意味。2026-11-28実装記録時点の旧`architecture_runtime._check_approval`はassignment IDに成果物全体のcontent fingerprintとexpected revisionを束縛していた。現行v2はassignmentの判断projectionに加え、ownerが生成したsource/requirement semantic fingerprint、実際のcurrent source ref、関係する制約の意味projectionを照合する。必要な現行sourceまたは意味識別情報がない・変化した承認は無条件に再利用しない。旧machine JSON/evidenceの読込互換は要求しない。過去の正式承認recordは保全し、旧evidenceだけで現在の根拠・適用範囲が確認済みとは扱わない。無関係な別割当・表示変更で失効させず、変更影響を受ける割当だけ再評価する。成果物全体のfingerprint束縛、承認対象hashの別基盤、provider revision、専用認証callbackは追加しない。
 
 必要な承認時の内容は既存Git履歴、正式決定・回答、当時の必要な版で保持する。全履歴・固定SHA snapshot directoryを要求しない。現在草案、過去の承認済み内容、下流が現在使える内容を区別し、承認された範囲だけ採用する。必要な旧版取得不能・根拠失効なら該当採用のみ保留し編集原文を残す。無断復元・上書き・全面再承認なし。
 
@@ -37,16 +37,28 @@ QA要求・方式・計画の通常Markdown/JSON正本、保存時承認と機�
 
 ## レベル選択
 
-正式な機械処理用JSONでは、architectureの既存level_priority行に specialist_levels（既存level enumの集合）、specialist_reason（文字列またはnull）を追加する。assignmentsには selection_reason（文字列またはnull）を追加し、selection_basisとdecisionに「QA専門判断」を許容する。明示/承認済みが両方存在して異なる場合は既存の未確定・競合解決を維持する。それ以外は explicit_levels > approved_levels > 根拠あるspecialist_levels > default_levels。選ばれなかった集合を削除しない。specialist_levelsが空ならspecialist_reasonはnull、選択時は理由と実basis_source_idsを必須とし、source取得・QA要求の必要承認を確認する。割当集合が選択集合と一致し各assignmentのbasisがdecisionと一致することを_validate_prioritiesで検査する。selection_reasonはQA専門判断時必須、他はnull可。既定外を選んだことだけで_check_approvalを要求しない。実際に正式な承認済み方式を変える、組織決裁/対象外/リスク受容を要する時は旧承認範囲と新しい判断を照合する。旧v1のlevel enum・既定比較・承認は旧契約で検証する。必要な意味変更に限りowner固有の版を追加する。API等のenumを無断改名せず、レベル・タイプ・方式の区別を05と照合する。
+正式な機械処理用JSONでは、architectureの既存level_priority行に specialist_levels（既存level enumの集合）、specialist_reason（文字列またはnull）を追加する。assignmentsには selection_reason（文字列またはnull）を追加し、selection_basisとdecisionに「QA専門判断」を許容する。明示/承認済みが両方存在して異なる場合は既存の未確定・競合解決を維持する。それ以外は explicit_levels > approved_levels > 根拠あるspecialist_levels > default_levels。選ばれなかった集合を削除しない。specialist_levelsが空ならspecialist_reasonはnull、選択時は理由と実basis_source_idsを必須とし、source取得・QA要求の必要承認を確認する。割当集合が選択集合と一致し各assignmentのbasisがdecisionと一致することを_validate_prioritiesで検査する。selection_reasonはQA専門判断時必須、他はnull可。既定外を選んだことだけで_check_approvalを要求しない。実際に正式な承認済み方式を変える、組織決裁/対象外/リスク受容を要する時は旧承認範囲と新しい判断を照合する。現行v2のlevel enum・既定比較・承認だけを機械検証し、未対応旧schemaは拒否する。必要な意味変更に限りowner固有の版を追加する。API等のenumを無断改名せず、レベル・タイプ・方式の区別を05と照合する。
 
 通常のQA相談・初期調査・Markdown方式設計には、JSONのsource IDを必須としない。実際の仕様・コード・観測の参照と判断理由を示し、ID未発行を理由にシステムテストへ戻さない。根拠自体が不足する場合は暫定判断・未確定として区別する。後続の機械処理では実sourceを既存schemaで識別し、必要な根拠・承認を検証する。Contextや要求JSONをID取得だけの目的で作らない。
 
 ## 検証
 
-既存3 owner verifier、cross-owner reporting、owner registry、runtime portability、依存/currentnessテストを利用する。通常Markdown編集、指定JSON・旧v1読取/更新、必要機械入力の欠落・曖昧さ・不正型、計画母集団・終了基準、部分承認・別割当・共有制約、表示変更と意味不変、旧承認版取得不能、草案と現在採用、権限・根拠失効、必要な過去版、保存失敗を対比する。全形式round-trip・共通parserの実装を受入条件にしない。01/02/05のATで実保存・編集・既存JSON利用を確認する。通常相談・MarkdownでID未発行の実根拠による専門判断、根拠自体の不足、後続の機械入力生成と正本の維持、必要snapshotの参照と再検証、機械JSONの不正・欠落source IDを対比する。派生snapshotとMarkdownが共存する場合の正本探索、実際の重複正本、厳密な旧schemaへの未定義項目の混入、参照元と利用時点の照合、別sessionでの再開を確認する。
+既存3 owner verifier、cross-owner reporting、owner registry、runtime portability、依存/currentnessテストを利用する。通常Markdown編集、指定JSON・現行schemaの読取/更新、unsupported旧形式の安全な拒否、必要機械入力の欠落・曖昧さ・不正型、計画母集団・終了基準、部分承認・別割当・共有制約、表示変更と意味不変、旧承認版取得不能、草案と現在採用、権限・根拠失効、必要な過去版、保存失敗を対比する。全形式round-trip・共通parserの実装を受入条件にしない。01/02/05のATで実保存・編集・既存JSON利用を確認する。通常相談・MarkdownでID未発行の実根拠による専門判断、根拠自体の不足、後続の機械入力生成と正本の維持、必要snapshotの参照と再検証、機械JSONの不正・欠落source IDを対比する。派生snapshotとMarkdownが共存する場合の正本探索、実際の重複正本、厳密な旧schemaへの未定義項目の混入、参照元と利用時点の照合、別sessionでの再開を確認する。
 
 ## 独立レビュー指摘への対応（2026-11-30）
 
 P1-02では、v2承認projectionにsource/constraintの意味を含めるだけでなく、current source refsと意味fingerprintを担当ownerの出力から供給するよう接続した。QRAとmachine Entityの意味fingerprintは表示空白を正規化し、内容変更を識別する。`completion_check()`は現行source refsとのimpact照合後だけ承認を確認する。無関係な割当を維持し、根拠不取得・fingerprint欠落・意味変更はstale/unknownとして扱う。旧版読取と旧承認recordは書き換えない。
 
 修正後の`test_f_verifier_architecture.py` 84件、`test_f_verifier_requirements.py` 45件、`test_test_analysis_entities.py` 18件、`test_independent_completion_negatives.py` 27件はPASS。変更対象の決定論的検証であり、実Agent/Judgeまたは正式な全体受入ではない。
+
+## 2026-11-30 旧機械schema互換方針の適用
+
+上記のv1 read/validate、旧承認証拠の現在利用、およびv1/v2別契約は当時の実装・検証経過として保持するが、最新版Runtimeが旧Skill生成machine artifactを読み、更新・移行する要求としては本節で置き換える。現行architecture Runtimeは`test-architecture-v2`だけを受け付ける。未対応形式のファイルと過去承認recordは保持し、必要な現行machine artifactを現在の元source・有効な正式判断・証跡から作る。過去の正式承認の内容を変更・再生成したことにはせず、現在の適用に必要なscopeだけ再確認する。
+
+承認projectionは割当の判断内容・QA requirement identity・関係制約・割当が参照するsourceに限定する。意味fingerprintがownerから提供されるsourceではその意味照合で表示改版後の同じ判断を維持できる。fingerprintなしの通常Markdown sourceには新規機械metadataを要求せず、承認evidenceにrevisionとcontent hashを束縛して完全一致時のみ再利用する。revision/hashが変われば意味不変を推測せず、その依存assignmentを再確認へ戻す。独立した複数判断を含むsourceは、既存の自然なrefでassignmentが使う範囲に絞る。全体fingerprint、provider revision、専用承認基盤は導入しない。方式artifactのworkflow verification recordにおける`artifact_revision`は現行`content_fingerprint`であり、外部provider revisionではない。保存本文`content_hash`も引き続き別に保持する。
+
+旧schema読込fixtureは現行validatorによるunsupported schemaの拒否と、既存元資料・formal approval record保全を除き、現行機能の証拠に用いない。現行schemaでの保存・readback・更新・currentness・別session再開・下流handoffのテストは維持する。P1-09は方針変更に基づく対応不要、P1-10/P2-04は現行変更母集団の完全性と上流下流整合として対応する。
+
+承認意味fingerprintの必要性を確認した。QRAのfingerprintは要求IDごとにscope・期間・目的・その要求・関連open itemを投影し、Machine Entity fingerprintは`test-analysis`成果物のentity集合全体を表す。architectureは割当が参照するsource rowだけを承認projectionへ含めるが、test-analysis source rowの自然な参照単位は現在artifact全体であり、entity単位のsource identityは定義されていない。従って、そのsourceを引用する割当群に対する全体fingerprintの影響は、現行のartifact単位依存契約上は無関係な変更の失効とは判定しない。意味fingerprintを持たない通常Markdown等に新metadataを要求せず、revisionとcontent hashの完全一致をfallbackとしている。source粒度を狭める具体的な利用証拠は今回確認されなかったため、entity単位参照schemaや追加のfingerprint管理機構は作らない。
+
+この方針の回帰は、方式設計validator・owner verifier・independent completionの180件で確認した。旧v1機械packet/evidenceの現在利用を要求するテストはunsupported schema/evidenceの安全な拒否へ更新し、過去の承認記録そのものは変更していない。現行sourceの意味fingerprintが同じ場合のrevision/hash更新、意味変更、fingerprintなしsourceの完全一致fallbackを確認した。

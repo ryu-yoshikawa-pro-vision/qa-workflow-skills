@@ -159,11 +159,7 @@ def validate_artifact(value: Any) -> dict[str, Any]:
         "history",
         "content_fingerprint",
     }
-    legacy_required = required - {"feature_inventory_context"}
-    if not isinstance(value, dict) or frozenset(value) not in {
-        frozenset(required),
-        frozenset(legacy_required),
-    }:
+    if not isinstance(value, dict) or set(value) != required:
         raise ContractError(
             "condition_artifact_schema", "condition artifact fields do not match v1"
         )
@@ -1094,13 +1090,9 @@ def crosscheck(request: dict[str, Any]) -> dict[str, Any]:
             "feature_revision_mismatch",
             "item and condition artifacts must use the same feature inventory revision",
         )
-    item_context = item_artifact.get("feature_inventory_context")
-    condition_context = condition_artifact.get("feature_inventory_context")
-    if (
-        item_context is not None
-        and condition_context is not None
-        and item_context != condition_context
-    ):
+    item_context = item_artifact["feature_inventory_context"]
+    condition_context = condition_artifact["feature_inventory_context"]
+    if item_context != condition_context:
         raise ContractError(
             "feature_inventory_context_mismatch",
             "item and condition artifacts must preserve the same B snapshot handoff",
@@ -1438,7 +1430,7 @@ def crosscheck(request: dict[str, Any]) -> dict[str, Any]:
         issues.append(
             _issue(
                 "source_population_incomplete",
-                "B analysis, feature source boundary, or legacy handoff context is incomplete",
+                "B analysis, feature source boundary, or current handoff context is incomplete",
                 blocking=False,
             )
         )
