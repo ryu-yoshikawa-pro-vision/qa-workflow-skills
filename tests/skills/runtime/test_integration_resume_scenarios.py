@@ -434,6 +434,7 @@ def feature_inventory() -> dict:
         "source_revision": "commit:abc123",
         "operation_id": "fixture:feature-1",
         "event": "initial",
+        "event_change_ids": ["DIF-001"],
         "expected_source_ids": ["SRC-001"],
         "sources": [
             {
