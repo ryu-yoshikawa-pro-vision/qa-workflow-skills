@@ -45,17 +45,21 @@ snapshotは直接参照したSPEC/DEC/ASM/Knowledge/回答/調査・実装証拠
 
 ## 5. State、freshness、merge/split
 
-candidateは7状態`uninvestigated|investigating|resolved|rejected|deferred|superseded|blocked`を持ち、鮮度・scan completenessは別軸です。resolvedへは必要範囲の有効なowner readbackが必要です。rejectedはowner根拠とauthority basis、supersededは保存済み後継・根拠保持・base revision一致後です。blocked/deferred/resolved/rejectedから条件変化・一時障害解消・合否必須化により安全に再開します。
+candidateは7状態`uninvestigated|investigating|resolved|rejected|deferred|superseded|blocked`を持ち、鮮度・scan completenessは別軸です。resolvedへは必要範囲の有効なowner readbackが必要です。rejectedはowner根拠とauthority basis、supersededは保存済みの現行後継candidate・根拠保持・後継関係のreadbackが必要です。merge/splitは各candidateのidentity・適用範囲・根拠を更新前に確認し、成果物を個別に保存/readbackします。必要な後継が読めない場合や後継循環がある場合は完了にしません。blocked/deferred/resolved/rejectedから条件変化・一時障害解消・合否必須化により安全に再開します。
 
 currentnessは直接参照ref/revision/content hash/effective authority fingerprint/環境・build・権限・Entity条件を比較します。source本文不変でもAuthority失効/置換、情報取得可能化、新規反例/独立支持、過去回答scope・承認変化は再評価理由です。未評価反例を質問省略・PASS/FAILへ使いません。
 
-mergeでは継承先を先に保存/readbackし、継承元のbase content hash/revision、継承先の有効性・根拠保持、後継循環を同一保存条件で確認します。競合時は元を有効なまま保持しblockします。splitでは各根拠・resolution/回答を各target scopeへ再評価し、履歴はrelated refsで追跡します。
+mergeでは継承先を先に通常保存/readbackし、更新前に読んだ継承元のidentity・根拠・適用範囲と、後継の有効性・根拠保持・関係循環を確認します。各candidateを個別に更新し、更新後の関係先も実readbackします。競合や部分保存があれば元candidateと残作業を明確に保持し、完了扱いしません。splitでは各根拠・resolution/回答を各target scopeへ再評価し、履歴はrelated refsで追跡します。通常保存にexpected revision/CASや全revision履歴は要求しません。
 
-## 6. Runと副作用順序
+## 6. Run、候補更新、副作用順序
 
-開始時snapshot/予定集合/予定payload/hash/related preconditions/write metadataを持つ`in_progress` runを保存し、readbackします。永続的handoff前にsemantic handoff key、target scope、intent、reason、pendingを保存します。外部副作用後に結果保存が中断したら、ownerをreadして同一意図の既存反映を探します。既存確認が不可能で冪等性が保証されないcreateは再実行しません。
+開始時に`workflow_ref`、`operation_input`、要求scope、調査条件、Authority、開始時に実際に読んだsourceのref/revision/hashを固定します。新しいContext Rule Synthesis requestを登録するときは、ローカルのcandidate・signal batchを指定rootからreadbackし、root、kind、identity、revision、content hashを照合します。開始時inputは後から書き換えません。
 
-保存境界の`operation_id`はworkflow operation identityとは別です。本文・expected revision・関連候補前提・認可またはwrite metadataが変わる新判断は元操作の結果を確認した後で新IDを使います。完全同一再送だけ同じIDを使います。Skillはhost、保存方式、branch、認証方式を選択しません。保存境界のない環境では正式保存と完了をblockedにし、独立したread-only調査を続けます。
+必要な既存candidateを取得し、更新前にidentity、変更理由、根拠、関係を確認します。candidateはidentityに対応する通常JSONを更新し、更新後の実ファイルをreadbackします。runには実candidate refs、今回の根拠・結果、残作業、handoffを記録します。開始時candidateを同じrunで更新した場合、開始時readbackの記録と更新後のcurrent readbackを区別し、更新後candidateの`last_synthesis_run_ref`が当該runを示すことを確認します。開始時candidateの旧物理revisionが置換後に読めないことだけで完了を拒否しません。開始時readback自体が欠ける場合、無関係な後続更新を当該runの成果と確認できない場合、または更新後内容をreadbackできない場合は該当scopeを未完了にします。
+
+中断・再開では元の要求と開始時inputを維持し、現行candidate/runの実内容から完了済み更新と残作業を照合します。candidate更新後run保存前に中断したときは、現在のcandidateのidentity、根拠、run参照を確認し、確認できる更新だけを再利用します。複数candidateの一部更新や未解決handoffは部分状態として保持します。過去runの完了記録とcandidateの現在の採用可否は別に判断し、後続workflowの更新で過去の完了を書き換えません。
+
+通常のローカル保存に`operation_id`、expected revision、予定payload、write metadata、receipt、CAS、一括更新を要求しません。質問・外部課題・他owner成果物などの副作用前には、既存handoff形式でsemantic handoff key、対象scope、intent、reason、pendingを記録します。外部副作用後に保存が中断したらowner側をreadして同一意図の反映を確認します。既存結果を確認できず、重複操作が有害で冪等性も確保できない場合は再実行せず、認可・結果確認ができるまで該当handoffを未完了にします。Skillはhost、保存方式、branch、認証方式を選択しません。
 
 ## 7. 機密情報
 

@@ -589,6 +589,15 @@ class ContextArtifactContractTests(unittest.TestCase):
         a["related_candidate_refs"] = [
             {"candidate_identity": b_id, "relation": "merged_into"}
         ]
+        b["related_candidate_refs"] = []
+        validate_candidate_relations([a, b])
+        with self.assertRaisesRegex(
+            ContractError, "successor_candidate_readback_missing"
+        ):
+            validate_candidate_relations([a])
+        a["related_candidate_refs"] = [
+            {"candidate_identity": b_id, "relation": "merged_into"}
+        ]
         b["related_candidate_refs"] = [
             {"candidate_identity": a_id, "relation": "replaced_by"}
         ]
@@ -696,6 +705,165 @@ class ContextArtifactContractTests(unittest.TestCase):
                 root_binding=ROOT_BINDING,
                 artifact_readbacks=readbacks,
                 run_readback_revision="r3",
+            )["complete"]
+        )
+
+    def test_start_candidate_can_be_updated_and_read_back_by_same_run(self) -> None:
+        started_candidate = build_candidate()
+        started_content = canonical_bytes(started_candidate).decode("utf-8")
+        started_hash = hashlib.sha256(started_content.encode("utf-8")).hexdigest()
+        run = build_run()
+        run["operation_input"]["input_sources"].append(
+            {
+                "artifact_ref": started_candidate["artifact_ref"],
+                "content_hash": started_hash,
+                "effective_authority_fingerprint": None,
+                "source_revision": "candidate-r1",
+            }
+        )
+        run["operation_input"]["input_sources"].sort(
+            key=lambda item: item["artifact_ref"]
+        )
+        operation_id = workflow_operation_id(
+            run["workflow_ref"], run["operation_input"], run["requested_scope"]
+        )
+        run["workflow_operation_id"] = operation_id
+        run["run_identity"] = run_identity(operation_id)
+        run["artifact_ref"] = artifact_ref("context-synthesis-run", run["run_identity"])
+
+        updated_candidate = copy.deepcopy(started_candidate)
+        updated_candidate["rule_statement"] = (
+            "Eligible purchases can be refunded before settlement."
+        )
+        updated_candidate["unobserved_ranges"] = []
+        updated_candidate["evaluation_status"]["last_synthesis_run_ref"] = run[
+            "artifact_ref"
+        ]
+        updated_content, updated_hash = add_candidate_snapshot(
+            run, updated_candidate, "candidate-r2"
+        )
+        run["result_summary"]["status"] = "completed"
+        run["result_summary"]["zero_change_reason"] = None
+
+        self.assertTrue(validate_artifact(run, "context-synthesis-run"))
+        run_content = canonical_bytes(run).decode("utf-8")
+        run_hash = hashlib.sha256(run_content.encode("utf-8")).hexdigest()
+        readbacks = [
+            {
+                "kind": "spec",
+                "root_binding": ROOT_BINDING,
+                "artifact_ref": SOURCE_REF,
+                "revision": "r3",
+                "sha256": SOURCE_HASH,
+                "content": SOURCE_CONTENT,
+            },
+            {
+                "kind": "context-rule-candidate",
+                "root_binding": ROOT_BINDING,
+                "artifact_ref": updated_candidate["artifact_ref"],
+                "revision": "candidate-r2",
+                "sha256": updated_hash,
+                "content": updated_content,
+            },
+            {
+                "kind": "context-synthesis-run",
+                "root_binding": ROOT_BINDING,
+                "artifact_ref": run["artifact_ref"],
+                "revision": "run-r2",
+                "sha256": run_hash,
+                "content": run_content,
+            },
+        ]
+        self.assertTrue(
+            completion_check(
+                run,
+                root_binding=ROOT_BINDING,
+                artifact_readbacks=readbacks,
+                run_readback_revision="run-r2",
+            )["complete"]
+        )
+
+    def test_completed_run_rejects_cyclic_candidate_successors(self) -> None:
+        first = build_candidate()
+        second = build_candidate(
+            "Administrator refunds are allowed.", role="administrator"
+        )
+        first["related_candidate_refs"] = [
+            {
+                "candidate_identity": second["candidate_identity"],
+                "relation": "merged_into",
+            }
+        ]
+        second["related_candidate_refs"] = [
+            {
+                "candidate_identity": first["candidate_identity"],
+                "relation": "replaced_by",
+            }
+        ]
+        run = build_run()
+        first_content, first_hash = add_candidate_snapshot(run, first, "candidate-r1")
+        second_content = canonical_bytes(second).decode("utf-8")
+        second_hash = hashlib.sha256(second_content.encode("utf-8")).hexdigest()
+        run["snapshot"]["referenced_sources"].append(
+            {
+                "source_kind": "candidate",
+                "artifact_ref": second["artifact_ref"],
+                "source_revision": "candidate-r1",
+                "content_hash": second_hash,
+                "effective_authority_fingerprint": None,
+            }
+        )
+        run["snapshot"]["referenced_sources"].sort(
+            key=lambda item: (item["artifact_ref"], item["source_revision"])
+        )
+        run["snapshot"]["snapshot_hash"] = snapshot_hash(run["snapshot"])
+        run["triage_plan"]["candidate_refs"] = sorted(
+            [first["artifact_ref"], second["artifact_ref"]]
+        )
+        run["result_summary"]["status"] = "completed"
+        run["result_summary"]["zero_change_reason"] = None
+        self.assertTrue(validate_artifact(run, "context-synthesis-run"))
+        run_content = canonical_bytes(run).decode("utf-8")
+        readbacks = [
+            {
+                "kind": "spec",
+                "root_binding": ROOT_BINDING,
+                "artifact_ref": SOURCE_REF,
+                "revision": "r3",
+                "sha256": SOURCE_HASH,
+                "content": SOURCE_CONTENT,
+            },
+            {
+                "kind": "context-rule-candidate",
+                "root_binding": ROOT_BINDING,
+                "artifact_ref": first["artifact_ref"],
+                "revision": "candidate-r1",
+                "sha256": first_hash,
+                "content": first_content,
+            },
+            {
+                "kind": "context-rule-candidate",
+                "root_binding": ROOT_BINDING,
+                "artifact_ref": second["artifact_ref"],
+                "revision": "candidate-r1",
+                "sha256": second_hash,
+                "content": second_content,
+            },
+            {
+                "kind": "context-synthesis-run",
+                "root_binding": ROOT_BINDING,
+                "artifact_ref": run["artifact_ref"],
+                "revision": "run-r1",
+                "sha256": hashlib.sha256(run_content.encode("utf-8")).hexdigest(),
+                "content": run_content,
+            },
+        ]
+        self.assertFalse(
+            completion_check(
+                run,
+                root_binding=ROOT_BINDING,
+                artifact_readbacks=readbacks,
+                run_readback_revision="run-r1",
             )["complete"]
         )
 

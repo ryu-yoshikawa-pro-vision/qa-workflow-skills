@@ -970,6 +970,112 @@ class WcagRuntimeContractTests(unittest.TestCase):
             "saved_formal_conformance_results_mismatch",
         )
 
+    def test_saved_partial_statement_rejects_an_uncovered_failure(self):
+        close_args = close_report_args(version="2.2", level="AA")
+        close_args["sample_results"] = [
+            {**row, "result": "satisfied", "unmet_example_refs": []}
+            for row in close_args["sample_results"]
+        ]
+        failed = [
+            next(
+                row
+                for row in close_args["sample_results"]
+                if row["requirement_ref"] == criterion
+            )
+            for criterion in ("1.1.1", "1.2.1")
+        ]
+        for index, row in enumerate(failed, 1):
+            row["result"] = "not-satisfied"
+            row["unmet_example_refs"] = [f"EX-FAIL-{index}"]
+        close_args["example_coverage"] = {
+            row["requirement_ref"]: row["unmet_example_refs"] for row in failed
+        }
+        documents, args = saved_formal_report(close_args)
+        saved_formal = documents["report-closure.json"]["closure"][
+            "formal_conformance_results"
+        ]
+        findings = saved_formal["partial_statement_findings"]
+        first_ref = failed[0]["criterion_evaluation_ref"]
+        args["status"] = "partial"
+        args["all_samples_conform"] = False
+        args["nonconforming_areas"] = [
+            {
+                "area_ref": "AREA-1",
+                "description": "uncontrolled comments",
+                "reason": "third-party-content",
+                "outside_author_control": True,
+                "user_identifiable": True,
+                "rest_conforms": True,
+                "evidence_refs": ["EX-FAIL-1"],
+                "nonconforming_result_refs": [first_ref],
+            }
+        ]
+        self.assertEqual(len(findings), 2)
+        self.assertEqual(
+            documents["report-closure.json"]["closure"]["status"], "complete"
+        )
+        body = request("A")
+        body["input"] = {"operation": "evaluation-statement", "arguments": args}
+        with tempfile.TemporaryDirectory() as temporary:
+            args["evaluation_directory"] = temporary
+            for name, document in documents.items():
+                (Path(temporary) / name).write_text(
+                    json.dumps(document), encoding="utf-8"
+                )
+            body["input"]["arguments"] = args
+            result = invoke(body)
+        self.assertEqual(result["payload"]["result"]["status"], "blocked")
+        self.assertEqual(
+            result["payload"]["result"]["reason"],
+            "partial-statement-failure-coverage-incomplete",
+        )
+
+    def test_saved_language_support_only_partial_statement_is_generated(self):
+        close_args = close_report_args(version="2.2", level="AA")
+        close_args["sample_results"] = [
+            {**row, "result": "satisfied", "unmet_example_refs": []}
+            for row in close_args["sample_results"]
+        ]
+        close_args["example_coverage"] = {}
+        close_args["formal_conformance_inputs"]["accessibility_support_baseline"][
+            "supported_usage_refs"
+        ] = []
+        documents, args = saved_formal_report(close_args)
+        formal = documents["report-closure.json"]["closure"][
+            "formal_conformance_results"
+        ]
+        finding = next(
+            row
+            for row in formal["partial_statement_findings"]
+            if row["finding_kind"] == "accessibility-support"
+        )
+        args["status"] = "partial"
+        args["all_samples_conform"] = True
+        args["nonconforming_areas"] = [
+            {
+                "area_ref": "LANG-1",
+                "description": "Japanese language content",
+                "reason": "lack-of-accessibility-support-for-languages",
+                "rest_conforms": True,
+                "evidence_refs": ["E-BASELINE"],
+                "language_refs": ["LANG-JA"],
+                "support_gap_refs": ["USAGE-HTML"],
+                "nonconforming_result_refs": [finding["finding_ref"]],
+            }
+        ]
+        body = request("A")
+        body["input"] = {"operation": "evaluation-statement", "arguments": args}
+        with tempfile.TemporaryDirectory() as temporary:
+            args["evaluation_directory"] = temporary
+            for name, document in documents.items():
+                (Path(temporary) / name).write_text(
+                    json.dumps(document), encoding="utf-8"
+                )
+            body["input"]["arguments"] = args
+            result = invoke(body)
+        self.assertEqual(result["payload"]["result"]["status"], "generated")
+        self.assertEqual(result["payload"]["result"]["statement_type"], "partial")
+
     def test_statement_scope_baseline_technologies_and_owner_are_bound_to_saved_evaluation(
         self,
     ):

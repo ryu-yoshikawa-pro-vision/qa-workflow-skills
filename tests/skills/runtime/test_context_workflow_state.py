@@ -557,6 +557,260 @@ class ContextWorkflowStateTests(unittest.TestCase):
         replay = context_workflow_state.handle(request)
         self.assertEqual(replay["status"], "reused")
 
+    def test_started_candidate_update_survives_run_registration_and_fresh_resume(
+        self,
+    ) -> None:
+        started_candidate = fixtures.build_candidate()
+        started = self.store.write("context-rule-candidate", started_candidate)[
+            "readback"
+        ]
+        full_scope = fixtures.requested_scope()
+        full_scope["scope_refs"] = ["feature:disputes", "feature:refund"]
+        operation = fixtures.operation_input()
+        operation["input_sources"].append(
+            {
+                "artifact_ref": started["artifact_ref"],
+                "content_hash": started["sha256"],
+                "effective_authority_fingerprint": None,
+                "source_revision": started["revision"],
+            }
+        )
+        operation["input_sources"].sort(key=lambda row: row["artifact_ref"])
+        contract = context_workflow_state.build_request_scope(
+            {
+                "workflow_ref": self.workflow_ref,
+                "contract": {
+                    "skill": "context-rule-synthesis",
+                    "requested_operation_input": operation,
+                    "requested_scope": full_scope,
+                    "target_batch_refs": [],
+                },
+            }
+        )
+        self.synthesis_scope_request = contract["request_scope"]
+        self.synthesis_request_contract = contract["contract"]
+        self.workflow_root, self.workflow_ref = self._new_registered_state(
+            [contract["request_scope"]], [contract["contract"]]
+        )
+
+        run = fixtures.build_run()
+        run["workflow_ref"] = self.workflow_ref
+        run["operation_input"] = copy.deepcopy(operation)
+        run["requested_scope"] = copy.deepcopy(full_scope)
+        run["inspected_scope"] = "feature:refund and feature:disputes"
+        operation_id = contracts.workflow_operation_id(
+            run["workflow_ref"], run["operation_input"], run["requested_scope"]
+        )
+        run["workflow_operation_id"] = operation_id
+        run["run_identity"] = contracts.run_identity(operation_id)
+        run["artifact_ref"] = contracts.artifact_ref(
+            "context-synthesis-run", run["run_identity"]
+        )
+
+        updated_candidate = copy.deepcopy(started_candidate)
+        updated_candidate["rule_statement"] = (
+            "Eligible purchases can be refunded before settlement."
+        )
+        updated_candidate["unobserved_ranges"] = []
+        updated_candidate["evaluation_status"]["last_synthesis_run_ref"] = run[
+            "artifact_ref"
+        ]
+        updated_candidate["evidence_links"].append(
+            {
+                "link_kind": "direct_source_ref",
+                "signal_batch_ref": None,
+                "signal_identity": None,
+                "signal_content_hash": None,
+                "direct_source_ref": fixtures.SOURCE_REF,
+                "direct_source_revision": "r3",
+                "source_content_hash": fixtures.SOURCE_HASH,
+                "evaluation": "supports",
+                "counterexample_classification": None,
+            }
+        )
+        contracts.validate_artifact(updated_candidate, "context-rule-candidate")
+        updated = self.store.write("context-rule-candidate", updated_candidate)[
+            "readback"
+        ]
+        self._attach_candidate(run, updated_candidate, updated)
+        run["result_summary"].update(
+            {"status": "completed", "zero_change_reason": None}
+        )
+        run_readback = self.store.write("context-synthesis-run", run)["readback"]
+
+        # A new store instance represents another session reading the persisted files.
+        resumed_store = context_artifact_store.DirectoryArtifactStore(
+            self.artifact_root
+        )
+        resumed_candidate = resumed_store.read(
+            updated["artifact_ref"], updated["revision"]
+        )
+        self.assertEqual(resumed_candidate["sha256"], updated["sha256"])
+        registration = self.synthesis_request(
+            run,
+            run_readback["revision"],
+            workflow_ref=self.workflow_ref,
+            workflow_state_root=self.workflow_root,
+            request_scope=contract["request_scope"],
+        )
+        registration["requested_scope"] = copy.deepcopy(full_scope)
+        registered = context_workflow_state.handle(registration)
+        self.assertEqual(registered["status"], "written", registered)
+        source_readback = {
+            "kind": "spec",
+            "root_binding": resumed_store.root_binding,
+            "artifact_ref": fixtures.SOURCE_REF,
+            "revision": "r3",
+            "sha256": fixtures.SOURCE_HASH,
+            "content": fixtures.SOURCE_CONTENT,
+        }
+        resumed_scope = self._runtime_context_scope(
+            run,
+            run_readback,
+            [source_readback],
+            request_scope=contract["request_scope"],
+        )
+        resumed_scope["normalized_input"]["context_workflow_state"][
+            "requested_scope"
+        ] = copy.deepcopy(full_scope)
+        completed = self._complete_synthesis_group(resumed_scope)
+        self.assertEqual(completed["status"], "complete", completed)
+        self.assertTrue(completed["complete"])
+
+        # A second run covers the newly requested scope and updates the same
+        # candidate. The first completed run remains historical coverage even
+        # though its candidate revision was replaced by the second run.
+        second_scope = copy.deepcopy(full_scope)
+        second_scope["scope_refs"] = ["feature:disputes"]
+        second_run = fixtures.build_run()
+        second_run["workflow_ref"] = self.workflow_ref
+        second_run["operation_input"] = copy.deepcopy(operation)
+        second_run["requested_scope"] = second_scope
+        second_run["inspected_scope"] = "feature:disputes"
+        second_operation_id = contracts.workflow_operation_id(
+            second_run["workflow_ref"],
+            second_run["operation_input"],
+            second_run["requested_scope"],
+        )
+        second_run["workflow_operation_id"] = second_operation_id
+        second_run["run_identity"] = contracts.run_identity(second_operation_id)
+        second_run["artifact_ref"] = contracts.artifact_ref(
+            "context-synthesis-run", second_run["run_identity"]
+        )
+        second_candidate = copy.deepcopy(updated_candidate)
+        second_candidate["rule_statement"] = (
+            "Eligible refunds for disputed purchases require review before settlement."
+        )
+        second_candidate["evaluation_status"]["last_synthesis_run_ref"] = second_run[
+            "artifact_ref"
+        ]
+        contracts.validate_artifact(second_candidate, "context-rule-candidate")
+        second_candidate_readback = resumed_store.write(
+            "context-rule-candidate", second_candidate
+        )["readback"]
+        self._attach_candidate(second_run, second_candidate, second_candidate_readback)
+        second_run_readback = resumed_store.write("context-synthesis-run", second_run)[
+            "readback"
+        ]
+        second_registration = self.synthesis_request(
+            second_run,
+            second_run_readback["revision"],
+            workflow_ref=self.workflow_ref,
+            workflow_state_root=self.workflow_root,
+            request_scope=contract["request_scope"],
+        )
+        second_registration["requested_operation_input"] = copy.deepcopy(operation)
+        second_registration["requested_scope"] = copy.deepcopy(full_scope)
+        second_registered = context_workflow_state.handle(second_registration)
+        self.assertEqual(second_registered["status"], "written", second_registered)
+
+        second_source_readback = {
+            "kind": "spec",
+            "root_binding": resumed_store.root_binding,
+            "artifact_ref": fixtures.SOURCE_REF,
+            "revision": "r3",
+            "sha256": fixtures.SOURCE_HASH,
+            "content": fixtures.SOURCE_CONTENT,
+        }
+        second_resumed_scope = self._runtime_context_scope(
+            second_run,
+            second_run_readback,
+            [second_source_readback],
+            request_scope=contract["request_scope"],
+        )
+        second_resumed_scope["normalized_input"]["context_workflow_state"][
+            "requested_scope"
+        ] = copy.deepcopy(full_scope)
+        second_completed = self._complete_synthesis_group(second_resumed_scope)
+        self.assertEqual(second_completed["status"], "complete", second_completed)
+        self.assertEqual(len(second_completed["checked_run_refs"]), 2)
+        replayed_second_run = context_workflow_state.handle(second_registration)
+        self.assertEqual(replayed_second_run["status"], "reused", replayed_second_run)
+        saved_group = artifact_graph.read_workflow_state(
+            self.workflow_root, self.workflow_ref
+        )["state"]["context_synthesis_run_refs"][0]
+        self.assertTrue(
+            all(row["completion_verified"] for row in saved_group["run_refs"])
+        )
+        first_run_readback = resumed_store.read(
+            run_readback["artifact_ref"], run_readback["revision"]
+        )
+        self.assertEqual(
+            contracts.parse_canonical_json(first_run_readback["content"])[
+                "result_summary"
+            ]["status"],
+            "completed",
+        )
+
+    def test_start_candidate_input_requires_an_actual_initial_readback(self) -> None:
+        candidate = fixtures.build_candidate()
+        stored = self.store.write("context-rule-candidate", candidate)["readback"]
+        operation = fixtures.operation_input()
+        operation["input_sources"].append(
+            {
+                "artifact_ref": stored["artifact_ref"],
+                "content_hash": "0" * 64,
+                "effective_authority_fingerprint": None,
+                "source_revision": stored["revision"],
+            }
+        )
+        operation["input_sources"].sort(key=lambda row: row["artifact_ref"])
+        request = context_workflow_state.build_request_scope(
+            {
+                "workflow_ref": self.workflow_ref,
+                "contract": {
+                    "skill": "context-rule-synthesis",
+                    "requested_operation_input": operation,
+                    "requested_scope": fixtures.requested_scope(),
+                    "target_batch_refs": [],
+                },
+            }
+        )
+        workflow_root = self.base / f"workflow-invalid-start-{uuid.uuid4()}"
+        context_workflow_state.handle(
+            {
+                "operation": "initialize",
+                "workflow_state_root": str(workflow_root),
+                "workflow_ref": self.workflow_ref,
+                "initial_state": {
+                    "overall_state": "実行中",
+                    "context_signal_attempts": [],
+                    "context_synthesis_run_refs": [],
+                },
+            }
+        )
+        result = context_workflow_state.handle(
+            {
+                "operation": "register-requested-scopes",
+                "workflow_state_root": str(workflow_root),
+                "workflow_ref": self.workflow_ref,
+                "artifact_root": str(self.artifact_root),
+                "requested_scopes": [request["request_scope"]],
+                "context_request_contracts": [request["contract"]],
+            }
+        )
+        self.assertEqual(result["status"], "blocked")
+
     def test_in_progress_candidate_handoff_can_resume_through_synthesis_completion_check(
         self,
     ) -> None:
@@ -832,6 +1086,20 @@ class ContextWorkflowStateTests(unittest.TestCase):
     def test_split_runs_keep_full_request_and_mark_mapping_incomplete_until_covered(
         self,
     ) -> None:
+        started_candidate = fixtures.build_candidate()
+        started = self.store.write("context-rule-candidate", started_candidate)[
+            "readback"
+        ]
+        operation = fixtures.operation_input()
+        operation["input_sources"].append(
+            {
+                "artifact_ref": started["artifact_ref"],
+                "content_hash": started["sha256"],
+                "effective_authority_fingerprint": None,
+                "source_revision": started["revision"],
+            }
+        )
+        operation["input_sources"].sort(key=lambda row: row["artifact_ref"])
         full_scope = {
             **fixtures.requested_scope(),
             "scope_refs": ["feature:cancel", "feature:refund"],
@@ -841,7 +1109,7 @@ class ContextWorkflowStateTests(unittest.TestCase):
                 "workflow_ref": self.workflow_ref,
                 "contract": {
                     "skill": "context-rule-synthesis",
-                    "requested_operation_input": fixtures.operation_input(),
+                    "requested_operation_input": operation,
                     "requested_scope": full_scope,
                     "target_batch_refs": [],
                 },
@@ -854,6 +1122,43 @@ class ContextWorkflowStateTests(unittest.TestCase):
         first_run = self.run_for_current_workflow(
             {**full_scope, "scope_refs": ["feature:refund"]}
         )
+        first_run["operation_input"] = copy.deepcopy(operation)
+        first_operation_id = contracts.workflow_operation_id(
+            first_run["workflow_ref"],
+            first_run["operation_input"],
+            first_run["requested_scope"],
+        )
+        first_run["workflow_operation_id"] = first_operation_id
+        first_run["run_identity"] = contracts.run_identity(first_operation_id)
+        first_run["artifact_ref"] = contracts.artifact_ref(
+            "context-synthesis-run", first_run["run_identity"]
+        )
+        first_candidate = copy.deepcopy(started_candidate)
+        first_candidate["rule_statement"] = (
+            "Eligible purchases can be refunded before settlement."
+        )
+        first_candidate["unobserved_ranges"] = []
+        first_candidate["evaluation_status"]["last_synthesis_run_ref"] = first_run[
+            "artifact_ref"
+        ]
+        first_candidate["evidence_links"].append(
+            {
+                "link_kind": "direct_source_ref",
+                "signal_batch_ref": None,
+                "signal_identity": None,
+                "signal_content_hash": None,
+                "direct_source_ref": fixtures.SOURCE_REF,
+                "direct_source_revision": "r3",
+                "source_content_hash": fixtures.SOURCE_HASH,
+                "evaluation": "supports",
+                "counterexample_classification": None,
+            }
+        )
+        contracts.validate_artifact(first_candidate, "context-rule-candidate")
+        first_candidate_readback = self.store.write(
+            "context-rule-candidate", first_candidate
+        )["readback"]
+        self._attach_candidate(first_run, first_candidate, first_candidate_readback)
         first = self.store.write("context-synthesis-run", first_run)["readback"]
         first_request = self.synthesis_request(
             first_run,
@@ -872,19 +1177,61 @@ class ContextWorkflowStateTests(unittest.TestCase):
         self.assertEqual(group["mapping"]["status"], "incomplete")
         self.assertEqual(
             group["mapping"]["unmapped_source_scope_pairs"],
-            [[fixtures.SOURCE_REF, "feature:cancel"]],
+            sorted(
+                [
+                    [started["artifact_ref"], "feature:cancel"],
+                    [fixtures.SOURCE_REF, "feature:cancel"],
+                ]
+            ),
         )
-        partial_scope = self._runtime_context_scope(first_run, first, [], request_scope)
+        source_readback = {
+            "kind": "spec",
+            "root_binding": self.store.root_binding,
+            "artifact_ref": fixtures.SOURCE_REF,
+            "revision": "r3",
+            "sha256": fixtures.SOURCE_HASH,
+            "content": fixtures.SOURCE_CONTENT,
+        }
+        partial_scope = self._runtime_context_scope(
+            first_run, first, [source_readback], request_scope
+        )
         partial_scope["normalized_input"]["context_workflow_state"][
             "requested_scope"
         ] = copy.deepcopy(full_scope)
         incomplete = self._complete_synthesis_group(partial_scope)
         self.assertEqual(incomplete["status"], "incomplete")
         self.assertEqual(incomplete["reason"], "requested_run_mapping_incomplete")
+        verified_after_partial_run = artifact_graph.read_workflow_state(
+            self.workflow_root, self.workflow_ref
+        )["state"]["context_synthesis_run_refs"][0]["run_refs"][0]
+        self.assertTrue(verified_after_partial_run["completion_verified"])
 
         second_run = self.run_for_current_workflow(
             {**full_scope, "scope_refs": ["feature:cancel"]}
         )
+        second_run["operation_input"] = copy.deepcopy(operation)
+        second_operation_id = contracts.workflow_operation_id(
+            second_run["workflow_ref"],
+            second_run["operation_input"],
+            second_run["requested_scope"],
+        )
+        second_run["workflow_operation_id"] = second_operation_id
+        second_run["run_identity"] = contracts.run_identity(second_operation_id)
+        second_run["artifact_ref"] = contracts.artifact_ref(
+            "context-synthesis-run", second_run["run_identity"]
+        )
+        second_candidate = copy.deepcopy(first_candidate)
+        second_candidate["rule_statement"] = (
+            "Eligible refunds for disputed purchases require review before settlement."
+        )
+        second_candidate["evaluation_status"]["last_synthesis_run_ref"] = second_run[
+            "artifact_ref"
+        ]
+        contracts.validate_artifact(second_candidate, "context-rule-candidate")
+        second_candidate_readback = self.store.write(
+            "context-rule-candidate", second_candidate
+        )["readback"]
+        self._attach_candidate(second_run, second_candidate, second_candidate_readback)
         second = self.store.write("context-synthesis-run", second_run)["readback"]
         second_request = self.synthesis_request(
             second_run,
@@ -901,6 +1248,21 @@ class ContextWorkflowStateTests(unittest.TestCase):
         self.assertEqual(
             complete["state"]["context_synthesis_run_refs"][0]["mapping"]["status"],
             "complete",
+        )
+        completed_scope = self._runtime_context_scope(
+            second_run, second, [source_readback], request_scope
+        )
+        completed_scope["normalized_input"]["context_workflow_state"][
+            "requested_scope"
+        ] = copy.deepcopy(full_scope)
+        completed = self._complete_synthesis_group(completed_scope)
+        self.assertEqual(completed["status"], "complete", completed)
+        self.assertTrue(completed["complete"])
+        saved_group = artifact_graph.read_workflow_state(
+            self.workflow_root, self.workflow_ref
+        )["state"]["context_synthesis_run_refs"][0]
+        self.assertTrue(
+            all(row["completion_verified"] for row in saved_group["run_refs"])
         )
 
     def test_synthesis_state_rejects_a_run_for_another_starting_request(self) -> None:
@@ -2112,21 +2474,6 @@ class ContextWorkflowStateTests(unittest.TestCase):
             "sha256": fixtures.SOURCE_HASH,
             "content": fixtures.SOURCE_CONTENT,
         }
-        completion = context_workflow_state.handle(
-            {
-                "operation": "completion-check",
-                "workflow_state_root": str(workflow_root),
-                "workflow_ref": workflow_ref,
-                "artifact_root": str(self.artifact_root),
-                "requested_operation_input": resolved_input,
-                "requested_scope": base_scope,
-                "request_scopes": [synthesis_start["request_scope"]],
-                "target_batch_refs": [batch["artifact_ref"]],
-                "artifact_readbacks": [source_readback, batch_readback],
-            }
-        )
-        self.assertEqual(completion["status"], "complete", completion)
-
         signal_scope, signal_owner = self._signal_owner_scope(
             batch,
             batch_readback,
@@ -2199,6 +2546,13 @@ class ContextWorkflowStateTests(unittest.TestCase):
             }
         )
         self.assertEqual(final["status"], "complete", final)
+        final_state = artifact_graph.read_workflow_state(workflow_root, workflow_ref)[
+            "state"
+        ]
+        verified_group = final_state["context_synthesis_run_refs"][0]
+        self.assertTrue(
+            all(run["completion_verified"] for run in verified_group["run_refs"])
+        )
 
     def test_requested_scope_snapshot_matches_runtime_scope_contract(self) -> None:
         workflow_root = self.base / "strict-request-scope-workflow"

@@ -1129,8 +1129,11 @@ def validate_candidate_relations(candidates: Iterable[dict[str, Any]]) -> None:
     for identity, row in rows.items():
         for relation in row.get("related_candidate_refs", []):
             target = relation["candidate_identity"]
-            if target in rows and relation["relation"] in SUCCESSOR_RELATIONS:
-                graph[identity].add(target)
+            if relation["relation"] not in SUCCESSOR_RELATIONS:
+                continue
+            if target not in rows:
+                _fail("successor_candidate_readback_missing")
+            graph[identity].add(target)
     visiting: set[str] = set()
     visited: set[str] = set()
 
@@ -1257,22 +1260,34 @@ def _validate_run(run: dict[str, Any]) -> None:
     ]
     if len(snapshot_keys) != len(set(snapshot_keys)):
         _fail("snapshot_referenced_source_duplicated")
+    current_candidate_refs = []
+    plan = run.get("triage_plan")
+    if not legacy_run and isinstance(plan, dict):
+        candidate_refs = plan.get("candidate_refs")
+        if isinstance(candidate_refs, list):
+            current_candidate_refs = candidate_refs
     for input_source in run["operation_input"]["input_sources"]:
-        snapshot_source = next(
-            (
-                source
-                for source in snapshot["referenced_sources"]
-                if source["artifact_ref"] == input_source["artifact_ref"]
-                and source["source_revision"] == input_source["source_revision"]
-            ),
-            None,
-        )
-        if (
-            snapshot_source is None
-            or snapshot_source["source_revision"] != input_source["source_revision"]
-            or snapshot_source["content_hash"] != input_source["content_hash"]
-            or snapshot_source["effective_authority_fingerprint"]
-            != input_source["effective_authority_fingerprint"]
+        snapshot_matches = [
+            source
+            for source in snapshot["referenced_sources"]
+            if source["artifact_ref"] == input_source["artifact_ref"]
+            and source["source_revision"] == input_source["source_revision"]
+            and source["content_hash"] == input_source["content_hash"]
+            and source["effective_authority_fingerprint"]
+            == input_source["effective_authority_fingerprint"]
+        ]
+        if len(snapshot_matches) == 1:
+            continue
+        current_candidate_sources = [
+            source
+            for source in snapshot["referenced_sources"]
+            if source["artifact_ref"] == input_source["artifact_ref"]
+            and source["source_kind"] == "candidate"
+        ]
+        if not (
+            not legacy_run
+            and input_source["artifact_ref"] in current_candidate_refs
+            and len(current_candidate_sources) == 1
         ):
             _fail("operation_input_snapshot_mismatch")
     if legacy_run:
@@ -1784,6 +1799,9 @@ def completion_check(
                     else "snapshot_source_artifact_readback_mismatch"
                 ),
             }
+    current_candidate_refs = (
+        set(run["triage_plan"]["candidate_refs"]) if not legacy_run else set()
+    )
     for source in run["operation_input"]["input_sources"]:
         matching_sources = [
             snapshot_source
@@ -1793,6 +1811,43 @@ def completion_check(
             and snapshot_source["effective_authority_fingerprint"]
             == source["effective_authority_fingerprint"]
         ]
+        if len(matching_sources) == 1:
+            continue
+        current_candidate_sources = [
+            snapshot_source
+            for snapshot_source in snapshot_sources.get(source["artifact_ref"], [])
+            if snapshot_source["source_kind"] == "candidate"
+        ]
+        if (
+            not legacy_run
+            and source["artifact_ref"] in current_candidate_refs
+            and len(current_candidate_sources) == 1
+        ):
+            current_source = current_candidate_sources[0]
+            current_readback = exact_readback(
+                source["artifact_ref"],
+                current_source["source_revision"],
+                current_source["content_hash"],
+                context_artifact=True,
+                expected_kind="context-rule-candidate",
+            )
+            try:
+                current_candidate = parse_canonical_json(current_readback["content"])
+                validate_artifact(current_candidate, "context-rule-candidate")
+            except (ContractError, TypeError, KeyError):
+                current_candidate = None
+            if (
+                current_candidate is not None
+                and current_candidate["artifact_ref"] == source["artifact_ref"]
+                and current_candidate["evaluation_status"]["last_synthesis_run_ref"]
+                == run["artifact_ref"]
+            ):
+                continue
+            return {
+                "complete": False,
+                "status": "unverifiable",
+                "reason": "updated_candidate_not_attributed_to_run",
+            }
         if len(matching_sources) != 1:
             return {
                 "complete": False,
@@ -2141,6 +2196,15 @@ def completion_check(
                         "status": "unverifiable",
                         "reason": "handoff_artifact_readback_mismatch",
                     }
+    if not legacy_run:
+        try:
+            validate_candidate_relations(candidates_to_verify)
+        except ContractError as exc:
+            return {
+                "complete": False,
+                "status": "incomplete",
+                "reason": str(exc),
+            }
     if not isinstance(run_readback_revision, str) or not run_readback_revision:
         return {
             "complete": False,

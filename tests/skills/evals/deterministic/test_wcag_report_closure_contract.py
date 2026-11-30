@@ -260,6 +260,11 @@ class WcagStatementAndClaimTests(unittest.TestCase):
         partial_report_args["sample_results"][0]["unmet_example_refs"] = ["EX-1"]
         partial_report_args["example_coverage"] = {"1.1.1": ["EX-1"]}
         partial_closure = structure.close_report(**partial_report_args)
+        partial_failure_refs = [
+            row["criterion_evaluation_ref"]
+            for row in partial_report_args["sample_results"]
+            if row["result"] == "not-satisfied"
+        ]
         partial = structure.evaluation_statement(
             **{**args, "status": "partial", "all_samples_conform": False},
             report_closure=partial_closure,
@@ -273,6 +278,7 @@ class WcagStatementAndClaimTests(unittest.TestCase):
                     "user_identifiable": True,
                     "rest_conforms": True,
                     "evidence_refs": ["EX-1"],
+                    "nonconforming_result_refs": partial_failure_refs,
                 }
             ],
         )
@@ -290,10 +296,135 @@ class WcagStatementAndClaimTests(unittest.TestCase):
                     "user_identifiable": True,
                     "rest_conforms": True,
                     "evidence_refs": ["EX-1"],
+                    "nonconforming_result_refs": partial_failure_refs,
                 }
             ],
         )
         self.assertEqual(unsafe["status"], "blocked")
+
+    def test_partial_statement_requires_all_saved_failure_findings_and_direct_evidence(
+        self,
+    ):
+        report_args = WcagReportClosureTests().closure_inputs()
+        report_args["sample_results"] = [
+            {**row, "result": "satisfied", "unmet_example_refs": []}
+            for row in report_args["sample_results"]
+        ]
+        failed = report_args["sample_results"][:2]
+        for index, row in enumerate(failed, 1):
+            row["result"] = "not-satisfied"
+            row["evidence_refs"] = [f"E-FAIL-{index}"]
+            row["unmet_example_refs"] = [f"EX-FAIL-{index}"]
+        report_args["example_coverage"] = {
+            failed[0]["requirement_ref"]: failed[0]["unmet_example_refs"],
+            failed[1]["requirement_ref"]: failed[1]["unmet_example_refs"],
+        }
+        closure = structure.close_report(**report_args)
+        findings = closure["formal_conformance_results"]["partial_statement_findings"]
+        self.assertEqual(len(findings), 2)
+        statement_args = {
+            "version": "2.2",
+            "status": "partial",
+            "all_methodology_complete": True,
+            "all_samples_conform": False,
+            "owner_commitment_ref": "OWNER-COMMIT",
+            "product_scope": "scope-ref",
+            "technologies": ["HTML", "CSS"],
+            "baseline_ref": "BASELINE-1",
+            "issued_date": "2026-09-28",
+            "level": "AA",
+            "scope_ref": "SCOPE-1",
+            "report_closure": closure,
+            "formal_conformance_results": closure["formal_conformance_results"],
+        }
+        only_first_failure = structure.evaluation_statement(
+            **statement_args,
+            nonconforming_areas=[
+                {
+                    "area_ref": "AREA-1",
+                    "description": "uncontrolled comments",
+                    "reason": "third-party-content",
+                    "outside_author_control": True,
+                    "user_identifiable": True,
+                    "rest_conforms": True,
+                    "evidence_refs": ["EX-FAIL-1"],
+                    "nonconforming_result_refs": [findings[0]["finding_ref"]],
+                }
+            ],
+        )
+        self.assertEqual(only_first_failure["status"], "blocked")
+
+        all_failures_unrelated_evidence = structure.evaluation_statement(
+            **statement_args,
+            nonconforming_areas=[
+                {
+                    "area_ref": "AREA-1",
+                    "description": "uncontrolled comments",
+                    "reason": "third-party-content",
+                    "outside_author_control": True,
+                    "user_identifiable": True,
+                    "rest_conforms": True,
+                    "evidence_refs": ["E-003"],
+                    "nonconforming_result_refs": [
+                        finding["finding_ref"] for finding in findings
+                    ],
+                }
+            ],
+        )
+        self.assertEqual(all_failures_unrelated_evidence["status"], "blocked")
+
+    def test_language_support_only_partial_statement_uses_saved_baseline_failure(self):
+        report_args = WcagReportClosureTests().closure_inputs()
+        report_args["sample_results"] = [
+            {**row, "result": "satisfied", "unmet_example_refs": []}
+            for row in report_args["sample_results"]
+        ]
+        report_args["example_coverage"] = {}
+        baseline = report_args["formal_conformance_inputs"][
+            "accessibility_support_baseline"
+        ]
+        baseline["supported_usage_refs"] = []
+        closure = structure.close_report(**report_args)
+        formal = closure["formal_conformance_results"]
+        self.assertTrue(
+            all(
+                row["result"] == "satisfied"
+                for row in formal["sample_conformance_results"]
+            )
+        )
+        language_finding = next(
+            row
+            for row in formal["partial_statement_findings"]
+            if row["finding_kind"] == "accessibility-support"
+        )
+        result = structure.evaluation_statement(
+            version="2.2",
+            status="partial",
+            all_methodology_complete=True,
+            all_samples_conform=True,
+            owner_commitment_ref="OWNER-COMMIT",
+            product_scope="scope-ref",
+            technologies=["HTML", "CSS"],
+            baseline_ref="BASELINE-1",
+            issued_date="2026-09-28",
+            level="AA",
+            scope_ref="SCOPE-1",
+            report_closure=closure,
+            formal_conformance_results=formal,
+            nonconforming_areas=[
+                {
+                    "area_ref": "LANG-JA",
+                    "description": "Japanese language content",
+                    "reason": "lack-of-accessibility-support-for-languages",
+                    "rest_conforms": True,
+                    "evidence_refs": ["E-BASELINE"],
+                    "language_refs": ["LANG-JA"],
+                    "support_gap_refs": ["USAGE-HTML"],
+                    "nonconforming_result_refs": [language_finding["finding_ref"]],
+                }
+            ],
+        )
+        self.assertEqual(result["status"], "generated")
 
     def test_evaluation_statement_requires_exact_catalog_conformance_requirement_set(
         self,

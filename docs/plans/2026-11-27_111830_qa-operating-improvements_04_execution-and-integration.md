@@ -61,6 +61,12 @@ cleanupの成功は実際の対象状態から確認する。失敗・結果不�
 
 WCAG-EM工程、sample/variation/process、ランダム選択の実結果、現在性、観測probe、HMACの機密locator保護、正式適合主張・EARLの意味は維持する。Contextあり/なし、別評価/別root、source改版、criterion集合不一致、closure不完全、偽候補、実runtime結果不一致、Statement誤生成、保存失敗・再開を既存fixtureで回帰する。削除対象のSQLite固有テストは、formal evaluation/report stateの保存を担う旧契約に限定し、評価結果・証拠の検証へ置換する。browser handoffの開始前安全制御を検証するtest-only SQLite providerは、productionへ配布せず、formal evaluation/report保存にも使わない既存fixtureなので維持する。
 
+### 2026-11-30 P1-14 Partial Evaluation Statement
+
+独立レビュー対象HEAD `6af16be3bdfff9f4b7fb78c3e2c3f8ead22ac7f9` で、Partial Statementの各areaが`not_satisfied_evidence_refs`の部分集合を挙げるだけで、保存済み不適合の説明漏れ・例外対象外の不適合・passing resultの証拠混入を防げない経路を確認した。また、criterion sampleがすべて適合していてもaccessibility-support baselineが言語サポート不足なら正式な不適合が残るため、従前のsample全適合ガードは正当なlanguage Partialを拒否していた。
+
+既存の`materialize_conformance_requirement_results()`が保存済みcriterion結果と正式baselineからPartial対象finding（Success Criterionまたはaccessibility-support）と直接根拠を導出する。Statementは全findingを許容された例外理由に対応付け、area evidenceが各findingの直接根拠であること、language support gapの一致、saved closureとの同一性を検証する。未説明・対象外・根拠不一致はStatementだけをblockし、必要工程を完了した正式report closureは保存可能なまま維持する。Conformance Claim、Partial Conformance、EARLの契約は変更しない。再現・回帰・独立レビュー・CIはPlan 05の本件記録にまとめる。
+
 ## 実装5 外部起動・CI入力/結果受渡し（OPS-10）
 
 `qa-workflow/scripts/ci_handoff.py` の `verify`、source ref/build・差分path・成果物ref/hashesの検証、関連 `test_ci_handoff.py` を利用する。直接依頼と外部起動は同じQA意味契約で扱う。指定されたrepository・PR・branch・commit・外部仕様revisionはQA情報源として分析可能。成果物のGit管理や案件選択は外部責務。

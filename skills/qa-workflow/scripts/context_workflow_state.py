@@ -400,6 +400,39 @@ def _validate_contract_expansion(
         _fail("synthesis_request_contract_unrequested_source_added")
 
 
+def _verify_start_context_sources(
+    operation_input: dict[str, Any],
+    store: context_artifact_store.DirectoryArtifactStore,
+) -> None:
+    """Verify local context inputs when a synthesis request is first registered."""
+    expected_kinds = {
+        "context-signal-batch/": "context-signal-batch",
+        "context-rule-candidate/": "context-rule-candidate",
+    }
+    for source in operation_input["input_sources"]:
+        expected_kind = next(
+            (
+                kind
+                for prefix, kind in expected_kinds.items()
+                if source["artifact_ref"].startswith(prefix)
+            ),
+            None,
+        )
+        if expected_kind is None:
+            continue
+        readback = store.read(source["artifact_ref"], source["source_revision"])
+        if (
+            readback.get("root_binding") != store.root_binding
+            or readback.get("revision") != source["source_revision"]
+            or readback.get("sha256") != source["content_hash"]
+        ):
+            _fail("context_request_start_source_readback_mismatch")
+        artifact = context_artifacts.parse_canonical_json(readback["content"])
+        context_artifacts.validate_artifact(artifact, expected_kind)
+        if artifact.get("artifact_ref") != source["artifact_ref"]:
+            _fail("context_request_start_source_identity_mismatch")
+
+
 def _contract_is_subset(left: dict[str, Any], right: dict[str, Any]) -> bool:
     if left["skill"] != right["skill"]:
         return False
@@ -743,6 +776,8 @@ def _operation_input_is_subset(left: dict[str, Any], right: dict[str, Any]) -> b
 def _verify_local_run_references(
     run: dict[str, Any],
     store: context_artifact_store.DirectoryArtifactStore,
+    *,
+    previously_verified: bool = False,
 ) -> list[dict[str, Any]]:
     readbacks: dict[tuple[str, str], dict[str, Any]] = {}
 
@@ -761,6 +796,8 @@ def _verify_local_run_references(
             "candidate": "context-rule-candidate",
         }.get(source["source_kind"])
         if expected_kind is None:
+            continue
+        if previously_verified and source["source_kind"] == "candidate":
             continue
         readback = store.read(source["artifact_ref"], source["source_revision"])
         retain(readback, source["content_hash"], "run_snapshot_readback_mismatch")
@@ -811,6 +848,8 @@ def _run_mapping(
     run_readback: dict[str, Any],
     store: context_artifact_store.DirectoryArtifactStore,
     stable_request_id: str | None = None,
+    *,
+    previously_verified: bool = False,
 ) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
     request_id = stable_request_id or context_artifacts.workflow_operation_id(
         workflow_ref, requested_operation_input, requested_scope
@@ -822,7 +861,9 @@ def _run_mapping(
     context_artifacts.validate_artifact(run, "context-synthesis-run")
     if run_readback.get("root_binding") != store.root_binding:
         _fail("run_artifact_root_mismatch")
-    local_readbacks = _verify_local_run_references(run, store)
+    local_readbacks = _verify_local_run_references(
+        run, store, previously_verified=previously_verified
+    )
     if (
         run["artifact_ref"] != run_readback["artifact_ref"]
         or run["workflow_ref"] != workflow_ref
@@ -964,6 +1005,75 @@ def _update_state(
         "workflow_ref": workflow_ref,
         "state": reread["state"],
     }
+
+
+def _mark_synthesis_runs_verified(
+    workflow_root: str,
+    workflow_ref: str,
+    artifact_root_binding: str,
+    request_id: str,
+    requested_input: dict[str, Any],
+    requested_scope: dict[str, Any],
+    checked_run_refs: list[dict[str, str]],
+) -> dict[str, Any]:
+    checked = {
+        (row["artifact_ref"], row["revision"], row["content_hash"])
+        for row in checked_run_refs
+    }
+
+    def mark(groups: list[dict[str, Any]]) -> str | None:
+        group = next(
+            (row for row in groups if row.get("request_id") == request_id), None
+        )
+        if (
+            group is None
+            or _operation_input_identity(group.get("requested_operation_input", {}))
+            != _operation_input_identity(requested_input)
+            or group.get("requested_scope") != requested_scope
+            or not isinstance(group.get("run_refs"), list)
+        ):
+            _fail("synthesis_request_state_changed_during_completion_check")
+        current_refs = [
+            row
+            for row in group["run_refs"]
+            if isinstance(row, dict) and row.get("current") is True
+        ]
+        current_keys = {
+            (row.get("artifact_ref"), row.get("revision"), row.get("content_hash"))
+            for row in current_refs
+        }
+        if (
+            not checked
+            or len(checked) != len(checked_run_refs)
+            or not checked.issubset(current_keys)
+        ):
+            _fail("synthesis_request_state_changed_during_completion_check")
+        changed = False
+        for row in current_refs:
+            key = (
+                row.get("artifact_ref"),
+                row.get("revision"),
+                row.get("content_hash"),
+            )
+            if key not in checked:
+                continue
+            if (
+                "completion_verified" in row
+                and type(row["completion_verified"]) is not bool
+            ):
+                _fail("synthesis_run_completion_verification_state_invalid")
+            if row.get("completion_verified") is not True:
+                row["completion_verified"] = True
+                changed = True
+        return None if changed else "reused"
+
+    return _update_state(
+        workflow_root,
+        workflow_ref,
+        "context_synthesis_run_refs",
+        mark,
+        artifact_root_binding,
+    )
 
 
 def record_signal_attempt(request: dict[str, Any]) -> dict[str, Any]:
@@ -1175,15 +1285,16 @@ def record_synthesis_run(request: dict[str, Any]) -> dict[str, Any]:
                 "request_operation_input",
                 "request_target_batch_refs",
             }
+            runtime_state_keys = {"current", "completion_verified"}
             previous_identity = {
                 key: value
                 for key, value in previous.items()
-                if key not in snapshot_keys | {"current"}
+                if key not in snapshot_keys | runtime_state_keys
             }
             current_identity = {
                 key: value
                 for key, value in run_entry.items()
-                if key not in snapshot_keys | {"current"}
+                if key not in snapshot_keys | runtime_state_keys
             }
             previous_request_input = previous.get(
                 "request_operation_input", contract["requested_operation_input"]
@@ -1290,6 +1401,10 @@ def record_requested_scopes(request: dict[str, Any]) -> dict[str, Any]:
                     != contract["request_scope"]
                 ):
                     _fail("workflow_context_request_contract_initial_scope_invalid")
+                if contract["skill"] == "context-rule-synthesis":
+                    _verify_start_context_sources(
+                        contract["requested_operation_input"], store
+                    )
                 by_identity[identity] = contract | {"start_contract": candidate_core}
                 changed = True
                 continue
@@ -1358,7 +1473,7 @@ def read_context_requests(request: dict[str, Any]) -> dict[str, Any]:
 
 
 def complete_synthesis_request(request: dict[str, Any]) -> dict[str, Any]:
-    """Re-read a full request group before qa-workflow accepts its run scopes."""
+    """Verify individual runs before evaluating their combined request coverage."""
     store = context_artifact_store.DirectoryArtifactStore(request["artifact_root"])
     workflow_ref = request["workflow_ref"]
     requested_input = request["requested_operation_input"]
@@ -1446,15 +1561,6 @@ def complete_synthesis_request(request: dict[str, Any]) -> dict[str, Any]:
             "run_refs": current_refs,
         }
     )
-    if mapping["status"] != "complete":
-        return {
-            "status": "incomplete",
-            "complete": False,
-            "reason": "requested_run_mapping_incomplete",
-            "request_id": request_id,
-            "unmapped_source_scope_pairs": mapping["unmapped_source_scope_pairs"],
-        }
-
     checked: list[dict[str, str]] = []
     checked_target_batches: set[str] = set()
     for entry in current_refs:
@@ -1473,14 +1579,23 @@ def complete_synthesis_request(request: dict[str, Any]) -> dict[str, Any]:
             "current",
         }
         entry_keys = set(entry) if isinstance(entry, dict) else set()
-        if frozenset(entry_keys) not in {
+        request_snapshot_keys = {
+            "request_operation_input",
+            "request_target_batch_refs",
+        }
+        allowed_entry_keys = {
             frozenset(base_entry_keys),
+            frozenset(base_entry_keys | request_snapshot_keys),
+            frozenset(base_entry_keys | {"completion_verified"}),
             frozenset(
-                base_entry_keys
-                | {"request_operation_input", "request_target_batch_refs"}
+                base_entry_keys | request_snapshot_keys | {"completion_verified"}
             ),
-        }:
+        }
+        if frozenset(entry_keys) not in allowed_entry_keys:
             _fail("synthesis_run_ref_state_invalid")
+        previously_verified = entry.get("completion_verified", False)
+        if type(previously_verified) is not bool:
+            _fail("synthesis_run_completion_verification_state_invalid")
         entry_request_input = entry.get("request_operation_input", requested_input)
         entry_request_targets = entry.get(
             "request_target_batch_refs", entry["target_batch_refs"]
@@ -1511,6 +1626,7 @@ def complete_synthesis_request(request: dict[str, Any]) -> dict[str, Any]:
             requested_scope,
             readback,
             store,
+            previously_verified=previously_verified,
         )
         if any(
             entry.get(key) != value
@@ -1544,34 +1660,37 @@ def complete_synthesis_request(request: dict[str, Any]) -> dict[str, Any]:
                 "incomplete_run_ref": entry["artifact_ref"],
                 "checked_run_refs": checked,
             }
-        all_readbacks: dict[tuple[str, str], dict[str, Any]] = {}
-        for value in [*workflow_readbacks, *local_readbacks, readback]:
-            if not isinstance(value, dict):
-                _fail("workflow_artifact_readback_invalid")
-            key = (value.get("artifact_ref"), value.get("revision"))
-            previous = all_readbacks.get(key)
-            if previous is not None and previous != value:
-                _fail("workflow_artifact_readback_conflict")
-            all_readbacks[key] = value
-        run = context_artifacts.parse_canonical_json(readback["content"])
-        completion = context_artifacts.completion_check(
-            run,
-            root_binding=store.root_binding,
-            artifact_readbacks=list(all_readbacks.values()),
-            run_readback_revision=readback["revision"],
-        )
-        if (
-            completion.get("complete") is not True
-            or completion.get("status") != "complete"
-        ):
-            return {
-                "status": "incomplete",
-                "complete": False,
-                "reason": completion.get("reason", "run_artifact_readbacks_incomplete"),
-                "request_id": request_id,
-                "incomplete_run_ref": entry["artifact_ref"],
-                "checked_run_refs": checked,
-            }
+        if not previously_verified:
+            all_readbacks: dict[tuple[str, str], dict[str, Any]] = {}
+            for value in [*workflow_readbacks, *local_readbacks, readback]:
+                if not isinstance(value, dict):
+                    _fail("workflow_artifact_readback_invalid")
+                key = (value.get("artifact_ref"), value.get("revision"))
+                previous = all_readbacks.get(key)
+                if previous is not None and previous != value:
+                    _fail("workflow_artifact_readback_conflict")
+                all_readbacks[key] = value
+            run = context_artifacts.parse_canonical_json(readback["content"])
+            completion = context_artifacts.completion_check(
+                run,
+                root_binding=store.root_binding,
+                artifact_readbacks=list(all_readbacks.values()),
+                run_readback_revision=readback["revision"],
+            )
+            if (
+                completion.get("complete") is not True
+                or completion.get("status") != "complete"
+            ):
+                return {
+                    "status": "incomplete",
+                    "complete": False,
+                    "reason": completion.get(
+                        "reason", "run_artifact_readbacks_incomplete"
+                    ),
+                    "request_id": request_id,
+                    "incomplete_run_ref": entry["artifact_ref"],
+                    "checked_run_refs": checked,
+                }
         checked.append(
             {
                 "artifact_ref": entry["artifact_ref"],
@@ -1579,6 +1698,49 @@ def complete_synthesis_request(request: dict[str, Any]) -> dict[str, Any]:
                 "content_hash": entry["content_hash"],
             }
         )
+        if not previously_verified:
+            latest = artifact_graph.read_workflow_state(
+                request["workflow_state_root"], workflow_ref
+            )
+            if latest.get("status") != "current" or latest.get("state") != state:
+                _fail("workflow_state_changed_during_completion_check")
+            marked = _mark_synthesis_runs_verified(
+                request["workflow_state_root"],
+                workflow_ref,
+                store.root_binding,
+                request_id,
+                requested_input,
+                requested_scope,
+                [checked[-1]],
+            )
+            if marked.get("status") not in {"written", "reused"}:
+                return {
+                    "status": "incomplete",
+                    "complete": False,
+                    "reason": marked.get(
+                        "reason", "synthesis_run_completion_record_failed"
+                    ),
+                    "request_id": request_id,
+                    "checked_run_refs": checked,
+                }
+            state = marked["state"]
+            entry["completion_verified"] = True
+
+    latest = artifact_graph.read_workflow_state(
+        request["workflow_state_root"], workflow_ref
+    )
+    if latest.get("status") != "current" or latest.get("state") != state:
+        _fail("workflow_state_changed_during_completion_check")
+
+    if mapping["status"] != "complete":
+        return {
+            "status": "incomplete",
+            "complete": False,
+            "reason": "requested_run_mapping_incomplete",
+            "request_id": request_id,
+            "unmapped_source_scope_pairs": mapping["unmapped_source_scope_pairs"],
+            "checked_run_refs": checked,
+        }
 
     if expected_target_batches is not None and checked_target_batches != set(
         expected_target_batches
@@ -1591,13 +1753,8 @@ def complete_synthesis_request(request: dict[str, Any]) -> dict[str, Any]:
             "missing_target_batch_refs": sorted(
                 set(expected_target_batches) - checked_target_batches
             ),
+            "checked_run_refs": checked,
         }
-
-    latest = artifact_graph.read_workflow_state(
-        request["workflow_state_root"], workflow_ref
-    )
-    if latest.get("status") != "current" or latest.get("state") != state:
-        _fail("workflow_state_changed_during_completion_check")
     return {
         "status": "complete",
         "complete": True,
@@ -1987,6 +2144,25 @@ def complete_context_workflow(request: dict[str, Any]) -> dict[str, Any]:
         )
         if complete.get("complete") is not True or complete.get("status") != "complete":
             return complete
+        latest_state = artifact_graph.read_workflow_state(
+            request["workflow_state_root"],
+            workflow_ref,
+        )
+        if latest_state.get("status") != "current":
+            return {
+                "status": "incomplete",
+                "complete": False,
+                "reason": latest_state.get("reason", "workflow_state_unavailable"),
+                "request_scope": requested,
+            }
+        state = latest_state["state"]
+        groups = state.get("context_synthesis_run_refs", [])
+        matching_groups = [
+            row for row in groups if row.get("request_id") == stable_request_id
+        ]
+        if len(matching_groups) != 1:
+            _fail("synthesis_request_state_missing_or_duplicated")
+        group = matching_groups[0]
         for run_entry in group.get("run_refs", []):
             if not isinstance(run_entry, dict) or run_entry.get("current") is not True:
                 continue

@@ -162,3 +162,7 @@ semantic dataset validatorは39 Skill / 227 casesを検証し、runner 27 tests�
 現行契約に適合しない旧機械成果物は、自動変換・補完・上書きせず、形式不一致を識別して必要な範囲だけ現行Skillで再作成する。過去記録と有効な判断・根拠は再利用する。OPS・ATの目的、安全条件、正式受入基準は削減しない。P1-09はこの合意に基づき対応不要、P1-10とP2-04は現行成果物の母集団完全性・Skill間連携の問題として対応する。既存評価資産・baseline・raw記録は保全し、各版の正式評価条件は変更しない。Trigger、holdout、Agent/Judge、正式効率比較、最終受入は引き続き未完了。
 
 今回、P1-10の保存後母集団確認とITEM/CONDの同一handoff検証、P2-04の現行契約を実装・記述へ反映した。architecture承認fingerprintは既存ownerが提供する意味範囲に限り、fingerprintのない通常Markdownはrevisionとcontent hashの完全一致を使う。関連runtime modules 180件、feature/candidate連携2 modules 98件、対象Ruff check/format、py_compileはPASS。Runtime全体discoverは実行したが、Git fixtureの警告後に完了せず手動中断し、test resultなし。変更は未commit・未pushであり、変更HEADのCI、正式評価は未実施。
+
+### 2026-11-30 独立レビュー P1-13・P1-14・P2-05
+
+レビュー基準HEAD `6af16be3bdfff9f4b7fb78c3e2c3f8ead22ac7f9`に対し、現行Context candidate更新で開始時sourceと更新後readbackを分離し、candidate successor relationをrun完了時に検証する修正、WCAG Partial Statementの全不適合finding・例外理由・直接根拠照合、廃止済み通常保存契約のguidance整理を行った。修正前再現、回帰、独立レビュー、変更後CIの実際の結果はPlan 03〜05に記録し、公開後のCI結果で本節を確定する。AT-21実Agent観測、AT-22正式効率比較、独立Judge、実務QA holdout、最終受入は引き続き未完了であり、局所回帰やCIをその代替としない。
