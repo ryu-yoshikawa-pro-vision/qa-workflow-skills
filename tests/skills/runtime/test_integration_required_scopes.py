@@ -85,11 +85,86 @@ def load_example(skill: str, name: str) -> dict:
     return json.loads((SKILLS / skill / "assets" / name).read_text(encoding="utf-8"))
 
 
-def revision_of(skill: str, packet: dict) -> str:
-    # TA の packet は revision を持たないため、保存時のrevisionラベルを固定値にする。
-    if skill == TA:
-        return "ta-r1"
-    return str(packet["revision"])
+def architecture_approval_rows(packet: dict) -> list[dict]:
+    """現行packetの割当・根拠・制約を束縛する承認証拠fixtureを作る。"""
+    target_fields = (
+        "assignment_id",
+        "target_ref",
+        "target_kind",
+        "level",
+        "test_type",
+        "method",
+        "verification_responsibility",
+        "environment",
+        "data",
+        "runner_tool",
+        "automation",
+        "measurement",
+        "selection_basis",
+        "selection_reason",
+        "basis_source_ids",
+        "source_ids",
+    )
+    source_rows = {row["source_id"]: row for row in packet["sources"]}
+    grouped: dict[str, list[dict]] = {}
+    for assignment in packet["assignments"]:
+        approval_id = assignment["approval_id"]
+        if approval_id is None:
+            continue
+        target = {key: assignment[key] for key in target_fields}
+        artifact_ref, local_revision = assignment["qa_requirement_ref"].split("#", 1)
+        local_id, _revision = local_revision.split("@", 1)
+        target["qa_requirement_identity"] = {
+            "artifact_ref": artifact_ref,
+            "local_id": local_id,
+        }
+        constraints = sorted(
+            (
+                constraint
+                for constraint in packet.get("constraints", [])
+                if assignment["assignment_id"] in constraint["assignment_ids"]
+            ),
+            key=lambda constraint: constraint["constraint_id"],
+        )
+        source_ids = set(assignment["source_ids"])
+        source_ids.update(
+            constraint["threshold_source_id"]
+            for constraint in constraints
+            if constraint["threshold_source_id"] is not None
+        )
+        basis_sources = []
+        for source_id in sorted(source_ids):
+            source = source_rows[source_id]
+            basis = {
+                key: source[key]
+                for key in ("source_id", "role", "owner", "scope", "artifact_ref")
+            }
+            if source.get("semantic_fingerprint") is not None:
+                basis["semantic_fingerprint"] = source["semantic_fingerprint"]
+            else:
+                basis["revision"] = source["revision"]
+                basis["content_hash"] = source["content_hash"]
+            basis_sources.append(basis)
+        target["basis_sources"] = basis_sources
+        target["constraints"] = copy.deepcopy(constraints)
+        grouped.setdefault(approval_id, []).append(target)
+    return [
+        {
+            "approval_id": approval_id,
+            "artifact_ref": packet["artifact_ref"],
+            "scope": packet["scope"],
+            "assignment_ids": sorted(target["assignment_id"] for target in targets),
+            "approved_assignments": [
+                {"assignment_id": target["assignment_id"], "approved_target": target}
+                for target in targets
+            ],
+            "approver": "QA責任者",
+            "approver_role": "QA責任者",
+            "evidence_ref": f"evidence:{approval_id}",
+            "state": "承認済み",
+        }
+        for approval_id, targets in sorted(grouped.items())
+    ]
 
 
 class FixtureStore:
@@ -129,7 +204,6 @@ class Stored:
         self.packet = packet if packet is not None else load_example(owner, example)
         self.ref = self.packet["artifact_ref"]
         self.text = canonical(self.packet)
-        self.revision = revision_of(skill, self.packet)
         self.sources_key = sources_key
         store.save(
             self.ref,
@@ -140,29 +214,22 @@ class Stored:
 
     def refs(self) -> list[dict]:
         return [
-            {key: row[key] for key in REF_KEYS} for row in self.packet[self.sources_key]
+            {
+                key: row[key]
+                for key in (
+                    *REF_KEYS,
+                    *(
+                        ("semantic_fingerprint",)
+                        if "semantic_fingerprint" in row
+                        else ()
+                    ),
+                )
+            }
+            for row in self.packet[self.sources_key]
         ]
 
     def approval_rows(self) -> list[dict]:
-        # test-architecture-design の承認証拠（承認が必要な ARCH-002 / ARCH-003）。
-        return [
-            {
-                "approval_id": approval_id,
-                "artifact_ref": self.packet["artifact_ref"],
-                "scope": self.packet["scope"],
-                "content_fingerprint": self.packet["content_fingerprint"],
-                "revision": "ta-r1",
-                "assignment_ids": [assignment_id],
-                "approver": "QA責任者",
-                "approver_role": "QA責任者",
-                "evidence_ref": f"evidence:{approval_id}",
-                "state": "承認済み",
-            }
-            for approval_id, assignment_id in (
-                ("APR-001", "ARCH-002"),
-                ("APR-002", "ARCH-003"),
-            )
-        ]
+        return architecture_approval_rows(self.packet)
 
     def evidence(self) -> dict:
         """保存本文・identity/hash読戻し・current source refs の証拠。"""
@@ -172,8 +239,6 @@ class Stored:
             "current_source_refs": self.refs(),
         }
         if self.skill == TA:
-            # v1 architectureの旧承認束縛はartifact revisionを引き続き検証する。
-            value["expected_revision"] = self.revision
             value["approval_evidence"] = self.approval_rows()
         return value
 
