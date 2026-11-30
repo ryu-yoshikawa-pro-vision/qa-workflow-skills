@@ -84,3 +84,13 @@ WCAG runtime contractは19件PASS。非E2E runner、workflow integration、CI ha
 ### 2026-11-30 実行raw evidenceと旧機械schema
 
 実際のテスト結果、raw evidence、欠陥情報、cleanup結果、権限・外部副作用の記録は旧schema互換方針の対象外であり保全する。旧機械成果物のschemaを実行Runtimeが読込・変換する必要はない。形式不一致の過去実行artifactから実行結果・cleanup成功を推定・再生成しない。現行実行契約で必要な結果が不足し、再実行が安全かつ必要な場合に限り、担当Skillの現行手順で実施する。機密rawの保護、未実行/FAIL/不明の区別、実際のcleanup確認は維持する。
+
+### 2026-11-30 P1-11 / P1-12 Evaluation Statement整合性修正
+
+レビュー基準HEAD `6c959b809b28d09c12fdcf6a2b6da20fba4a4947` の再現fixtureでは、正式評価結果に `1.1.1=not-satisfied` を含めて報告closureを完了・保存した後、同じevaluation ref/revision・criterion集合のまま呼び出し側のsample/requirement判定だけを全 `satisfied` にすると、修正前RuntimeがFull Evaluation Statementを `generated` とした。保存ファイルのfingerprintは変えていない。
+
+`close-report`へ現在のvariation、complete-process inventory/evidence、accessibility-support baselineとそのrevision/source revision、formal/diagnostic環境、alternate-version結果を渡す現行入力を追加し、既存 `materialize_conformance_requirement_results()` で保存済みcriterion結果から正式判定を導出する。導出結果と入力fingerprintは通常のreport-closure JSONへ保存され、qa-workflowのreadbackでも同じPlan/result/inputから再計算してruntime result・closureと照合する。Evaluation Statementは保存済みclosureを読み直して判定し、呼び出し側が任意の正式判定やclosureを渡しても根拠にしない。根拠が不足・不一致ならStatementをblockする一方、適合未達を含んでも必要な評価・報告工程を完了した正式reportの保存は許可する。
+
+P1-12では、saved evaluation inputsのfingerprint、evaluation ref/revision、product enclosure/scope ref、全scope row/evidence、canonical Planのselected sample/variation/process membership、正式評価時のBaseline ref/source revision、technologies、registered `owner-commitment` sourceを照合する。Statementのscope proseは保存済みproduct scopeを使用し、呼び出し側表示文で評価範囲を拡大できない。scope ref、Baseline、technologies、owner commitment refの個別不一致を局所回帰で確認する。新しい評価DB、履歴管理、承認サービスは追加しない。
+
+修正前の誤生成再現後、現行正式評価の保存・readback・Statement生成を既存WCAG/qa-workflow Runtime経路で確認した。2026-11-30の個別検証は `test_wcag_runtime_contract` 22件、`test_wcag_report_closure_contract` 23件、`test_wcag_handoff_contract` 11件、`test_wcag_formal_contract` 12件、`test_wcag_earl_contract` 6件、`WcagEvaluationArtifactTests` 4件が各PASS。Ruff check/format、変更Runtimeのpy_compile、`git diff --check`も個別PASS。利用可能な独立レビュアーは対象範囲のコード・契約・テストを読み取り確認し、追加findingなしと報告した（レビュアーはテストを実行していない）。P1-11/12の修正前後局所検証であり、AT-21正式Trigger、独立holdout、実Agent/Judge、AT-22効率比較、Plan 05全体受入または変更HEAD CIの代替ではない。既存PRへの反映・CIは後続で実施する。

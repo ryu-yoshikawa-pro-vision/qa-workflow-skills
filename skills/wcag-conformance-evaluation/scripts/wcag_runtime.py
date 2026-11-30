@@ -38,6 +38,7 @@ from wcag_criterion_plan import (  # noqa: E402
     validate_materialized_plan,
 )
 from wcag_em_structure import (  # noqa: E402
+    SCOPE_ROWS,
     EvaluationStructureError,
     allocate_observation_handoff_ref,
     close_conforming_alternate_version,
@@ -223,19 +224,16 @@ def _read_saved_formal_evaluation(args: dict[str, Any]) -> dict[str, Any] | None
 def _evaluation_statement_with_saved_report(
     args: dict[str, Any], metadata: dict[str, Any]
 ) -> dict[str, Any]:
-    ignored = {"evaluation_directory", "evaluation_ref", "evaluation_revision"}
+    ignored = {
+        "evaluation_directory",
+        "evaluation_ref",
+        "evaluation_revision",
+        "report_closure",
+    }
     statement_args = {key: value for key, value in args.items() if key not in ignored}
-    statement = evaluation_statement(**statement_args)
-    if statement.get("status") != "generated":
-        return statement
     saved = _read_saved_formal_evaluation(args)
-    supplied_closure = args.get("report_closure")
-    formal = args.get("formal_conformance_results")
-    if (
-        saved is None
-        or not isinstance(supplied_closure, dict)
-        or not isinstance(formal, dict)
-    ):
+    supplied_formal = args.get("formal_conformance_results")
+    if saved is None:
         return {"status": "blocked", "reason": "current_saved_wcag_report_required"}
     evaluation, plan, results, runtime, closure_doc = (
         saved["evaluation"],
@@ -313,7 +311,6 @@ def _evaluation_statement_with_saved_report(
         or evaluation.get("record_status") != "plan-finalized"
         or not isinstance(closure, dict)
         or closure.get("status") != "complete"
-        or supplied_closure != closure
         or expected_closure != closure
         or evaluation.get("evaluation_ref") != args.get("evaluation_ref")
         or evaluation.get("evaluation_revision") != args.get("evaluation_revision")
@@ -350,16 +347,226 @@ def _evaluation_statement_with_saved_report(
         or closure.get("level") != evaluation.get("level")
         or closure.get("criterion_evaluation_refs") != criterion_refs
         or evaluation.get("criterion_evaluation_refs") != criterion_refs
-        or formal.get("evaluation_ref") != evaluation.get("evaluation_ref")
-        or formal.get("evaluation_revision") != evaluation.get("evaluation_revision")
-        or formal.get("target_version") != evaluation.get("wcag_version")
-        or formal.get("target_level") != evaluation.get("level")
-        or formal.get("criterion_evaluation_refs") != criterion_refs
         or evaluation.get("report_result_refs") != expected_result_refs
         or evaluation.get("report_criterion_evaluation_refs") != expected_criterion_refs
     ):
         return {"status": "blocked", "reason": "current_saved_wcag_report_mismatch"}
-    return statement
+    formal = expected_closure.get("formal_conformance_results")
+    if not isinstance(formal, dict) or formal.get("status") != "ready":
+        return {
+            "status": "blocked",
+            "reason": "saved_formal_conformance_results_unavailable",
+        }
+    if supplied_formal is not None and supplied_formal != formal:
+        return {
+            "status": "blocked",
+            "reason": "saved_formal_conformance_results_mismatch",
+        }
+
+    evaluation_inputs = evaluation.get("evaluation_inputs")
+    source_artifacts = evaluation.get("source_artifacts")
+    scope_ref = evaluation.get("product_scope_ref")
+    product_scope = (
+        evaluation_inputs.get("product_scope")
+        if isinstance(evaluation_inputs, dict)
+        else None
+    )
+    conformance_inputs = closure_inputs.get("formal_conformance_inputs")
+    if (
+        evaluation.get("schema_version") != "2"
+        or not isinstance(evaluation_inputs, dict)
+        or evaluation.get("initialization_fingerprint")
+        != _stable_fingerprint(evaluation_inputs)
+        or evaluation_inputs.get("artifact_ref") != evaluation.get("evaluation_ref")
+        or evaluation_inputs.get("artifact_revision")
+        != evaluation.get("evaluation_revision")
+        or evaluation_inputs.get("wcag_version") != evaluation.get("wcag_version")
+        or evaluation_inputs.get("level") != evaluation.get("level")
+        or evaluation_inputs.get("product_enclosure")
+        != evaluation.get("product_enclosure_ref")
+        or not isinstance(product_scope, str)
+        or not product_scope.strip()
+        or not isinstance(scope_ref, str)
+        or not scope_ref.strip()
+        or not isinstance(source_artifacts, list)
+        or not isinstance(conformance_inputs, dict)
+        or evaluation.get("selected_samples")
+        != plan.get("plan_basis", {}).get("samples")
+        or evaluation.get("presentation_variations")
+        != plan.get("plan_basis", {}).get("variations")
+        or evaluation.get("process_memberships")
+        != plan.get("plan_basis", {}).get("process_memberships")
+    ):
+        return {"status": "blocked", "reason": "saved_wcag_statement_scope_unavailable"}
+
+    source_rows = [
+        row
+        for row in source_artifacts
+        if isinstance(row, dict)
+        and isinstance(row.get("artifact_ref"), str)
+        and isinstance(row.get("artifact_revision"), str)
+        and isinstance(row.get("purpose"), str)
+    ]
+    baseline = conformance_inputs.get("accessibility_support_baseline")
+    baseline_ref = baseline.get("baseline_ref") if isinstance(baseline, dict) else None
+    baseline_source_revision = conformance_inputs.get("baseline_source_revision")
+    technologies = evaluation_inputs.get("technologies_relied_upon")
+    owner_commitment_ref = statement_args.get("owner_commitment_ref")
+    scope_rows = evaluation.get("scope_coverage")
+    supplied_variations = conformance_inputs.get("variations")
+    expected_variations = evaluation.get("presentation_variations")
+    actual_variation_ids = (
+        {
+            (row["sample_ref"], row["variation_ref"], row["identity_fingerprint"])
+            for row in supplied_variations
+        }
+        if isinstance(supplied_variations, list)
+        and all(
+            isinstance(row, dict)
+            and all(
+                isinstance(row.get(field), str) and row[field].strip()
+                for field in ("sample_ref", "variation_ref", "identity_fingerprint")
+            )
+            for row in supplied_variations
+        )
+        else set()
+    )
+    expected_variation_ids = (
+        {
+            (row["sample_ref"], row["variation_ref"], row["identity_fingerprint"])
+            for row in expected_variations
+        }
+        if isinstance(expected_variations, list)
+        and all(
+            isinstance(row, dict)
+            and all(
+                isinstance(row.get(field), str) and row[field].strip()
+                for field in ("sample_ref", "variation_ref", "identity_fingerprint")
+            )
+            for row in expected_variations
+        )
+        else set()
+    )
+    actual_processes = conformance_inputs.get("complete_processes")
+    actual_process_memberships: dict[str, str] = {}
+    actual_process_sample_count = 0
+    process_inventory_valid = isinstance(actual_processes, list)
+    if process_inventory_valid:
+        for process in actual_processes:
+            if (
+                not isinstance(process, dict)
+                or not isinstance(process.get("process_ref"), str)
+                or not isinstance(process.get("sample_refs"), list)
+            ):
+                process_inventory_valid = False
+                break
+            for sample_ref in process["sample_refs"]:
+                actual_process_sample_count += 1
+                actual_process_memberships[sample_ref] = process["process_ref"]
+        process_inventory_valid = process_inventory_valid and (
+            len(actual_process_memberships) == actual_process_sample_count
+        )
+    source_identity_is_current = (
+        len(source_rows) == len(source_artifacts)
+        and any(
+            row["artifact_ref"] == evaluation.get("evaluation_ref")
+            and row["artifact_revision"] == evaluation.get("evaluation_revision")
+            and row["purpose"] == "evaluation"
+            for row in source_rows
+        )
+        and any(
+            row["artifact_ref"] == scope_ref and row["purpose"] == "scope"
+            for row in source_rows
+        )
+        and any(row["purpose"] == "sample-selection" for row in source_rows)
+        and any(
+            row["artifact_ref"] == baseline_ref
+            and row["artifact_revision"] == baseline_source_revision
+            and row["purpose"] == "accessibility-support-baseline"
+            for row in source_rows
+        )
+        and isinstance(owner_commitment_ref, str)
+        and any(
+            row["artifact_ref"] == owner_commitment_ref
+            and row["purpose"] == "owner-commitment"
+            for row in source_rows
+        )
+    )
+    baseline_refs = evaluation_inputs.get("accessibility_support_baseline")
+    baseline_declared = isinstance(baseline_refs, list) and any(
+        ref == baseline_ref
+        or isinstance(ref, dict)
+        and ref.get("baseline_ref", ref.get("artifact_ref", ref.get("ref")))
+        == baseline_ref
+        for ref in baseline_refs
+    )
+    expected_technologies_valid = (
+        isinstance(technologies, list)
+        and bool(technologies)
+        and all(isinstance(value, str) and value.strip() for value in technologies)
+        and len(technologies) == len(set(technologies))
+    )
+    scope_coverage_valid = (
+        isinstance(scope_rows, list)
+        and len(scope_rows) == len(SCOPE_ROWS)
+        and {row.get("scope_key") for row in scope_rows if isinstance(row, dict)}
+        == set(SCOPE_ROWS)
+        and all(
+            isinstance(row, dict)
+            and row.get("decision") in {"in-scope", "out-of-product"}
+            and isinstance(row.get("evidence_refs"), list)
+            and row["evidence_refs"]
+            and all(
+                isinstance(ref, str) and ref.strip() for ref in row["evidence_refs"]
+            )
+            for row in scope_rows
+        )
+    )
+    if (
+        not source_identity_is_current
+        or not baseline_declared
+        or not expected_technologies_valid
+        or not scope_coverage_valid
+        or actual_variation_ids != expected_variation_ids
+        or not process_inventory_valid
+        or actual_process_memberships != evaluation.get("process_memberships")
+    ):
+        return {
+            "status": "blocked",
+            "reason": "saved_wcag_statement_evidence_unavailable",
+        }
+
+    if statement_args.get("version") != evaluation.get(
+        "wcag_version"
+    ) or statement_args.get("level") != evaluation.get("level"):
+        return {"status": "blocked", "reason": "saved_wcag_statement_target_mismatch"}
+    if statement_args.get("scope_ref") != scope_ref:
+        return {"status": "blocked", "reason": "saved_wcag_statement_scope_mismatch"}
+    if statement_args.get("baseline_ref") != baseline_ref:
+        return {"status": "blocked", "reason": "saved_wcag_statement_baseline_mismatch"}
+    supplied_technologies = statement_args.get("technologies")
+    if (
+        not isinstance(supplied_technologies, list)
+        or set(supplied_technologies) != set(technologies)
+        or len(supplied_technologies) != len(set(supplied_technologies))
+    ):
+        return {
+            "status": "blocked",
+            "reason": "saved_wcag_statement_technology_mismatch",
+        }
+
+    statement_args["report_closure"] = expected_closure
+    statement_args["formal_conformance_results"] = formal
+    statement_args["product_scope"] = product_scope
+    statement_args["scope_ref"] = scope_ref
+    statement_args["baseline_ref"] = baseline_ref
+    statement_args["technologies"] = technologies
+    statement_args["all_methodology_complete"] = True
+    statement_args["all_samples_conform"] = all(
+        row.get("result") == "satisfied"
+        for row in formal.get("sample_conformance_results", [])
+    )
+    return evaluation_statement(**statement_args)
 
 
 def handler(input_value: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:

@@ -291,6 +291,11 @@ def close_report_args(
             "requirement_ref": row["criterion_ref"],
             "result": "satisfied",
             "freshness_status": "current",
+            "observation_refs": [],
+            "test_rule_result_refs": [],
+            "evidence_refs": [f"E-{index:03d}"],
+            "unmet_example_refs": [],
+            "limitation": None,
         }
         for index, row in enumerate(plan["criteria"], 1)
     ]
@@ -311,6 +316,38 @@ def close_report_args(
         "example_coverage": {},
         "accessible_output_closure": {
             key: True for key in wcag_em_structure.ACCESSIBLE_OUTPUT_CHECKS
+        },
+        "formal_conformance_inputs": {
+            "variations": [
+                {
+                    "sample_ref": "SAMPLE-001",
+                    "variation_ref": "VAR-001",
+                    "required": True,
+                    "completeness": "complete",
+                    "coverage_status": "required",
+                    "identity_fingerprint": "sha256:" + "b" * 64,
+                    "evidence_refs": ["E-VARIATION"],
+                }
+            ],
+            "complete_processes": (
+                [{"process_ref": process_ref, "sample_refs": ["SAMPLE-001"]}]
+                if process_ref
+                else []
+            ),
+            "process_inventory_complete": True,
+            "process_inventory_evidence_refs": ["E-PROCESS-INVENTORY"],
+            "accessibility_support_baseline": {
+                "baseline_ref": "BASELINE-17",
+                "status": "complete",
+                "required_usage_refs": ["USAGE-HTML"],
+                "supported_usage_refs": ["USAGE-HTML"],
+                "evidence_refs": ["E-BASELINE"],
+            },
+            "baseline_revision": 1,
+            "baseline_source_revision": "baseline-r1",
+            "formal_evidence_environment_refs": ["ENV-FORMAL-1"],
+            "diagnostic_only_environment_refs": ["ENV-DIAGNOSTIC-1"],
+            "alternate_version_results": [],
         },
     }
 
@@ -366,6 +403,94 @@ def saved_formal_report(close_args: dict) -> tuple[dict, dict]:
         "evaluation_revision": evaluation_revision,
         "wcag_version": plan["wcag_version"],
         "level": plan["level"],
+        "evaluation_inputs": {
+            "artifact_ref": evaluation_ref,
+            "artifact_revision": evaluation_revision,
+            "evaluator": "EVALUATOR-17",
+            "evaluation_date": "2026-10-10",
+            "live_web_target": "https://fixture.invalid/",
+            "commissioner": "COMMISSIONER-17",
+            "wcag_version": plan["wcag_version"],
+            "level": plan["level"],
+            "product_scope": "fixture product",
+            "product_enclosure": "PRODUCT-SCOPE-17",
+            "accessibility_support_baseline": ["BASELINE-17"],
+            "browser_user_agent_baseline": ["BROWSER-17"],
+            "role_permission_environment": ["ENV-17"],
+            "side_effect_scope": "fixture only",
+            "cleanup_scope": "reset fixture",
+            "evaluation_period": "2026-10-10",
+            "technologies_relied_upon": ["HTML"],
+        },
+        "initialization_fingerprint": stable_fingerprint(
+            {
+                "artifact_ref": evaluation_ref,
+                "artifact_revision": evaluation_revision,
+                "evaluator": "EVALUATOR-17",
+                "evaluation_date": "2026-10-10",
+                "live_web_target": "https://fixture.invalid/",
+                "commissioner": "COMMISSIONER-17",
+                "wcag_version": plan["wcag_version"],
+                "level": plan["level"],
+                "product_scope": "fixture product",
+                "product_enclosure": "PRODUCT-SCOPE-17",
+                "accessibility_support_baseline": ["BASELINE-17"],
+                "browser_user_agent_baseline": ["BROWSER-17"],
+                "role_permission_environment": ["ENV-17"],
+                "side_effect_scope": "fixture only",
+                "cleanup_scope": "reset fixture",
+                "evaluation_period": "2026-10-10",
+                "technologies_relied_upon": ["HTML"],
+            }
+        ),
+        "evaluator_ref": "EVALUATOR-17",
+        "commissioner_ref": "COMMISSIONER-17",
+        "product_enclosure_ref": "PRODUCT-SCOPE-17",
+        "product_scope_ref": "PRODUCT-SCOPE-17",
+        "scope_coverage": [
+            {
+                "scope_ref": f"SCOPE-{index:03d}",
+                "scope_key": key,
+                "decision": "out-of-product",
+                "evidence_refs": [f"E-SCOPE-{index}"],
+                "reason": "not present in fixture",
+            }
+            for index, key in enumerate(wcag_em_structure.SCOPE_ROWS, 1)
+        ],
+        "scope_evidence_refs": [
+            f"E-SCOPE-{index}"
+            for index, _ in enumerate(wcag_em_structure.SCOPE_ROWS, 1)
+        ],
+        "source_artifacts": [
+            {
+                "artifact_ref": evaluation_ref,
+                "artifact_revision": evaluation_revision,
+                "purpose": "evaluation",
+            },
+            {
+                "artifact_ref": "PRODUCT-SCOPE-17",
+                "artifact_revision": "scope-r1",
+                "purpose": "scope",
+            },
+            {
+                "artifact_ref": "SAMPLE-SELECTION-17",
+                "artifact_revision": "samples-r1",
+                "purpose": "sample-selection",
+            },
+            {
+                "artifact_ref": "BASELINE-17",
+                "artifact_revision": "baseline-r1",
+                "purpose": "accessibility-support-baseline",
+            },
+            {
+                "artifact_ref": "OWNER-17",
+                "artifact_revision": "owner-r1",
+                "purpose": "owner-commitment",
+            },
+        ],
+        "selected_samples": plan["plan_basis"]["samples"],
+        "presentation_variations": plan["plan_basis"]["variations"],
+        "process_memberships": plan["plan_basis"]["process_memberships"],
         "canonical_plan_fingerprint": canonical_plan_fingerprint,
         "criterion_evaluation_refs": close_args["required_criterion_evaluation_refs"],
         "report_result_refs": [row["sample_result_ref"] for row in summary_rows],
@@ -401,10 +526,7 @@ def saved_formal_report(close_args: dict) -> tuple[dict, dict]:
     statement_args["evaluation_ref"] = evaluation_ref
     statement_args["evaluation_revision"] = evaluation_revision
     statement_args["report_closure"] = closure
-    sample_refs = sorted({row["sample_ref"] for row in plan["plan_basis"]["samples"]})
-    statement_args["formal_conformance_results"]["sample_conformance_results"] = [
-        {"sample_ref": ref, "result": "satisfied"} for ref in sample_refs
-    ]
+    statement_args["formal_conformance_results"] = closure["formal_conformance_results"]
     return documents, statement_args
 
 
@@ -792,6 +914,118 @@ class WcagRuntimeContractTests(unittest.TestCase):
         self.assertEqual(
             stale["payload"]["result"]["reason"],
             "current_saved_wcag_report_mismatch",
+        )
+
+    def test_evaluation_statement_rejects_full_claim_contradicting_saved_results(self):
+        close_args = close_report_args(version="2.2", level="AA")
+        failed = next(
+            row
+            for row in close_args["sample_results"]
+            if row["requirement_ref"] == "1.1.1"
+        )
+        failed["result"] = "not-satisfied"
+        failed["unmet_example_refs"] = ["EX-FAIL-1"]
+        close_args["example_coverage"] = {"1.1.1": ["EX-FAIL-1"]}
+        documents, args = saved_formal_report(close_args)
+        self.assertEqual(
+            documents["report-closure.json"]["closure"]["status"], "complete"
+        )
+        self.assertEqual(
+            documents["report-closure.json"]["closure"]["formal_conformance_results"][
+                "status"
+            ],
+            "ready",
+        )
+        saved_formal = documents["report-closure.json"]["closure"][
+            "formal_conformance_results"
+        ]
+        self.assertTrue(
+            any(
+                row["result"] == "not-satisfied"
+                for row in saved_formal["sample_conformance_results"]
+            )
+        )
+        self.assertTrue(
+            any(row["result"] == "not-satisfied" for row in saved_formal["results"])
+        )
+        forged_formal = json.loads(json.dumps(saved_formal))
+        for row in forged_formal["sample_conformance_results"]:
+            row["result"] = "satisfied"
+        for row in forged_formal["results"]:
+            row["result"] = "satisfied"
+        args["formal_conformance_results"] = forged_formal
+        body = request("A")
+        body["input"] = {"operation": "evaluation-statement", "arguments": args}
+        with tempfile.TemporaryDirectory() as temporary:
+            args["evaluation_directory"] = temporary
+            for name, document in documents.items():
+                (Path(temporary) / name).write_text(
+                    json.dumps(document), encoding="utf-8"
+                )
+            body["input"]["arguments"] = args
+            result = invoke(body)
+        self.assertEqual(result["payload"]["result"]["status"], "blocked")
+        self.assertEqual(
+            result["payload"]["result"]["reason"],
+            "saved_formal_conformance_results_mismatch",
+        )
+
+    def test_statement_scope_baseline_technologies_and_owner_are_bound_to_saved_evaluation(
+        self,
+    ):
+        documents, args = saved_formal_report(
+            close_report_args(version="2.2", level="AA")
+        )
+        body = request("A")
+        changes = [
+            ("scope_ref", "PRODUCT-SCOPE-OTHER", "saved_wcag_statement_scope_mismatch"),
+            (
+                "baseline_ref",
+                "BASELINE-OTHER",
+                "saved_wcag_statement_baseline_mismatch",
+            ),
+            (
+                "technologies",
+                ["HTML", "WebAssembly"],
+                "saved_wcag_statement_technology_mismatch",
+            ),
+            (
+                "owner_commitment_ref",
+                "OWNER-OTHER",
+                "saved_wcag_statement_evidence_unavailable",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            for name, document in documents.items():
+                (Path(temporary) / name).write_text(
+                    json.dumps(document), encoding="utf-8"
+                )
+            for field, value, expected_reason in changes:
+                with self.subTest(field=field):
+                    candidate = json.loads(json.dumps(args))
+                    candidate["evaluation_directory"] = temporary
+                    candidate[field] = value
+                    body["input"] = {
+                        "operation": "evaluation-statement",
+                        "arguments": candidate,
+                    }
+                    result = invoke(body)
+                    self.assertEqual(result["payload"]["result"]["status"], "blocked")
+                    self.assertEqual(
+                        result["payload"]["result"]["reason"], expected_reason
+                    )
+
+            display_change = json.loads(json.dumps(args))
+            display_change["evaluation_directory"] = temporary
+            display_change["product_scope"] = "a caller-supplied broader description"
+            body["input"] = {
+                "operation": "evaluation-statement",
+                "arguments": display_change,
+            }
+            result = invoke(body)
+        self.assertEqual(result["payload"]["result"]["status"], "generated")
+        self.assertEqual(
+            result["payload"]["result"]["product_scope"], "fixture product"
         )
 
     def test_runtime_dependency_freshness_checks_full_current_result_fingerprint(self):

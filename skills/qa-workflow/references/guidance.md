@@ -265,7 +265,7 @@ UI構造・画面・操作・状態・遷移を分析し、継続利用する`ui
 
 WCAG canonical Plan、evaluation inputs、scope/source refs、criteria、current results、runtime result、closureを、許可済み評価ディレクトリの通常JSONとして保存・読戻しします。workflow_runtime.pyの`register-wcag-evaluation-plan` / `read-wcag-evaluation-state` / `finalize-wcag-report`は、既存のWCAG runtimeと`artifact_graph.py`の評価固有file contractを利用します。既定pathは`qa/usability/<scope>/<evaluation-ref>/`です。Contextの有効入力があれば利用し、ない場合にfake Context ref/revisionを作りません。
 
-`finalize-wcag-report`は保存済みPlan、current result集合、closure入力を再検証し、ownerが公式`wcag_runtime.py close-report`を実行した実runtime envelopeを同じ保存評価・Plan・criteria・resultsと照合してからreport JSON/Markdownを作成します。完了済みreportは異なる再実行で上書きせず、不完全な評価は完了にしません。Evaluation Statementは同じ保存evaluation ref/revision、version/level、criteria、results、runtime出力、closureの一致を確認します。WCAG評価ファイルの通常保存はSQLite、workflow全履歴、二段階CASを必要としません。必要なbrowser observation handoffには下記の別契約を適用します。
+`finalize-wcag-report`は保存済みPlan、current result集合、closure入力を再検証し、ownerが公式`wcag_runtime.py close-report`を実行した実runtime envelopeを同じ保存評価・Plan・criteria・resultsと照合してからreport JSON/Markdownを作成します。Evaluation Statement対象では、closure入力に正式なvariation/process inventory、Baseline、formal/diagnostic環境、alternate-version結果を含め、既存WCAG materializerが保存済みcriterion結果から導出したconformance requirement結果をreport closureへ保存します。report readbackは同じ入力で再計算しruntime結果と照合します。完了済みreportは異なる再実行で上書きせず、不完全な評価は完了にしません。Evaluation Statementは再計算済みの保存結果と評価ref/revision、version/level、scope、Baseline、technology、owner-commitment sourceの対応を確認します。適合未達や正式根拠の未解決はStatementを阻止しますが、必要な報告工程が完了した正式report自体は無効化しません。WCAG評価ファイルの通常保存はSQLite、workflow全履歴、二段階CASを必要としません。必要なbrowser observation handoffには下記の別契約を適用します。
 
 ### mutable operation開始直前
 

@@ -1137,6 +1137,7 @@ def _build_wcag_evaluation_record(
         "cleanup_scope",
         "evaluation_period",
     }
+    optional_inputs = {"technologies_relied_upon"}
     version, level = target.get("version"), target.get("level")
     if (
         not _safe_stored_ref(evaluation_ref)
@@ -1150,7 +1151,8 @@ def _build_wcag_evaluation_record(
         raise ValueError("wcag_evaluation_source_invalid")
     if (
         not isinstance(evaluation_inputs, dict)
-        or set(evaluation_inputs) != required_inputs
+        or not required_inputs <= set(evaluation_inputs)
+        or set(evaluation_inputs) - required_inputs - optional_inputs
         or "sha256:" + content_identity(evaluation_inputs) != input_fingerprint_value
         or evaluation_inputs.get("artifact_ref") != evaluation_ref
         or evaluation_inputs.get("artifact_revision") != evaluation_revision
@@ -1159,6 +1161,18 @@ def _build_wcag_evaluation_record(
         or evaluation_inputs.get("product_enclosure") != product_scope_ref
         or not _safe_stored_ref(evaluation_inputs.get("evaluator"))
         or not _safe_stored_ref(evaluation_inputs.get("commissioner"))
+        or (
+            "technologies_relied_upon" in evaluation_inputs
+            and (
+                not isinstance(evaluation_inputs["technologies_relied_upon"], list)
+                or any(
+                    not isinstance(value, str) or not value.strip()
+                    for value in evaluation_inputs["technologies_relied_upon"]
+                )
+                or len(evaluation_inputs["technologies_relied_upon"])
+                != len(set(evaluation_inputs["technologies_relied_upon"]))
+            )
+        )
     ):
         raise ValueError("wcag_evaluation_initialization_source_mismatch")
     if not isinstance(scope_coverage, dict) or scope_coverage.get("status") != "ready":
@@ -1217,7 +1231,15 @@ def _build_wcag_evaluation_record(
     if (
         any(
             row["purpose"]
-            not in {"evaluation", "scope", "sample-selection", "variation", "process"}
+            not in {
+                "evaluation",
+                "scope",
+                "sample-selection",
+                "variation",
+                "process",
+                "accessibility-support-baseline",
+                "owner-commitment",
+            }
             for row in sources
         )
         or not any(
@@ -1689,6 +1711,7 @@ def _verify_wcag_em_report_closure(
         "required_criterion_evaluation_refs",
         "all_occurrence_requirements",
         "accessible_output_closure",
+        "formal_conformance_inputs",
     }
     if not required.issubset(closure_inputs) or set(closure_inputs) - allowed:
         return {"status": "blocked", "reason": "wcag_em_report_closure_inputs_invalid"}

@@ -1944,6 +1944,7 @@ class WcagEvaluationArtifactTests(unittest.TestCase):
             "product_scope": "Fixture product",
             "product_enclosure": "PRODUCT-SCOPE-001",
             "accessibility_support_baseline": ["BASELINE-1"],
+            "technologies_relied_upon": ["HTML", "CSS"],
             "browser_user_agent_baseline": ["BROWSER-1"],
             "role_permission_environment": ["ENV-1"],
             "side_effect_scope": "fixture only",
@@ -2029,6 +2030,16 @@ class WcagEvaluationArtifactTests(unittest.TestCase):
                 "artifact_revision": "process-r1",
                 "purpose": "process",
             },
+            {
+                "artifact_ref": "BASELINE-1",
+                "artifact_revision": "baseline-r1",
+                "purpose": "accessibility-support-baseline",
+            },
+            {
+                "artifact_ref": "OWNER-1",
+                "artifact_revision": "owner-r1",
+                "purpose": "owner-commitment",
+            },
         ]
         return inputs, initialization, scope, sources, plan
 
@@ -2065,17 +2076,64 @@ class WcagEvaluationArtifactTests(unittest.TestCase):
                 "requirement_ref": row["criterion_ref"],
                 "result": "satisfied",
                 "freshness_status": "current",
+                "observation_refs": [],
+                "test_rule_result_refs": [],
+                "evidence_refs": [f"E-CRITERION-{index}"],
+                "unmet_example_refs": [],
+                "limitation": None,
             }
             for index, row in enumerate(plan["criteria"], 1)
         ]
 
-    def closure_inputs(self):
+    def closure_inputs(self, plan):
+        variations = [
+            {
+                "sample_ref": row["sample_ref"],
+                "variation_ref": row["variation_ref"],
+                "required": True,
+                "completeness": "complete",
+                "coverage_status": "required",
+                "identity_fingerprint": row["identity_fingerprint"],
+                "evidence_refs": [f"E-{row['variation_ref']}"],
+            }
+            for row in plan["plan_basis"]["variations"]
+        ]
+        process_memberships = plan["plan_basis"]["process_memberships"]
+        complete_processes = [
+            {
+                "process_ref": process_ref,
+                "sample_refs": sorted(
+                    sample_ref
+                    for sample_ref, member_ref in process_memberships.items()
+                    if member_ref == process_ref
+                ),
+            }
+            for process_ref in sorted(set(process_memberships.values()))
+        ]
         return {
             "required_steps": list(self.structure.REPORT_STEPS),
             "step_outcomes": {step: "complete" for step in self.structure.REPORT_STEPS},
             "example_coverage": {},
             "accessible_output_closure": {
                 key: True for key in self.structure.ACCESSIBLE_OUTPUT_CHECKS
+            },
+            "formal_conformance_inputs": {
+                "variations": variations,
+                "complete_processes": complete_processes,
+                "process_inventory_complete": True,
+                "process_inventory_evidence_refs": ["E-PROCESS-INVENTORY"],
+                "accessibility_support_baseline": {
+                    "baseline_ref": "BASELINE-1",
+                    "status": "complete",
+                    "required_usage_refs": ["USAGE-HTML"],
+                    "supported_usage_refs": ["USAGE-HTML"],
+                    "evidence_refs": ["E-BASELINE"],
+                },
+                "baseline_revision": 1,
+                "baseline_source_revision": "baseline-r1",
+                "formal_evidence_environment_refs": ["ENV-FORMAL-1"],
+                "diagnostic_only_environment_refs": ["ENV-DIAGNOSTIC-1"],
+                "alternate_version_results": [],
             },
         }
 
@@ -2096,6 +2154,39 @@ class WcagEvaluationArtifactTests(unittest.TestCase):
                         **closure_inputs,
                         "canonical_criterion_plan": plan,
                         "sample_results": results,
+                    },
+                },
+            },
+        )
+
+    def invoke_statement(self, directory, sources, *, status="full"):
+        statement_metadata = workflow_runtime._runtime_metadata(
+            "wcag-conformance-evaluation",
+            "wcag-em-runtime-v1",
+            input_mode="artifact",
+            reference_refs=[row["artifact_ref"] for row in sources],
+        )
+        return workflow_runtime._invoke_local_runtime(
+            self.runtime_script,
+            {
+                "metadata": statement_metadata,
+                "input": {
+                    "operation": "evaluation-statement",
+                    "arguments": {
+                        "evaluation_directory": str(directory),
+                        "evaluation_ref": "WCAG-EVAL-001",
+                        "evaluation_revision": "rev-7",
+                        "version": "2.2",
+                        "status": status,
+                        "all_methodology_complete": True,
+                        "all_samples_conform": True,
+                        "issued_date": "2026-10-10",
+                        "level": "AA",
+                        "product_scope": "caller display text is not authoritative",
+                        "scope_ref": "PRODUCT-SCOPE-001",
+                        "technologies": ["HTML", "CSS"],
+                        "baseline_ref": "BASELINE-1",
+                        "owner_commitment_ref": "OWNER-1",
                     },
                 },
             },
@@ -2159,7 +2250,7 @@ class WcagEvaluationArtifactTests(unittest.TestCase):
             registered, (_, _, _, sources, plan) = self.register(root)
             self.assertEqual(registered["status"], "registered")
             rows = self.sample_results(plan)
-            closure_inputs = self.closure_inputs()
+            closure_inputs = self.closure_inputs(plan)
             runtime_result = self.invoke_close_report(
                 sources, plan, rows, closure_inputs
             )
@@ -2192,6 +2283,26 @@ class WcagEvaluationArtifactTests(unittest.TestCase):
             )
             self.assertEqual(current["evaluation"]["report_status"], "complete")
             self.assertEqual(
+                current["evaluation"]["source_artifacts"],
+                sorted(
+                    sources,
+                    key=lambda row: (
+                        row["artifact_ref"],
+                        row["artifact_revision"],
+                        row["purpose"],
+                    ),
+                ),
+            )
+            saved_closure = json.loads((root / "report-closure.json").read_text())[
+                "closure"
+            ]
+            self.assertEqual(
+                saved_closure["formal_conformance_results"]["status"], "ready"
+            )
+            statement = self.invoke_statement(root, sources)
+            self.assertEqual(statement["result_status"], "ready", statement)
+            self.assertEqual(statement["payload"]["result"]["statement_type"], "full")
+            self.assertEqual(
                 current["evaluation"]["report_result_refs"],
                 [row["sample_result_ref"] for row in rows],
             )
@@ -2219,13 +2330,60 @@ class WcagEvaluationArtifactTests(unittest.TestCase):
             )
             self.assertEqual(immutable["status"], "conflict")
 
+    def test_nonconforming_evaluation_report_closes_but_full_statement_is_blocked(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "usability" / "product" / "evaluation"
+            registered, (_, _, _, sources, plan) = self.register(root)
+            self.assertEqual(registered["status"], "registered")
+            rows = self.sample_results(plan)
+            failed = next(row for row in rows if row["requirement_ref"] == "1.1.1")
+            failed["result"] = "not-satisfied"
+            failed["unmet_example_refs"] = ["EXAMPLE-FAIL-1"]
+            closure_inputs = self.closure_inputs(plan)
+            closure_inputs["example_coverage"] = {"1.1.1": ["EXAMPLE-FAIL-1"]}
+            runtime_result = self.invoke_close_report(
+                sources, plan, rows, closure_inputs
+            )
+            self.assertEqual(runtime_result["result_status"], "ready", runtime_result)
+            closure = runtime_result["payload"]["result"]
+            self.assertEqual(closure["status"], "complete")
+            self.assertEqual(closure["formal_conformance_results"]["status"], "ready")
+            self.assertTrue(
+                any(
+                    row["result"] == "not-satisfied"
+                    for row in closure["formal_conformance_results"][
+                        "sample_conformance_results"
+                    ]
+                )
+            )
+            finalized = workflow.finalize_wcag_report(
+                root,
+                evaluation_ref="WCAG-EVAL-001",
+                evaluation_revision="rev-7",
+                canonical_criterion_plan=plan,
+                sample_results=rows,
+                report_closure_inputs=closure_inputs,
+                wcag_runtime_result=runtime_result,
+            )
+            self.assertEqual(finalized["status"], "complete", finalized)
+            saved = workflow.read_wcag_evaluation_state(
+                root, "WCAG-EVAL-001", evaluation_revision="rev-7"
+            )
+            self.assertEqual(saved["status"], "current")
+            statement = self.invoke_statement(root, sources)
+            self.assertEqual(statement["result_status"], "blocked")
+            self.assertEqual(
+                statement["payload"]["result"]["reason"],
+                "full-statement-requires-current-conformance-for-every-sample",
+            )
+
     def test_incomplete_or_mismatched_closure_does_not_close_or_replace_report(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "usability" / "product" / "evaluation"
             registered, (_, _, _, sources, plan) = self.register(root)
             self.assertEqual(registered["status"], "registered")
             rows = self.sample_results(plan)
-            incomplete = {**self.closure_inputs(), "step_outcomes": {}}
+            incomplete = {**self.closure_inputs(plan), "step_outcomes": {}}
             runtime_result = self.invoke_close_report(sources, plan, rows, incomplete)
             self.assertIsNotNone(runtime_result)
             self.assertEqual(runtime_result["result_status"], "blocked")
@@ -2255,7 +2413,7 @@ class WcagEvaluationArtifactTests(unittest.TestCase):
                 evaluation_revision="rev-7",
                 canonical_criterion_plan=plan,
                 sample_results=wrong_revision_results,
-                report_closure_inputs=self.closure_inputs(),
+                report_closure_inputs=self.closure_inputs(plan),
                 wcag_runtime_result=runtime_result,
             )
             self.assertEqual(wrong["status"], "blocked")
