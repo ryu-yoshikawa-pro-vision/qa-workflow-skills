@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import subprocess
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -38,6 +38,7 @@ from wcag_criterion_plan import (  # noqa: E402
     validate_materialized_plan,
 )
 from wcag_em_structure import (  # noqa: E402
+    SCOPE_ROWS,
     EvaluationStructureError,
     allocate_observation_handoff_ref,
     close_conforming_alternate_version,
@@ -182,349 +183,390 @@ def _stable_fingerprint(value: Any) -> str:
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
-def _wcag_result_summary(sample_results: Any) -> dict[str, Any]:
-    if not isinstance(sample_results, list):
-        raise ValueError("sample_results_invalid")
-    rows = []
-    seen: set[str] = set()
-    fields = (
-        "sample_result_ref",
-        "criterion_evaluation_ref",
-        "evaluation_ref",
-        "evaluation_revision",
-        "sample_ref",
-        "variation_ref",
-        "process_ref",
-        "requirement_ref",
-        "result",
-        "freshness_status",
-    )
-    for row in sample_results:
-        if not isinstance(row, dict):
-            raise ValueError("sample_result_invalid")
-        ref = row.get("criterion_evaluation_ref")
-        if not isinstance(ref, str) or not ref or ref in seen:
-            raise ValueError("sample_result_duplicate_or_invalid")
-        seen.add(ref)
-        rows.append({key: row.get(key) for key in fields})
-    rows.sort(key=lambda row: row["criterion_evaluation_ref"])
-    return {"rows": rows, "fingerprint": _stable_fingerprint(rows)}
-
-
-def _saved_workflow_evaluation(
-    args: dict[str, Any], metadata: dict[str, Any]
-) -> dict[str, Any] | None:
-    artifact = args.get("saved_workflow_state_runtime_result")
-    if not isinstance(artifact, dict):
+def _read_saved_formal_evaluation(args: dict[str, Any]) -> dict[str, Any] | None:
+    """Read the current formal JSON artifacts from their evaluation directory."""
+    directory_value = args.get("evaluation_directory")
+    if not isinstance(directory_value, str) or not directory_value.strip():
         return None
-    dependencies = [
-        row
-        for row in metadata.get("upstream_runtime_units", [])
-        if row.get("skill") == "qa-workflow"
-        and row.get("runtime_unit_key") == "artifact:workflow_runtime:all"
-    ]
-    if (
-        artifact.get("skill") != "qa-workflow"
-        or artifact.get("runtime_unit_key") != "artifact:workflow_runtime:all"
-        or artifact.get("runtime_status") != "ok"
-        or artifact.get("result_status") != "ready"
-        or len(dependencies) != 1
-        or dependencies[0].get("generation_fingerprint")
-        != artifact.get("generation_fingerprint")
-    ):
-        return None
-    payload = artifact.get("payload")
-    result = (
-        payload.get("result")
-        if isinstance(payload, dict)
-        and payload.get("operation") == "read-wcag-evaluation-state"
-        else None
-    )
-    if (
-        not isinstance(result, dict)
-        or result.get("status") != "current"
-        or not isinstance(result.get("evaluation"), dict)
-    ):
-        return None
-    return result
-
-
-def _close_report_with_saved_state(
-    args: dict[str, Any], metadata: dict[str, Any]
-) -> dict[str, Any]:
-    # The pure close_report helper remains available for semantic validation;
-    # the runtime result is only a persistence candidate until qa-workflow CASes it.
-    saved = _saved_workflow_evaluation(args, metadata)
-    if saved is None:
-        return {"status": "blocked", "reason": "current_saved_wcag_evaluation_required"}
-    plan = args.get("canonical_criterion_plan")
-    sample_results = args.get("sample_results")
-    evaluation = saved["evaluation"]
-    if (
-        saved.get("workflow_ref") != args.get("workflow_ref")
-        or saved.get("evaluation_ref") != args.get("evaluation_ref")
-        or saved.get("evaluation_revision") != args.get("evaluation_revision")
-        or not isinstance(plan, dict)
-        or not isinstance(saved.get("provider_revision"), str)
-    ):
-        return {
-            "status": "conflict",
-            "reason": "saved_wcag_evaluation_identity_mismatch",
-        }
-    try:
-        expected_refs = validate_materialized_plan(plan)
-        result_summary = _wcag_result_summary(sample_results)
-    except (CriterionPlanError, TypeError, ValueError):
-        return {"status": "blocked", "reason": "canonical_wcag_plan_or_results_invalid"}
-    if (
-        plan.get("plan_basis") != evaluation.get("canonical_plan_basis")
-        or expected_refs != evaluation.get("criterion_evaluation_refs")
-        or _stable_fingerprint(plan) != evaluation.get("canonical_plan_fingerprint")
-        or sorted(row.get("criterion_evaluation_ref") for row in sample_results)
-        != expected_refs
-    ):
-        return {
-            "status": "conflict",
-            "reason": "canonical_plan_does_not_match_saved_wcag_scope",
-        }
-    report_arguments = {
-        key: value
-        for key, value in args.items()
-        if key
-        not in {
-            "workflow_ref",
-            "evaluation_ref",
-            "evaluation_revision",
-            "saved_workflow_state_runtime_result",
-        }
-    }
-    report = close_report(**report_arguments)
-    if report.get("status") != "complete":
-        return {
-            **report,
-            "report_closure_inputs": {
-                key: args[key]
-                for key in (
-                    "required_steps",
-                    "step_outcomes",
-                    "example_coverage",
-                    "required_criterion_evaluation_refs",
-                    "all_occurrence_requirements",
-                    "accessible_output_closure",
-                )
-                if key in args
-            },
-        }
-    return {
-        "status": "pending-persistence",
-        "closure_status": "complete",
-        "workflow_ref": saved["workflow_ref"],
-        "evaluation_ref": saved["evaluation_ref"],
-        "evaluation_revision": saved["evaluation_revision"],
-        "provider_revision": saved["provider_revision"],
-        "canonical_plan_fingerprint": evaluation["canonical_plan_fingerprint"],
-        "results_fingerprint": result_summary["fingerprint"],
-        "criterion_evaluation_refs": expected_refs,
-        "report_closure_inputs": {
-            key: args[key]
-            for key in (
-                "required_steps",
-                "step_outcomes",
-                "example_coverage",
-                "required_criterion_evaluation_refs",
-                "all_occurrence_requirements",
-                "accessible_output_closure",
-            )
-            if key in args
-        },
-    }
-
-
-def _read_current_workflow_evaluation(
-    args: dict[str, Any], metadata: dict[str, Any]
-) -> dict[str, Any] | None:
-    workflow_ref = args.get("workflow_ref")
-    evaluation_ref = args.get("evaluation_ref")
-    evaluation_revision = args.get("evaluation_revision")
-    project_context = args.get("project_context")
-    project_context_ref = args.get("project_context_ref")
-    references = metadata.get("reference_refs")
-    if (
-        not isinstance(workflow_ref, str)
-        or not workflow_ref.strip()
-        or not isinstance(evaluation_ref, str)
-        or not evaluation_ref.strip()
-        or not isinstance(evaluation_revision, str)
-        or not evaluation_revision.strip()
-        or not isinstance(project_context, str)
-        or not project_context.strip()
-        or not isinstance(project_context_ref, str)
-        or not isinstance(references, list)
-        or project_context_ref not in references
-    ):
-        return None
-
-    workflow_runtime = (
-        SCRIPT_PATH.parents[3]
-        / "skills"
-        / "qa-workflow"
-        / "scripts"
-        / "workflow_runtime.py"
-    )
-    if not workflow_runtime.is_file():
-        return None
-    request = {
-        "metadata": {
-            "envelope_version": "1",
-            "skill": "qa-workflow",
-            "runtime_contract_version": "runtime-v2",
-            "generator_contract_version": "workflow-runtime-v1",
-            "runtime_unit_key": "artifact:workflow_runtime:all",
-            "model_key": None,
-            "model_type": None,
-            "technique_slug": None,
-            "selection_source": None,
-            "selection_key": None,
-            "scope_key": "all",
-            "input_mode": "artifact",
-            "upstream_entities": [],
-            "upstream_runtime_units": [],
-            "static_data_versions": {},
-            "authority_refs": [],
-            "reference_refs": [project_context_ref],
-        },
-        "input": {
-            "operation": "read-wcag-evaluation-state",
-            "arguments": {
-                "workflow_ref": workflow_ref,
-                "project_context": project_context,
-                "project_context_ref": project_context_ref,
-                "evaluation_ref": evaluation_ref,
-                "evaluation_revision": evaluation_revision,
-            },
-        },
-    }
-    try:
-        completed = subprocess.run(
-            [sys.executable, str(workflow_runtime)],
-            input=json.dumps(request, ensure_ascii=False),
-            text=True,
-            encoding="utf-8",
-            capture_output=True,
-            check=False,
-            timeout=60,
-        )
-        if completed.returncode not in {0, 1}:
+    directory = Path(directory_value).expanduser()
+    if not directory.is_absolute():
+        directory = Path.cwd() / directory
+    directory = Path(os.path.abspath(directory))
+    current = directory
+    while True:
+        if current.is_symlink():
             return None
-        envelope = json.loads(completed.stdout)
-    except (
-        OSError,
-        subprocess.SubprocessError,
-        UnicodeDecodeError,
-        json.JSONDecodeError,
-        TypeError,
-        ValueError,
-    ):
+        if current.parent == current:
+            break
+        current = current.parent
+    names = {
+        "evaluation": "evaluation.json",
+        "plan": "canonical-plan.json",
+        "results": "results.json",
+        "runtime": "runtime-result.json",
+        "closure": "report-closure.json",
+    }
+    documents = {}
+    try:
+        for key, name in names.items():
+            path = directory / name
+            if path.is_symlink() or not path.is_file():
+                return None
+            document = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(document, dict):
+                return None
+            documents[key] = document
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
         return None
-    payload = envelope.get("payload") if isinstance(envelope, dict) else None
-    result = payload.get("result") if isinstance(payload, dict) else None
-    evaluation = result.get("evaluation") if isinstance(result, dict) else None
-    if (
-        not isinstance(envelope, dict)
-        or envelope.get("skill") != "qa-workflow"
-        or envelope.get("runtime_unit_key") != "artifact:workflow_runtime:all"
-        or envelope.get("runtime_status") != "ok"
-        or envelope.get("result_status") != "ready"
-        or not isinstance(payload, dict)
-        or payload.get("operation") != "read-wcag-evaluation-state"
-        or not isinstance(result, dict)
-        or result.get("status") != "current"
-        or result.get("workflow_ref") != workflow_ref
-        or result.get("evaluation_ref") != evaluation_ref
-        or result.get("evaluation_revision") != evaluation_revision
-        or not isinstance(result.get("provider_revision"), str)
-        or not isinstance(evaluation, dict)
-        or evaluation.get("evaluation_ref") != evaluation_ref
-        or evaluation.get("evaluation_revision") != evaluation_revision
-    ):
-        return None
-    return result
+    return documents
 
 
 def _evaluation_statement_with_saved_report(
     args: dict[str, Any], metadata: dict[str, Any]
 ) -> dict[str, Any]:
-    owner_lookup_fields = {
-        "workflow_ref",
-        "project_context",
-        "project_context_ref",
+    ignored = {
+        "evaluation_directory",
         "evaluation_ref",
         "evaluation_revision",
-        "saved_workflow_state_runtime_result",
+        "report_closure",
     }
-    statement_args = {
-        key: value for key, value in args.items() if key not in owner_lookup_fields
-    }
-    statement = evaluation_statement(**statement_args)
-    if statement.get("status") != "generated":
-        return statement
-    saved = _read_current_workflow_evaluation(args, metadata)
-    closure = args.get("report_closure")
-    formal = args.get("formal_conformance_results")
-    if saved is None or not isinstance(closure, dict) or not isinstance(formal, dict):
+    statement_args = {key: value for key, value in args.items() if key not in ignored}
+    saved = _read_saved_formal_evaluation(args)
+    supplied_formal = args.get("formal_conformance_results")
+    if saved is None:
         return {"status": "blocked", "reason": "current_saved_wcag_report_required"}
-    evaluation = saved["evaluation"]
-    criterion_refs = evaluation.get("criterion_evaluation_refs")
-    runtime_ref = evaluation.get("report_runtime_execution_ref")
-    runtime_execution = next(
-        (
-            row
-            for row in evaluation.get("report_runtime_executions", [])
-            if isinstance(row, dict) and row.get("runtime_execution_ref") == runtime_ref
-        ),
-        None,
+    evaluation, plan, results, runtime, closure_doc = (
+        saved["evaluation"],
+        saved["plan"],
+        saved["results"],
+        saved["runtime"],
+        saved["closure"],
     )
-    runtime_result = (
-        runtime_execution.get("runtime_result")
-        if isinstance(runtime_execution, dict)
-        else None
-    )
-    runtime_payload = (
-        runtime_result.get("payload") if isinstance(runtime_result, dict) else None
-    )
-    runtime_candidate = (
-        runtime_payload.get("result") if isinstance(runtime_payload, dict) else None
-    )
+    if not all(
+        isinstance(document, dict)
+        for document in (evaluation, plan, results, runtime, closure_doc)
+    ):
+        return {"status": "blocked", "reason": "current_saved_wcag_report_mismatch"}
+    closure = closure_doc.get("closure") if isinstance(closure_doc, dict) else None
+    result_rows = results.get("results")
+    closure_inputs = closure_doc.get("report_closure_inputs")
+    try:
+        criterion_refs = validate_materialized_plan(plan)
+        if not isinstance(result_rows, list) or not isinstance(closure_inputs, dict):
+            raise ValueError("saved_report_results_or_closure_inputs_invalid")
+        expected_closure = close_report(
+            **closure_inputs,
+            canonical_criterion_plan=plan,
+            sample_results=result_rows,
+        )
+        result_fields = (
+            "sample_result_ref",
+            "criterion_evaluation_ref",
+            "evaluation_ref",
+            "evaluation_revision",
+            "sample_ref",
+            "variation_ref",
+            "process_ref",
+            "requirement_ref",
+            "result",
+            "freshness_status",
+        )
+        result_summary_rows = [
+            {key: row.get(key) for key in result_fields}
+            for row in result_rows
+            if isinstance(row, dict)
+        ]
+        if len(result_summary_rows) != len(result_rows):
+            raise ValueError("saved_report_result_invalid")
+        result_summary_rows.sort(key=lambda row: row["criterion_evaluation_ref"])
+        results_fingerprint = _stable_fingerprint(result_summary_rows)
+        runtime_result_fingerprint = _stable_fingerprint(runtime)
+        canonical_plan_fingerprint = _stable_fingerprint(plan)
+        report_fingerprint = _stable_fingerprint(
+            {
+                "evaluation_ref": evaluation.get("evaluation_ref"),
+                "evaluation_revision": evaluation.get("evaluation_revision"),
+                "canonical_plan_fingerprint": canonical_plan_fingerprint,
+                "results_fingerprint": results_fingerprint,
+                "runtime_result_fingerprint": runtime_result_fingerprint,
+                "closure": expected_closure,
+            }
+        )
+    except (
+        CriterionPlanError,
+        EvaluationStructureError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        return {"status": "blocked", "reason": "current_saved_wcag_report_mismatch"}
+    expected_result_refs = [row["sample_result_ref"] for row in result_summary_rows]
+    expected_criterion_refs = [
+        row["criterion_evaluation_ref"] for row in result_summary_rows
+    ]
+    runtime_payload = runtime.get("payload") if isinstance(runtime, dict) else None
     if (
-        evaluation.get("report_status") != "complete"
-        or evaluation.get("report_fingerprint") is None
-        or not runtime_ref
-        or evaluation.get("current_report_runtime_execution_ref") != runtime_ref
-        or not isinstance(runtime_result, dict)
-        or runtime_result.get("runtime_status") != "ok"
-        or runtime_result.get("result_status") != "unresolved"
-        or not isinstance(runtime_candidate, dict)
-        or runtime_candidate.get("status") != "pending-persistence"
-        or runtime_candidate.get("closure_status") != "complete"
-        or runtime_execution.get("result_fingerprint")
-        != _stable_fingerprint(runtime_result)
+        not isinstance(evaluation, dict)
+        or evaluation.get("report_status") != "complete"
+        or evaluation.get("record_status") != "plan-finalized"
+        or not isinstance(closure, dict)
+        or closure.get("status") != "complete"
+        or expected_closure != closure
+        or evaluation.get("evaluation_ref") != args.get("evaluation_ref")
+        or evaluation.get("evaluation_revision") != args.get("evaluation_revision")
+        or plan.get("evaluation_ref") != evaluation.get("evaluation_ref")
+        or plan.get("evaluation_revision") != evaluation.get("evaluation_revision")
+        or plan.get("wcag_version") != evaluation.get("wcag_version")
+        or plan.get("level") != evaluation.get("level")
+        or evaluation.get("canonical_plan_fingerprint") != canonical_plan_fingerprint
+        or results.get("schema_version") != "1"
+        or results.get("results_fingerprint") != results_fingerprint
+        or closure_doc.get("schema_version") != "1"
+        or closure_doc.get("evaluation_ref") != evaluation.get("evaluation_ref")
+        or closure_doc.get("evaluation_revision")
+        != evaluation.get("evaluation_revision")
+        or closure_doc.get("canonical_plan_fingerprint") != canonical_plan_fingerprint
+        or closure_doc.get("results_fingerprint") != results_fingerprint
+        or closure_doc.get("runtime_result_fingerprint") != runtime_result_fingerprint
+        or closure_doc.get("report_fingerprint") != report_fingerprint
+        or evaluation.get("report_fingerprint") != report_fingerprint
+        or runtime.get("skill") != SKILL
+        or runtime.get("runtime_unit_key") != "artifact:wcag_runtime:all"
+        or runtime.get("runtime_status") != "ok"
+        or runtime.get("result_status") != "ready"
+        or not isinstance(runtime_payload, dict)
+        or runtime_payload.get("operation") != "close-report"
+        or runtime_payload.get("result") != expected_closure
+        or results.get("evaluation_ref") != evaluation.get("evaluation_ref")
+        or results.get("evaluation_revision") != evaluation.get("evaluation_revision")
         or evaluation.get("wcag_version") != args.get("version")
         or evaluation.get("level") != args.get("level")
-        or closure.get("status") != "complete"
-        or closure.get("evaluation_ref") != saved.get("evaluation_ref")
-        or closure.get("evaluation_revision") != saved.get("evaluation_revision")
+        or closure.get("evaluation_ref") != evaluation.get("evaluation_ref")
+        or closure.get("evaluation_revision") != evaluation.get("evaluation_revision")
         or closure.get("wcag_version") != evaluation.get("wcag_version")
         or closure.get("level") != evaluation.get("level")
         or closure.get("criterion_evaluation_refs") != criterion_refs
-        or formal.get("evaluation_ref") != saved.get("evaluation_ref")
-        or formal.get("evaluation_revision") != saved.get("evaluation_revision")
-        or formal.get("target_version") != evaluation.get("wcag_version")
-        or formal.get("target_level") != evaluation.get("level")
-        or formal.get("criterion_evaluation_refs") != criterion_refs
-        or len(evaluation.get("report_result_refs", [])) != len(criterion_refs or [])
+        or evaluation.get("criterion_evaluation_refs") != criterion_refs
+        or evaluation.get("report_result_refs") != expected_result_refs
+        or evaluation.get("report_criterion_evaluation_refs") != expected_criterion_refs
     ):
         return {"status": "blocked", "reason": "current_saved_wcag_report_mismatch"}
-    return statement
+    formal = expected_closure.get("formal_conformance_results")
+    if not isinstance(formal, dict) or formal.get("status") != "ready":
+        return {
+            "status": "blocked",
+            "reason": "saved_formal_conformance_results_unavailable",
+        }
+    if supplied_formal is not None and supplied_formal != formal:
+        return {
+            "status": "blocked",
+            "reason": "saved_formal_conformance_results_mismatch",
+        }
+
+    evaluation_inputs = evaluation.get("evaluation_inputs")
+    source_artifacts = evaluation.get("source_artifacts")
+    scope_ref = evaluation.get("product_scope_ref")
+    product_scope = (
+        evaluation_inputs.get("product_scope")
+        if isinstance(evaluation_inputs, dict)
+        else None
+    )
+    conformance_inputs = closure_inputs.get("formal_conformance_inputs")
+    if (
+        evaluation.get("schema_version") != "2"
+        or not isinstance(evaluation_inputs, dict)
+        or evaluation.get("initialization_fingerprint")
+        != _stable_fingerprint(evaluation_inputs)
+        or evaluation_inputs.get("artifact_ref") != evaluation.get("evaluation_ref")
+        or evaluation_inputs.get("artifact_revision")
+        != evaluation.get("evaluation_revision")
+        or evaluation_inputs.get("wcag_version") != evaluation.get("wcag_version")
+        or evaluation_inputs.get("level") != evaluation.get("level")
+        or evaluation_inputs.get("product_enclosure")
+        != evaluation.get("product_enclosure_ref")
+        or not isinstance(product_scope, str)
+        or not product_scope.strip()
+        or not isinstance(scope_ref, str)
+        or not scope_ref.strip()
+        or not isinstance(source_artifacts, list)
+        or not isinstance(conformance_inputs, dict)
+        or evaluation.get("selected_samples")
+        != plan.get("plan_basis", {}).get("samples")
+        or evaluation.get("presentation_variations")
+        != plan.get("plan_basis", {}).get("variations")
+        or evaluation.get("process_memberships")
+        != plan.get("plan_basis", {}).get("process_memberships")
+    ):
+        return {"status": "blocked", "reason": "saved_wcag_statement_scope_unavailable"}
+
+    source_rows = [
+        row
+        for row in source_artifacts
+        if isinstance(row, dict)
+        and isinstance(row.get("artifact_ref"), str)
+        and isinstance(row.get("artifact_revision"), str)
+        and isinstance(row.get("purpose"), str)
+    ]
+    baseline = conformance_inputs.get("accessibility_support_baseline")
+    baseline_ref = baseline.get("baseline_ref") if isinstance(baseline, dict) else None
+    baseline_source_revision = conformance_inputs.get("baseline_source_revision")
+    technologies = evaluation_inputs.get("technologies_relied_upon")
+    owner_commitment_ref = statement_args.get("owner_commitment_ref")
+    scope_rows = evaluation.get("scope_coverage")
+    supplied_variations = conformance_inputs.get("variations")
+    expected_variations = evaluation.get("presentation_variations")
+    actual_variation_ids = (
+        {
+            (row["sample_ref"], row["variation_ref"], row["identity_fingerprint"])
+            for row in supplied_variations
+        }
+        if isinstance(supplied_variations, list)
+        and all(
+            isinstance(row, dict)
+            and all(
+                isinstance(row.get(field), str) and row[field].strip()
+                for field in ("sample_ref", "variation_ref", "identity_fingerprint")
+            )
+            for row in supplied_variations
+        )
+        else set()
+    )
+    expected_variation_ids = (
+        {
+            (row["sample_ref"], row["variation_ref"], row["identity_fingerprint"])
+            for row in expected_variations
+        }
+        if isinstance(expected_variations, list)
+        and all(
+            isinstance(row, dict)
+            and all(
+                isinstance(row.get(field), str) and row[field].strip()
+                for field in ("sample_ref", "variation_ref", "identity_fingerprint")
+            )
+            for row in expected_variations
+        )
+        else set()
+    )
+    actual_processes = conformance_inputs.get("complete_processes")
+    actual_process_memberships: dict[str, str] = {}
+    actual_process_sample_count = 0
+    process_inventory_valid = isinstance(actual_processes, list)
+    if process_inventory_valid:
+        for process in actual_processes:
+            if (
+                not isinstance(process, dict)
+                or not isinstance(process.get("process_ref"), str)
+                or not isinstance(process.get("sample_refs"), list)
+            ):
+                process_inventory_valid = False
+                break
+            for sample_ref in process["sample_refs"]:
+                actual_process_sample_count += 1
+                actual_process_memberships[sample_ref] = process["process_ref"]
+        process_inventory_valid = process_inventory_valid and (
+            len(actual_process_memberships) == actual_process_sample_count
+        )
+    source_identity_is_current = (
+        len(source_rows) == len(source_artifacts)
+        and any(
+            row["artifact_ref"] == evaluation.get("evaluation_ref")
+            and row["artifact_revision"] == evaluation.get("evaluation_revision")
+            and row["purpose"] == "evaluation"
+            for row in source_rows
+        )
+        and any(
+            row["artifact_ref"] == scope_ref and row["purpose"] == "scope"
+            for row in source_rows
+        )
+        and any(row["purpose"] == "sample-selection" for row in source_rows)
+        and any(
+            row["artifact_ref"] == baseline_ref
+            and row["artifact_revision"] == baseline_source_revision
+            and row["purpose"] == "accessibility-support-baseline"
+            for row in source_rows
+        )
+        and isinstance(owner_commitment_ref, str)
+        and any(
+            row["artifact_ref"] == owner_commitment_ref
+            and row["purpose"] == "owner-commitment"
+            for row in source_rows
+        )
+    )
+    baseline_refs = evaluation_inputs.get("accessibility_support_baseline")
+    baseline_declared = isinstance(baseline_refs, list) and any(
+        ref == baseline_ref
+        or isinstance(ref, dict)
+        and ref.get("baseline_ref", ref.get("artifact_ref", ref.get("ref")))
+        == baseline_ref
+        for ref in baseline_refs
+    )
+    expected_technologies_valid = (
+        isinstance(technologies, list)
+        and bool(technologies)
+        and all(isinstance(value, str) and value.strip() for value in technologies)
+        and len(technologies) == len(set(technologies))
+    )
+    scope_coverage_valid = (
+        isinstance(scope_rows, list)
+        and len(scope_rows) == len(SCOPE_ROWS)
+        and {row.get("scope_key") for row in scope_rows if isinstance(row, dict)}
+        == set(SCOPE_ROWS)
+        and all(
+            isinstance(row, dict)
+            and row.get("decision") in {"in-scope", "out-of-product"}
+            and isinstance(row.get("evidence_refs"), list)
+            and row["evidence_refs"]
+            and all(
+                isinstance(ref, str) and ref.strip() for ref in row["evidence_refs"]
+            )
+            for row in scope_rows
+        )
+    )
+    if (
+        not source_identity_is_current
+        or not baseline_declared
+        or not expected_technologies_valid
+        or not scope_coverage_valid
+        or actual_variation_ids != expected_variation_ids
+        or not process_inventory_valid
+        or actual_process_memberships != evaluation.get("process_memberships")
+    ):
+        return {
+            "status": "blocked",
+            "reason": "saved_wcag_statement_evidence_unavailable",
+        }
+
+    if statement_args.get("version") != evaluation.get(
+        "wcag_version"
+    ) or statement_args.get("level") != evaluation.get("level"):
+        return {"status": "blocked", "reason": "saved_wcag_statement_target_mismatch"}
+    if statement_args.get("scope_ref") != scope_ref:
+        return {"status": "blocked", "reason": "saved_wcag_statement_scope_mismatch"}
+    if statement_args.get("baseline_ref") != baseline_ref:
+        return {"status": "blocked", "reason": "saved_wcag_statement_baseline_mismatch"}
+    supplied_technologies = statement_args.get("technologies")
+    if (
+        not isinstance(supplied_technologies, list)
+        or set(supplied_technologies) != set(technologies)
+        or len(supplied_technologies) != len(set(supplied_technologies))
+    ):
+        return {
+            "status": "blocked",
+            "reason": "saved_wcag_statement_technology_mismatch",
+        }
+
+    statement_args["report_closure"] = expected_closure
+    statement_args["formal_conformance_results"] = formal
+    statement_args["product_scope"] = product_scope
+    statement_args["scope_ref"] = scope_ref
+    statement_args["baseline_ref"] = baseline_ref
+    statement_args["technologies"] = technologies
+    statement_args["all_methodology_complete"] = True
+    statement_args["all_samples_conform"] = all(
+        row.get("result") == "satisfied"
+        for row in formal.get("sample_conformance_results", [])
+    )
+    return evaluation_statement(**statement_args)
 
 
 def handler(input_value: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
@@ -570,7 +612,7 @@ def handler(input_value: dict[str, Any], metadata: dict[str, Any]) -> dict[str, 
         )
     try:
         if operation == "close-report":
-            output = _close_report_with_saved_state(arguments, metadata)
+            output = _dispatch(operation, arguments)
         elif operation == "evaluation-statement":
             output = _evaluation_statement_with_saved_report(arguments, metadata)
         else:

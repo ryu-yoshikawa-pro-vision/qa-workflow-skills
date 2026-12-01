@@ -312,6 +312,7 @@ def _test_historical_contract_versions_match_their_input_key_sets() -> None:
 
     def v1_crafted_without_requested(source, envelope):
         del source["input"]["requested_scopes"]
+        source["input"].pop("started_requested_scopes", None)
         for key in (
             "scope_set_declared",
             "requested_scopes",
@@ -323,6 +324,7 @@ def _test_historical_contract_versions_match_their_input_key_sets() -> None:
         _refresh_identity(source, envelope, "workflow-runtime-v1")
 
     def v1_label_with_requested_input(source, envelope):
+        source["input"].pop("started_requested_scopes", None)
         for key in (
             "scope_set_declared",
             "requested_scopes",
@@ -676,6 +678,43 @@ def _test_historical_v2_excluded_claims_are_not_accepted() -> None:
 
 
 class TestDownstreamState(unittest.TestCase):
+    def test_v2_resume_uses_same_concrete_target_mapping_contract(self) -> None:
+        started = {
+            "skill": "test-condition-design",
+            "target": None,
+            "execution_range": None,
+            "requirement": "required",
+        }
+        final = {
+            **started,
+            "target": "artifact:condition-design:orders-r1",
+            "original_target": None,
+            "scope_change_action": "concretized",
+            "scope_change_ref": "request-change://resolve-artifact-ref",
+            "scope_change_reason": "仮targetを実際の正本refへ解決した。",
+            "impact_summary": "要求対象と実行範囲を維持した。",
+        }
+        input_value = {
+            "requested_scopes": [final],
+            "started_requested_scopes": [started],
+            "workflow_scopes": [],
+        }
+        payload = {
+            "scope_set_declared": True,
+            "requested_scopes": [final],
+            "missing_requested_scopes": [],
+        }
+        self.assertTrue(
+            downstream_state._v2_scope_declaration_complete(payload, input_value)
+        )
+
+        invalid = json.loads(json.dumps(input_value))
+        invalid["requested_scopes"][0]["original_target"] = "artifact:other:r1"
+        invalid_payload = {**payload, "requested_scopes": invalid["requested_scopes"]}
+        self.assertFalse(
+            downstream_state._v2_scope_declaration_complete(invalid_payload, invalid)
+        )
+
     def test_unbound_first_run_returns_empty_canonical_state(self) -> None:
         _test_unbound_first_run_returns_empty_canonical_state()
 

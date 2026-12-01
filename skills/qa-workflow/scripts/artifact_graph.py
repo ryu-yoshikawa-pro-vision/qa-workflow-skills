@@ -1,8 +1,11 @@
-"""Deterministic QA workflow identity and project-local coordination helpers.
+"""Deterministic QA workflow identity and project-local artifact helpers.
 
 This module is intentionally skill-local and uses only the Python standard
-library. Conditional updates are delegated to a storage provider that can
-perform them atomically; this module never simulates CAS with read-then-write.
+library. Ordinary state and evaluation artifacts use local JSON files. This
+module does not provide a generic claim, reservation, or concurrent-update
+service. Live WCAG browser handoff requires a separate owner-backed atomic
+start/release control; an unsupported control leaves that browser operation
+blocked rather than simulating atomicity with read-then-write.
 """
 
 from __future__ import annotations
@@ -12,11 +15,9 @@ import importlib
 import json
 import os
 import re
-import sqlite3
 import sys
 import tempfile
 import uuid
-from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -103,7 +104,7 @@ def materialize_wcag_observation_handoff(
     retry_of_handoff_ref: str | None = None,
     existing_handoffs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Create the fixed qa-workflow handoff row; persistence remains provider-owned."""
+    """Create the fixed qa-workflow handoff row for the caller's workflow state."""
     if not _HANDOFF_REF.fullmatch(handoff_ref):
         raise ValueError("wcag_handoff_ref_invalid")
     origin_fields = {"skill", "artifact_ref", "artifact_revision", "resume_operation"}
@@ -186,8 +187,6 @@ def materialize_wcag_observation_handoff(
         "operation_ref": operation_ref,
         "expected_observations": expected,
         "returned_results": [],
-        "operation_claim_ref": None,
-        "operation_claim_revision": None,
         "resource_reservations": [],
         "status": "pending",
         "blocked_reason": None,
@@ -384,7 +383,7 @@ def wcag_handoff_closure(
 def wcag_handoff_resume_decision(
     handoff: dict[str, Any], closure: dict[str, Any], *, current_origin_revision: str
 ) -> dict[str, Any]:
-    """Recheck resume only after the caller has persisted closed by native CAS and reread."""
+    """Recheck resume after the owner has closed and reread the handoff state."""
     origin = handoff.get("origin", {})
     same_origin = current_origin_revision == origin.get("artifact_revision")
     may_resume = (
@@ -514,36 +513,6 @@ def canonical_state_path(workflow_root: str | Path, workflow_ref: str) -> Path:
     return Path(workflow_root) / f"{value}.json"
 
 
-def scan_fixed_root(
-    root: str | Path, *, max_entries: int | None = None
-) -> dict[str, Any]:
-    """List a fixed local root deterministically; any I/O/truncation is incomplete."""
-    path = Path(root)
-    try:
-        entries = sorted(
-            (
-                item
-                for item in path.iterdir()
-                if item.is_file() and not item.is_symlink()
-            ),
-            key=lambda p: p.name,
-        )
-    except OSError as exc:
-        return {
-            "entries": [],
-            "complete": False,
-            "unresolved": [f"listing_failed:{type(exc).__name__}"],
-        }
-    truncated = max_entries is not None and len(entries) > max_entries
-    if truncated:
-        entries = entries[:max_entries]
-    return {
-        "entries": [str(item) for item in entries],
-        "complete": not truncated,
-        "unresolved": ["listing_truncated"] if truncated else [],
-    }
-
-
 def create_if_absent(path: str | Path, content: bytes) -> dict[str, Any]:
     """Publish a complete local file with an atomic same-filesystem hard-link create."""
     target = Path(path)
@@ -588,7 +557,13 @@ def create_if_absent(path: str | Path, content: bytes) -> dict[str, Any]:
 def create_workflow_state(
     workflow_root: str | Path, workflow_ref: str, state: dict[str, Any]
 ) -> dict[str, Any]:
+    if not isinstance(state, dict):
+        return {"status": "blocked", "reason": "workflow_state_invalid"}
     path = canonical_state_path(workflow_root, workflow_ref)
+    try:
+        _reject_local_symlink_components(path, "workflow_state")
+    except _LocalBaselineError:
+        return {"status": "blocked", "reason": "workflow_state_symlink_unsupported"}
     document = {
         "workflow_ref": workflow_ref.lower(),
         "schema_version": "1",
@@ -597,66 +572,94 @@ def create_workflow_state(
     raw = _json_bytes(document)
     result = create_if_absent(path, raw)
     if result["status"] == "created":
-        result["state_revision"] = "sha256:" + hashlib.sha256(raw).hexdigest()
-        result["revision_kind"] = "local_exact_content_token_not_a_cas_condition"
+        current = read_workflow_state(workflow_root, workflow_ref)
+        if current.get("status") != "current" or current.get("state") != state:
+            return {
+                "status": "blocked",
+                "reason": "workflow_state_create_verification_failed",
+            }
+        result.update({"state": current["state"]})
     return result
+
+
+def write_workflow_state(
+    workflow_root: str | Path, workflow_ref: str, state: dict[str, Any]
+) -> dict[str, Any]:
+    """Write the current workflow envelope as an ordinary JSON artifact."""
+    if not isinstance(state, dict):
+        return {"status": "blocked", "reason": "workflow_state_invalid"}
+    try:
+        path = canonical_state_path(workflow_root, workflow_ref)
+        _reject_local_symlink_components(path, "workflow_state")
+        if path.is_symlink():
+            return {"status": "blocked", "reason": "workflow_state_symlink_unsupported"}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = _json_bytes(
+            {
+                "workflow_ref": workflow_ref.lower(),
+                "schema_version": "1",
+                "state": state,
+            }
+        )
+        temporary: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=path.parent, prefix=f".{path.name}.", delete=False
+            ) as stream:
+                temporary = stream.name
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            temporary = None
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+        reread = read_workflow_state(workflow_root, workflow_ref)
+        if reread.get("status") != "current" or reread.get("state") != state:
+            return {
+                "status": "blocked",
+                "reason": "workflow_state_write_verification_failed",
+            }
+        return {
+            "status": "written",
+            "path": str(path),
+            "state": reread["state"],
+        }
+    except (OSError, TypeError, ValueError, _LocalBaselineError):
+        return {"status": "blocked", "reason": "workflow_state_write_failed"}
 
 
 def read_workflow_state(
     workflow_root: str | Path,
     workflow_ref: str,
-    *,
-    expected_revision: str | None = None,
 ) -> dict[str, Any]:
     path = canonical_state_path(workflow_root, workflow_ref)
     try:
+        _reject_local_symlink_components(path, "workflow_state")
+        if path.is_symlink():
+            return {"status": "blocked", "reason": "workflow_state_symlink_unsupported"}
+        if not path.exists():
+            return {"status": "blocked", "reason": "workflow_state_not_found"}
         raw = path.read_bytes()
         document = json.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, _LocalBaselineError):
         return {"status": "blocked", "reason": "workflow_state_unreadable"}
-    revision = "sha256:" + hashlib.sha256(raw).hexdigest()
-    if expected_revision and expected_revision != revision:
-        return {
-            "status": "blocked",
-            "reason": "historical_state_revision_unavailable",
-            "current_revision": revision,
-        }
+    if (
+        not isinstance(document, dict)
+        or document.get("schema_version") != "1"
+        or not isinstance(document.get("state"), dict)
+    ):
+        return {"status": "blocked", "reason": "workflow_state_unreadable"}
     if document.get("workflow_ref") != workflow_ref.lower():
         return {"status": "blocked", "reason": "workflow_state_identity_mismatch"}
     return {
         "status": "current",
         "state": document.get("state"),
-        "state_revision": revision,
-        "historical_revision_available": False,
     }
-
-
-def state_update_decision(
-    expected_revision: str | None,
-    current_revision: str | None,
-    native_atomic_conditional_write: bool,
-) -> dict[str, Any]:
-    if not expected_revision or not current_revision:
-        return {"status": "blocked", "reason": "revision_unavailable"}
-    if expected_revision != current_revision:
-        return {"status": "conflict", "reason": "state_revision_changed"}
-    if not native_atomic_conditional_write:
-        return {"status": "blocked", "reason": "atomic_conditional_write_unavailable"}
-    return {
-        "status": "conditional_write_required",
-        "expected_revision": expected_revision,
-    }
-
-
-def verify_historical_revision(
-    revision_token: str | None, provider_can_refetch: bool
-) -> dict[str, Any]:
-    if not revision_token or not provider_can_refetch:
-        return {
-            "status": "blocked",
-            "reason": "historical_artifact_revision_unavailable",
-        }
-    return {"status": "available", "revision": revision_token}
 
 
 class _LocalBaselineError(RuntimeError):
@@ -712,79 +715,6 @@ def _ensure_local_directory(path: Path, *, reason: str) -> None:
         raise _LocalBaselineError(reason + "_unavailable")
 
 
-@contextmanager
-def _workflow_baseline_process_lock(path: Path):
-    import stat
-
-    _reject_local_symlink_components(path, "workflow_state_lock")
-    flags = os.O_CREAT | os.O_RDWR
-    if hasattr(os, "O_BINARY"):
-        flags |= os.O_BINARY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        descriptor = os.open(path, flags, 0o600)
-    except OSError as exc:
-        raise _LocalBaselineError("workflow_state_lock_unavailable") from exc
-    locked = False
-    try:
-        descriptor_stat = os.fstat(descriptor)
-        path_stat = path.lstat()
-        if (
-            not stat.S_ISREG(descriptor_stat.st_mode)
-            or path_stat.st_dev != descriptor_stat.st_dev
-            or path_stat.st_ino != descriptor_stat.st_ino
-        ):
-            raise _LocalBaselineError("workflow_state_lock_symlink")
-        stream = os.fdopen(descriptor, "r+b")
-        descriptor = -1
-    except OSError as exc:
-        os.close(descriptor)
-        raise _LocalBaselineError("workflow_state_lock_unavailable") from exc
-    except _LocalBaselineError:
-        os.close(descriptor)
-        raise
-    try:
-        _reject_local_symlink_components(path, "workflow_state_lock")
-        if os.name == "nt":
-            import msvcrt
-
-            stream.seek(0, os.SEEK_END)
-            if stream.tell() == 0:
-                stream.write(b"\0")
-                stream.flush()
-            stream.seek(0)
-            try:
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError as exc:
-                raise _LocalBaselineError("workflow_state_lock_busy") from exc
-            locked = True
-        else:
-            import fcntl
-
-            try:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                raise _LocalBaselineError("workflow_state_lock_busy") from exc
-            locked = True
-        yield
-    finally:
-        if locked:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-
-                    stream.seek(0)
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-        stream.close()
-
-
 def _baseline_document_bytes(document: dict[str, Any]) -> bytes:
     try:
         return _json_bytes(document)
@@ -815,17 +745,12 @@ def _read_local_workflow_document(
 def commit_qa_workflow_baseline_local(
     workflow_root: str | Path,
     workflow_ref: str,
-    expected_state_revision: str,
     desired_state: dict[str, Any],
     artifact_markdown: str,
 ) -> dict[str, Any]:
     """Commit a verified qa-workflow artifact as this workflow's local baseline."""
     try:
         ref = _local_baseline_identity(workflow_ref)
-        if not isinstance(expected_state_revision, str) or not re.fullmatch(
-            r"sha256:[0-9a-f]{64}", expected_state_revision
-        ):
-            raise _LocalBaselineError("workflow_state_revision_unavailable")
         if not isinstance(desired_state, dict) or not isinstance(
             artifact_markdown, str
         ):
@@ -835,6 +760,8 @@ def commit_qa_workflow_baseline_local(
             raise _LocalBaselineError("workflow_artifact_limit_exceeded")
 
         root = _local_baseline_root(workflow_root, create=True)
+        state_path = canonical_state_path(root, ref)
+        _read_local_workflow_document(state_path, ref)
         artifact_digest = hashlib.sha256(artifact_bytes).hexdigest()
         artifact_ref = f"qa-workflow-local:{ref}"
         artifact_revision = f"sha256:{artifact_digest}"
@@ -871,69 +798,52 @@ def commit_qa_workflow_baseline_local(
         ):
             raise _LocalBaselineError("workflow_artifact_immutable_conflict")
 
-        state_path = canonical_state_path(root, ref)
-        lock_path = root / f".{ref}.workflow-state.lock"
-        with _workflow_baseline_process_lock(lock_path):
-            current_raw, current_document = _read_local_workflow_document(
-                state_path, ref
-            )
-            current_revision = "sha256:" + hashlib.sha256(current_raw).hexdigest()
-            if current_raw == document_bytes:
-                return {
-                    "status": "committed_replay",
-                    "workflow_ref": ref,
-                    "state_revision": current_revision,
-                    "artifact_ref": artifact_ref,
-                    "artifact_revision": artifact_revision,
-                    "artifact_sha256": artifact_digest,
-                }
-            if current_revision != expected_state_revision:
-                return {
-                    "status": "conflict",
-                    "reason": "state_revision_changed",
-                    "current_revision": current_revision,
-                }
-
-            temporary: str | None = None
-            try:
-                with tempfile.NamedTemporaryFile(
-                    mode="wb", dir=root, prefix=f".{ref}.", suffix=".tmp", delete=False
-                ) as stream:
-                    temporary = stream.name
-                    stream.write(document_bytes)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, state_path)
-                temporary = None
-            except OSError as exc:
-                raise _LocalBaselineError("workflow_state_replace_failed") from exc
-            finally:
-                if temporary is not None:
-                    try:
-                        os.unlink(temporary)
-                    except OSError:
-                        pass
-
-            try:
-                reread_raw, reread_document = _read_local_workflow_document(
-                    state_path, ref
-                )
-            except _LocalBaselineError as exc:
-                raise _LocalBaselineError("workflow_state_readback_failed") from exc
-            if (
-                reread_raw != document_bytes
-                or reread_document["state"] != state_candidate
-            ):
-                raise _LocalBaselineError("workflow_state_readback_failed")
-            new_revision = "sha256:" + hashlib.sha256(reread_raw).hexdigest()
+        current_raw, current_document = _read_local_workflow_document(state_path, ref)
+        if (
+            current_raw == document_bytes
+            and current_document["state"] == state_candidate
+        ):
             return {
-                "status": "committed",
+                "status": "committed_replay",
                 "workflow_ref": ref,
-                "state_revision": new_revision,
                 "artifact_ref": artifact_ref,
                 "artifact_revision": artifact_revision,
                 "artifact_sha256": artifact_digest,
             }
+
+        temporary: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=root, prefix=f".{ref}.", suffix=".tmp", delete=False
+            ) as stream:
+                temporary = stream.name
+                stream.write(document_bytes)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, state_path)
+            temporary = None
+        except OSError as exc:
+            raise _LocalBaselineError("workflow_state_replace_failed") from exc
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+
+        try:
+            reread_raw, reread_document = _read_local_workflow_document(state_path, ref)
+        except _LocalBaselineError as exc:
+            raise _LocalBaselineError("workflow_state_readback_failed") from exc
+        if reread_raw != document_bytes or reread_document["state"] != state_candidate:
+            raise _LocalBaselineError("workflow_state_readback_failed")
+        return {
+            "status": "committed",
+            "workflow_ref": ref,
+            "artifact_ref": artifact_ref,
+            "artifact_revision": artifact_revision,
+            "artifact_sha256": artifact_digest,
+        }
     except _LocalBaselineError as exc:
         return {"status": "blocked", "reason": exc.reason}
     except (OSError, ValueError):
@@ -986,590 +896,10 @@ def read_qa_workflow_artifact_revision_local(
         return {"status": "blocked", "reason": "historical_artifact_read_failed"}
 
 
-_SQLITE_WORKFLOW_DB = "workflow-state.sqlite3"
-_SQLITE_BUSY_TIMEOUT_MS = 5000
 _SHA256_REF = re.compile(r"^sha256:[0-9a-f]{64}$")
 _CONTENT_IDENTITY = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_STORED_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$")
 _HMAC_DOCUMENT_IDENTITY = re.compile(r"^hmac-sha256:[0-9a-f]{64}$")
-
-
-def workflow_state_root_from_project_context(project_context: str) -> Path:
-    """Resolve only the existing qa.workflow_state_root Project Context key."""
-    if not isinstance(project_context, str) or not project_context.strip():
-        raise ValueError("workflow_state_root_unavailable")
-    parsed = parse_project_context(project_context)
-    required = validate_required_context_fields(parsed, ["qa.workflow_state_root"])
-    if required["status"] != "resolved":
-        raise ValueError("workflow_state_root_unavailable")
-    value = parsed["fields"]["qa.workflow_state_root"]["value"]
-    root = Path(value).expanduser()
-    if not root.is_absolute():
-        raise ValueError("workflow_state_root_must_be_absolute")
-    return root
-
-
-def workflow_state_context_from_project_context(
-    project_context: str, project_context_ref: str, reference_refs: list[str]
-) -> dict[str, Any]:
-    """Resolve the Project Context stable key and bind it to its current source ref."""
-    if not _safe_stored_ref(project_context_ref) or not isinstance(
-        reference_refs, list
-    ):
-        raise ValueError("workflow_project_context_source_invalid")
-    if project_context_ref not in reference_refs:
-        raise ValueError("workflow_project_context_source_ref_missing")
-    root = workflow_state_root_from_project_context(project_context)
-    parsed = parse_project_context(project_context)
-    field_identity = parsed["fields"]["qa.workflow_state_root"]["content_identity"]
-    fingerprint = "sha256:" + content_identity(
-        {
-            "project_context_ref": project_context_ref,
-            "stable_key": "qa.workflow_state_root",
-            "content_identity": field_identity,
-        }
-    )
-    database_path = _local_sqlite_path(root)
-    return {
-        "workflow_state_root": str(root.resolve(strict=False)),
-        "workflow_state_root_content_identity": field_identity,
-        "project_context_ref": project_context_ref,
-        "project_context_revision": field_identity,
-        "project_context_fingerprint": fingerprint,
-        "database_path": str(database_path),
-    }
-
-
-def _local_sqlite_path(workflow_root: str | Path) -> Path:
-    root = Path(workflow_root).expanduser()
-    if not root.is_absolute():
-        raise ValueError("workflow_state_root_must_be_absolute")
-    root = root.resolve(strict=False)
-    raw = str(root)
-    if raw.startswith(("\\\\", "//")):
-        raise ValueError("workflow_state_network_filesystem_unsupported")
-    if os.name == "nt":
-        try:
-            import ctypes
-
-            drive_type = ctypes.windll.kernel32.GetDriveTypeW(root.anchor)
-        except (AttributeError, OSError):
-            raise ValueError("workflow_state_filesystem_type_unavailable") from None
-        # DRIVE_FIXED only. Removable and remote drives are outside the provider contract.
-        if drive_type != 3:
-            raise ValueError("workflow_state_nonlocal_filesystem_unsupported")
-    else:
-        mount_table = Path("/proc/self/mounts")
-        if mount_table.is_file():
-            candidates: list[tuple[int, Path, str]] = []
-            for line in mount_table.read_text(
-                encoding="utf-8", errors="replace"
-            ).splitlines():
-                fields = line.split()
-                if len(fields) < 3:
-                    continue
-                mount = Path(fields[1].replace("\\040", " ").replace("\\011", "\t"))
-                try:
-                    root.relative_to(mount)
-                except ValueError:
-                    continue
-                candidates.append((len(str(mount)), mount, fields[2].lower()))
-            if candidates:
-                filesystem = max(candidates, key=lambda row: row[0])[2]
-                local_filesystems = {
-                    "ext2",
-                    "ext3",
-                    "ext4",
-                    "xfs",
-                    "btrfs",
-                    "zfs",
-                    "tmpfs",
-                    "overlay",
-                    "f2fs",
-                }
-                if filesystem not in local_filesystems:
-                    raise ValueError("workflow_state_network_filesystem_unsupported")
-            else:
-                raise ValueError("workflow_state_filesystem_type_unavailable")
-        else:
-            raise ValueError("workflow_state_filesystem_type_unavailable")
-    path = root / _SQLITE_WORKFLOW_DB
-    if path.is_symlink():
-        raise ValueError("workflow_state_database_symlink_unsupported")
-    if any(
-        _is_git_worktree_metadata(parent / ".git") for parent in (root, *root.parents)
-    ):
-        raise ValueError("workflow_state_database_must_be_outside_git_worktree")
-    return path
-
-
-def _is_git_worktree_metadata(marker: Path) -> bool:
-    """Ignore empty sandbox sentinel directories; reject actual Git metadata."""
-    try:
-        if marker.is_dir():
-            return (marker / "HEAD").is_file() and (
-                (marker / "config").is_file() or (marker / "commondir").is_file()
-            )
-        if marker.is_file():
-            value = marker.read_text(encoding="utf-8", errors="strict").strip()
-            if not value.startswith("gitdir:"):
-                return False
-            target = Path(value[len("gitdir:") :].strip())
-            if not target.is_absolute():
-                target = marker.parent / target
-            target = target.resolve(strict=True)
-            return (target / "HEAD").is_file() and (
-                (target / "config").is_file() or (target / "commondir").is_file()
-            )
-    except (OSError, UnicodeError):
-        return False
-    return False
-
-
-def _sqlite_connection(path: Path) -> sqlite3.Connection:
-    connection = sqlite3.connect(
-        str(path), timeout=_SQLITE_BUSY_TIMEOUT_MS / 1000, isolation_level=None
-    )
-    try:
-        connection.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
-        connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute("PRAGMA synchronous=FULL")
-        return connection
-    except sqlite3.Error:
-        connection.close()
-        raise
-
-
-def _initialize_sqlite_workflow_table(connection: sqlite3.Connection) -> None:
-    mode = connection.execute("PRAGMA journal_mode=DELETE").fetchone()
-    if not mode or str(mode[0]).lower() != "delete":
-        raise sqlite3.OperationalError("local journal mode unavailable")
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS workflow_state ("
-        "workflow_ref TEXT PRIMARY KEY, envelope_json TEXT NOT NULL, "
-        "provider_revision INTEGER NOT NULL CHECK(provider_revision > 0))"
-    )
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS workflow_state_history ("
-        "workflow_ref TEXT NOT NULL REFERENCES workflow_state(workflow_ref), "
-        "provider_revision INTEGER NOT NULL CHECK(provider_revision > 0), "
-        "envelope_json TEXT NOT NULL, "
-        "PRIMARY KEY(workflow_ref, provider_revision))"
-    )
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS workflow_state_history_origin ("
-        "workflow_ref TEXT PRIMARY KEY REFERENCES workflow_state(workflow_ref), "
-        "first_revision INTEGER NOT NULL CHECK(first_revision > 0))"
-    )
-
-
-def _sqlite_history_is_complete(
-    connection: sqlite3.Connection, workflow_ref: str, revision: int
-) -> bool:
-    """Only a complete chain from revision 1 can substantiate full history."""
-    rows = connection.execute(
-        "SELECT provider_revision,envelope_json FROM workflow_state_history "
-        "WHERE workflow_ref=? ORDER BY provider_revision",
-        (workflow_ref,),
-    ).fetchall()
-    for number, encoded in rows:
-        if not isinstance(number, int) or number < 1 or not isinstance(encoded, str):
-            raise ValueError("workflow_state_history_corrupt")
-        try:
-            envelope = json.loads(encoded)
-        except (ValueError, TypeError, RecursionError) as exc:
-            raise ValueError("workflow_state_history_corrupt") from exc
-        if (
-            not isinstance(envelope, dict)
-            or set(envelope) != {"workflow_ref", "schema_version", "state"}
-            or envelope.get("workflow_ref") != workflow_ref
-            or envelope.get("schema_version") != "1"
-            or not isinstance(envelope.get("state"), dict)
-        ):
-            raise ValueError("workflow_state_history_corrupt")
-    has_origin_table = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' "
-        "AND name='workflow_state_history_origin'"
-    ).fetchone()
-    origin = (
-        connection.execute(
-            "SELECT first_revision FROM workflow_state_history_origin "
-            "WHERE workflow_ref=?",
-            (workflow_ref,),
-        ).fetchone()
-        if has_origin_table
-        else None
-    )
-    first = origin[0] if origin else 1
-    if not isinstance(first, int) or first < 1 or first > revision:
-        raise ValueError("workflow_state_history_origin_invalid")
-    complete = len(rows) == revision - first + 1 and all(
-        number == index for index, (number, _) in enumerate(rows, first)
-    )
-    if origin and not complete:
-        raise ValueError("workflow_state_history_missing")
-    return complete and first == 1
-
-
-def _sqlite_assert_history_snapshot(
-    connection: sqlite3.Connection,
-    workflow_ref: str,
-    revision: int,
-    encoded: str,
-) -> None:
-    """Never overwrite a contradictory historical snapshot."""
-    row = connection.execute(
-        "SELECT envelope_json FROM workflow_state_history "
-        "WHERE workflow_ref=? AND provider_revision=?",
-        (workflow_ref, revision),
-    ).fetchone()
-    if row is None:
-        connection.execute(
-            "INSERT INTO workflow_state_history "
-            "(workflow_ref, provider_revision, envelope_json) VALUES (?,?,?)",
-            (workflow_ref, revision, encoded),
-        )
-    elif row[0] != encoded:
-        raise ValueError("workflow_state_history_conflict")
-
-
-def _provider_revision_token(revision: int) -> str:
-    return f"sqlite:{revision}"
-
-
-def _provider_revision_number(token: str | None) -> int | None:
-    if not isinstance(token, str) or len(token) > 26:
-        return None
-    match = re.fullmatch(r"sqlite:([1-9][0-9]*)", token)
-    number = int(match.group(1)) if match else None
-    return number if number is not None and number < 2**63 else None
-
-
-def _workflow_envelope(workflow_ref: str, state: dict[str, Any]) -> dict[str, Any]:
-    ref = workflow_ref.lower() if isinstance(workflow_ref, str) else ""
-    if not _UUID.fullmatch(ref) or not isinstance(state, dict):
-        raise ValueError("workflow_state_identity_invalid")
-    return {"workflow_ref": ref, "schema_version": "1", "state": state}
-
-
-def create_sqlite_workflow_state(
-    workflow_root: str | Path, workflow_ref: str, state: dict[str, Any]
-) -> dict[str, Any]:
-    """Create the unchanged workflow envelope with a native SQLite revision."""
-    try:
-        envelope = _workflow_envelope(workflow_ref, state)
-        path = _local_sqlite_path(workflow_root)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-        except FileExistsError:
-            descriptor = None
-        if descriptor is not None:
-            os.close(descriptor)
-        encoded = _json_bytes(envelope).decode("utf-8")
-        with closing(_sqlite_connection(path)) as connection:
-            _initialize_sqlite_workflow_table(connection)
-            connection.execute("BEGIN IMMEDIATE")
-            current = connection.execute(
-                "SELECT provider_revision FROM workflow_state WHERE workflow_ref=?",
-                (envelope["workflow_ref"],),
-            ).fetchone()
-            if current:
-                connection.execute("ROLLBACK")
-                return {"status": "conflict", "reason": "workflow_state_already_exists"}
-            connection.execute(
-                "INSERT INTO workflow_state(workflow_ref,envelope_json,provider_revision) VALUES(?,?,1)",
-                (envelope["workflow_ref"], encoded),
-            )
-            _sqlite_assert_history_snapshot(
-                connection, envelope["workflow_ref"], 1, encoded
-            )
-            connection.execute(
-                "INSERT INTO workflow_state_history_origin(workflow_ref,first_revision) "
-                "VALUES(?,1)",
-                (envelope["workflow_ref"],),
-            )
-            connection.execute("COMMIT")
-        result = read_sqlite_workflow_state(workflow_root, envelope["workflow_ref"])
-        if result.get("status") != "current" or result.get("state") != state:
-            return {
-                "status": "blocked",
-                "reason": "workflow_state_create_reread_failed",
-            }
-        return {**result, "status": "created"}
-    except (OSError, sqlite3.Error, TypeError, ValueError):
-        return {"status": "blocked", "reason": "workflow_state_provider_unavailable"}
-
-
-def read_sqlite_workflow_state(
-    workflow_root: str | Path,
-    workflow_ref: str,
-    *,
-    expected_revision: str | None = None,
-) -> dict[str, Any]:
-    """Read the current envelope from a fresh SQLite connection."""
-    ref = workflow_ref.lower() if isinstance(workflow_ref, str) else ""
-    if not _UUID.fullmatch(ref):
-        return {"status": "blocked", "reason": "workflow_state_identity_invalid"}
-    try:
-        path = _local_sqlite_path(workflow_root)
-        if not path.is_file():
-            return {"status": "blocked", "reason": "workflow_state_not_found"}
-        with closing(_sqlite_connection(path)) as connection:
-            connection.execute("BEGIN")
-            row = connection.execute(
-                "SELECT envelope_json,provider_revision FROM workflow_state "
-                "WHERE workflow_ref=?",
-                (ref,),
-            ).fetchone()
-            if row is None:
-                return {"status": "blocked", "reason": "workflow_state_not_found"}
-            encoded, number = row
-            envelope = json.loads(encoded)
-            if (
-                not isinstance(envelope, dict)
-                or set(envelope) != {"workflow_ref", "schema_version", "state"}
-                or envelope.get("workflow_ref") != ref
-                or envelope.get("schema_version") != "1"
-                or not isinstance(envelope.get("state"), dict)
-                or not isinstance(number, int)
-                or number < 1
-            ):
-                return {"status": "blocked", "reason": "workflow_state_corrupt"}
-            token = _provider_revision_token(number)
-            if expected_revision is not None and expected_revision != token:
-                return {
-                    "status": "conflict",
-                    "reason": "state_revision_changed",
-                    "current_revision": token,
-                }
-            existing_table = connection.execute(
-                "SELECT 1 FROM sqlite_master "
-                "WHERE type='table' AND name='workflow_state_history'"
-            ).fetchone()
-            history_complete = False
-            if existing_table:
-                stored = connection.execute(
-                    "SELECT envelope_json FROM workflow_state_history "
-                    "WHERE workflow_ref=? AND provider_revision=?",
-                    (ref, number),
-                ).fetchone()
-                if stored is not None and stored[0] != encoded:
-                    return {
-                        "status": "blocked",
-                        "reason": "workflow_state_history_mismatch",
-                    }
-                # The persisted history origin makes missing snapshots corruption,
-                # including when the current snapshot itself has disappeared.
-                history_complete = _sqlite_history_is_complete(connection, ref, number)
-            else:
-                origin_table = connection.execute(
-                    "SELECT 1 FROM sqlite_master "
-                    "WHERE type='table' AND name='workflow_state_history_origin'"
-                ).fetchone()
-                if (
-                    origin_table
-                    and connection.execute(
-                        "SELECT 1 FROM workflow_state_history_origin WHERE workflow_ref=?",
-                        (ref,),
-                    ).fetchone()
-                ):
-                    return {
-                        "status": "blocked",
-                        "reason": "workflow_state_history_missing",
-                    }
-            return {
-                "status": "current",
-                "state": envelope["state"],
-                "workflow_ref": ref,
-                "schema_version": "1",
-                "state_revision": token,
-                "revision_kind": "sqlite_atomic_provider_revision",
-                "historical_revision_available": history_complete,
-            }
-    except (
-        OSError,
-        sqlite3.Error,
-        UnicodeDecodeError,
-        json.JSONDecodeError,
-        TypeError,
-        ValueError,
-    ):
-        return {"status": "blocked", "reason": "workflow_state_unreadable"}
-
-
-def read_sqlite_workflow_state_revision(
-    workflow_root: str | Path,
-    workflow_ref: str,
-    revision_token: str,
-) -> dict[str, Any]:
-    """Fetch the exact historical SQLite revision; never infer missing history."""
-    ref = workflow_ref.lower() if isinstance(workflow_ref, str) else ""
-    revision = _provider_revision_number(revision_token)
-    if not _UUID.fullmatch(ref) or revision is None:
-        return {"status": "blocked", "reason": "historical_state_identity_invalid"}
-    try:
-        path = _local_sqlite_path(workflow_root)
-        if not path.is_file():
-            return {"status": "blocked", "reason": "historical_state_unavailable"}
-        with closing(_sqlite_connection(path)) as connection:
-            connection.execute("BEGIN")
-            current = connection.execute(
-                "SELECT envelope_json,provider_revision FROM workflow_state "
-                "WHERE workflow_ref=?",
-                (ref,),
-            ).fetchone()
-            if current is None or revision > current[1]:
-                return {"status": "blocked", "reason": "historical_state_unavailable"}
-            row = connection.execute(
-                "SELECT envelope_json FROM workflow_state_history "
-                "WHERE workflow_ref=? AND provider_revision=?",
-                (ref, revision),
-            ).fetchone()
-            if row is None:
-                return {"status": "blocked", "reason": "historical_state_unavailable"}
-            # An exact historical row is not sufficient if another tracked
-            # revision has been lost. Legacy databases without an origin
-            # marker retain their existing individual-revision read behavior.
-            _sqlite_history_is_complete(connection, ref, current[1])
-            current_snapshot = connection.execute(
-                "SELECT envelope_json FROM workflow_state_history "
-                "WHERE workflow_ref=? AND provider_revision=?",
-                (ref, current[1]),
-            ).fetchone()
-            if current_snapshot is not None and current_snapshot[0] != current[0]:
-                return {"status": "blocked", "reason": "historical_state_conflict"}
-            encoded = row[0]
-            if revision == current[1] and encoded != current[0]:
-                return {"status": "blocked", "reason": "historical_state_conflict"}
-            envelope = json.loads(encoded)
-            if (
-                not isinstance(envelope, dict)
-                or set(envelope) != {"workflow_ref", "schema_version", "state"}
-                or envelope.get("workflow_ref") != ref
-                or envelope.get("schema_version") != "1"
-                or not isinstance(envelope.get("state"), dict)
-            ):
-                return {"status": "blocked", "reason": "historical_state_corrupt"}
-            return {
-                "status": "historical",
-                "workflow_ref": ref,
-                "schema_version": "1",
-                "state": envelope["state"],
-                "state_revision": _provider_revision_token(revision),
-                "revision_kind": "sqlite_atomic_provider_revision",
-            }
-    except (
-        OSError,
-        sqlite3.Error,
-        UnicodeDecodeError,
-        json.JSONDecodeError,
-        TypeError,
-        ValueError,
-    ):
-        return {"status": "blocked", "reason": "historical_state_unavailable"}
-
-
-def conditional_write_sqlite_workflow_state(
-    workflow_root: str | Path,
-    workflow_ref: str,
-    expected_revision: str,
-    state: dict[str, Any],
-) -> dict[str, Any]:
-    """Atomically compare-and-write, then reread through an independent connection."""
-    revision = _provider_revision_number(expected_revision)
-    try:
-        envelope = _workflow_envelope(workflow_ref, state)
-        path = _local_sqlite_path(workflow_root)
-        if revision is None or not path.is_file():
-            return {
-                "status": "blocked",
-                "reason": "workflow_state_revision_unavailable",
-            }
-        encoded = _json_bytes(envelope).decode("utf-8")
-        with closing(_sqlite_connection(path)) as connection:
-            _initialize_sqlite_workflow_table(connection)
-            connection.execute("BEGIN IMMEDIATE")
-            current = connection.execute(
-                "SELECT envelope_json,provider_revision FROM workflow_state "
-                "WHERE workflow_ref=?",
-                (envelope["workflow_ref"],),
-            ).fetchone()
-            if current is not None and current[1] == revision:
-                if revision >= 2**63 - 1:
-                    connection.execute("ROLLBACK")
-                    return {
-                        "status": "blocked",
-                        "reason": "workflow_state_revision_exhausted",
-                    }
-                origin = connection.execute(
-                    "SELECT first_revision FROM workflow_state_history_origin "
-                    "WHERE workflow_ref=?",
-                    (envelope["workflow_ref"],),
-                ).fetchone()
-                if origin is None:
-                    # Old databases lack provenance. A clean contiguous chain
-                    # can be adopted; an empty history is a legacy baseline.
-                    # Ambiguous partial history must not be assumed safe.
-                    previous = connection.execute(
-                        "SELECT COUNT(*) FROM workflow_state_history WHERE workflow_ref=?",
-                        (envelope["workflow_ref"],),
-                    ).fetchone()[0]
-                    if previous and not _sqlite_history_is_complete(
-                        connection, envelope["workflow_ref"], revision
-                    ):
-                        raise ValueError("workflow_state_history_provenance_unknown")
-                    first_revision = 1 if previous else revision
-                    connection.execute(
-                        "INSERT INTO workflow_state_history_origin "
-                        "(workflow_ref,first_revision) VALUES(?,?)",
-                        (envelope["workflow_ref"], first_revision),
-                    )
-                    if not previous:
-                        _sqlite_assert_history_snapshot(
-                            connection, envelope["workflow_ref"], revision, current[0]
-                        )
-                # A recorded chain must be present before the current snapshot
-                # is accepted; recreating a lost row would hide data loss.
-                _sqlite_history_is_complete(
-                    connection, envelope["workflow_ref"], revision
-                )
-                _sqlite_assert_history_snapshot(
-                    connection, envelope["workflow_ref"], revision, current[0]
-                )
-            cursor = connection.execute(
-                "UPDATE workflow_state SET envelope_json=?,provider_revision=provider_revision+1 "
-                "WHERE workflow_ref=? AND provider_revision=?",
-                (encoded, envelope["workflow_ref"], revision),
-            )
-            if cursor.rowcount != 1:
-                connection.execute("ROLLBACK")
-                current = connection.execute(
-                    "SELECT provider_revision FROM workflow_state WHERE workflow_ref=?",
-                    (envelope["workflow_ref"],),
-                ).fetchone()
-                return {
-                    "status": "conflict",
-                    "reason": "state_revision_changed",
-                    "current_revision": _provider_revision_token(current[0])
-                    if current
-                    else None,
-                }
-            _sqlite_assert_history_snapshot(
-                connection, envelope["workflow_ref"], revision + 1, encoded
-            )
-            connection.execute("COMMIT")
-        reread = read_sqlite_workflow_state(workflow_root, envelope["workflow_ref"])
-        expected_new = _provider_revision_token(revision + 1)
-        if (
-            reread.get("status") != "current"
-            or reread.get("state_revision") != expected_new
-            or reread.get("state") != state
-        ):
-            return {"status": "blocked", "reason": "workflow_state_write_reread_failed"}
-        return {**reread, "status": "written"}
-    except (OSError, sqlite3.Error, TypeError, ValueError):
-        return {"status": "blocked", "reason": "workflow_state_provider_unavailable"}
 
 
 def _safe_stored_ref(value: Any) -> bool:
@@ -1774,10 +1104,6 @@ def _build_wcag_evaluation_record(
     evaluation_initialization: dict[str, Any],
     evaluation_inputs: dict[str, Any],
     product_scope_ref: str,
-    project_context_ref: str,
-    project_context_revision: str,
-    project_context_fingerprint: str,
-    workflow_state_root_content_identity: str,
     scope_coverage: dict[str, Any],
     source_artifacts: list[dict[str, Any]],
     canonical_criterion_plan: dict[str, Any],
@@ -1793,7 +1119,7 @@ def _build_wcag_evaluation_record(
     evaluation_ref = evaluation_initialization.get("evaluation_ref")
     evaluation_revision = evaluation_initialization.get("revision")
     input_fingerprint_value = evaluation_initialization.get("input_fingerprint")
-    required_initialization_fields = {
+    required_inputs = {
         "artifact_ref",
         "artifact_revision",
         "evaluator",
@@ -1811,6 +1137,7 @@ def _build_wcag_evaluation_record(
         "cleanup_scope",
         "evaluation_period",
     }
+    optional_inputs = {"technologies_relied_upon"}
     version, level = target.get("version"), target.get("level")
     if (
         not _safe_stored_ref(evaluation_ref)
@@ -1820,15 +1147,12 @@ def _build_wcag_evaluation_record(
         or version not in {"2.0", "2.1", "2.2"}
         or level not in {"A", "AA", "AAA"}
         or not _safe_stored_ref(product_scope_ref)
-        or not _safe_stored_ref(project_context_ref)
-        or not _CONTENT_IDENTITY.fullmatch(project_context_revision)
-        or not _SHA256_REF.fullmatch(project_context_fingerprint)
-        or not _CONTENT_IDENTITY.fullmatch(workflow_state_root_content_identity)
     ):
         raise ValueError("wcag_evaluation_source_invalid")
     if (
         not isinstance(evaluation_inputs, dict)
-        or set(evaluation_inputs) != required_initialization_fields
+        or not required_inputs <= set(evaluation_inputs)
+        or set(evaluation_inputs) - required_inputs - optional_inputs
         or "sha256:" + content_identity(evaluation_inputs) != input_fingerprint_value
         or evaluation_inputs.get("artifact_ref") != evaluation_ref
         or evaluation_inputs.get("artifact_revision") != evaluation_revision
@@ -1837,6 +1161,18 @@ def _build_wcag_evaluation_record(
         or evaluation_inputs.get("product_enclosure") != product_scope_ref
         or not _safe_stored_ref(evaluation_inputs.get("evaluator"))
         or not _safe_stored_ref(evaluation_inputs.get("commissioner"))
+        or (
+            "technologies_relied_upon" in evaluation_inputs
+            and (
+                not isinstance(evaluation_inputs["technologies_relied_upon"], list)
+                or any(
+                    not isinstance(value, str) or not value.strip()
+                    for value in evaluation_inputs["technologies_relied_upon"]
+                )
+                or len(evaluation_inputs["technologies_relied_upon"])
+                != len(set(evaluation_inputs["technologies_relied_upon"]))
+            )
+        )
     ):
         raise ValueError("wcag_evaluation_initialization_source_mismatch")
     if not isinstance(scope_coverage, dict) or scope_coverage.get("status") != "ready":
@@ -1854,8 +1190,11 @@ def _build_wcag_evaluation_record(
             "out-of-product",
         }:
             raise ValueError("wcag_scope_unresolved")
-        scope_ref, scope_key = row.get("scope_ref"), row.get("scope_key")
-        evidence_refs = row.get("evidence_refs")
+        scope_ref, scope_key, evidence_refs = (
+            row.get("scope_ref"),
+            row.get("scope_key"),
+            row.get("evidence_refs"),
+        )
         if (
             not _safe_stored_ref(scope_ref)
             or not _safe_stored_ref(scope_key)
@@ -1874,14 +1213,15 @@ def _build_wcag_evaluation_record(
         scope_refs.add(scope_ref)
         scope_keys.add(scope_key)
         scope_evidence.update(evidence_refs)
-        compact_scope.append(
-            {
-                "scope_ref": scope_ref,
-                "scope_key": scope_key,
-                "decision": row["decision"],
-                "evidence_refs": sorted(evidence_refs),
-            }
-        )
+        compact = {
+            "scope_ref": scope_ref,
+            "scope_key": scope_key,
+            "decision": row["decision"],
+            "evidence_refs": sorted(evidence_refs),
+        }
+        if row["decision"] == "out-of-product":
+            compact["reason"] = row["reason"]
+        compact_scope.append(compact)
     compact_scope.sort(key=lambda row: row["scope_key"])
     sources = _unique_ref_rows(
         source_artifacts,
@@ -1891,7 +1231,15 @@ def _build_wcag_evaluation_record(
     if (
         any(
             row["purpose"]
-            not in {"evaluation", "scope", "sample-selection", "variation", "process"}
+            not in {
+                "evaluation",
+                "scope",
+                "sample-selection",
+                "variation",
+                "process",
+                "accessibility-support-baseline",
+                "owner-commitment",
+            }
             for row in sources
         )
         or not any(
@@ -1916,20 +1264,17 @@ def _build_wcag_evaluation_record(
         or basis["level"] != level
     ):
         raise ValueError("wcag_plan_does_not_match_initialized_evaluation")
-    plan_fingerprint = "sha256:" + content_identity(canonical_criterion_plan)
-    record = {
+    return {
+        "schema_version": "2",
         "evaluation_ref": evaluation_ref,
         "evaluation_revision": evaluation_revision,
         "wcag_version": version,
         "level": level,
+        "evaluation_inputs": evaluation_inputs,
         "initialization_fingerprint": input_fingerprint_value,
         "evaluator_ref": evaluation_inputs["evaluator"],
         "commissioner_ref": evaluation_inputs["commissioner"],
         "product_enclosure_ref": evaluation_inputs["product_enclosure"],
-        "project_context_ref": project_context_ref,
-        "project_context_revision": project_context_revision,
-        "project_context_fingerprint": project_context_fingerprint,
-        "workflow_state_root_content_identity": workflow_state_root_content_identity,
         "product_scope_ref": product_scope_ref,
         "scope_coverage": compact_scope,
         "scope_evidence_refs": sorted(scope_evidence),
@@ -1938,428 +1283,334 @@ def _build_wcag_evaluation_record(
         "presentation_variations": basis["variations"],
         "process_memberships": basis["process_memberships"],
         "canonical_plan_basis": basis,
-        "canonical_plan_fingerprint": plan_fingerprint,
+        "canonical_plan_fingerprint": "sha256:"
+        + content_identity(canonical_criterion_plan),
         "criterion_rows": plan["criteria"],
         "criterion_evaluation_refs": plan["criterion_evaluation_refs"],
-        "previous_evaluation_revision": None,
         "record_status": "plan-finalized",
         "report_status": "open",
         "report_fingerprint": None,
         "report_result_refs": [],
         "report_criterion_evaluation_refs": [],
-        "report_runtime_executions": [],
-        "current_report_runtime_execution_ref": None,
-        "report_runtime_execution_ref": None,
     }
-    return record
 
 
-def _ensure_sqlite_workflow_state(
-    workflow_root: str | Path,
-    workflow_ref: str,
-    *,
-    project_context_ref: str,
-    project_context_revision: str,
-    project_context_fingerprint: str,
-    workflow_state_root_content_identity: str,
+def _wcag_evaluation_directory(value: str | Path) -> Path:
+    directory = Path(os.path.abspath(Path(value).expanduser()))
+    _reject_local_symlink_components(directory, "wcag_evaluation_directory")
+    return directory
+
+
+def _wcag_json_path(directory: Path, name: str) -> Path:
+    if name not in {
+        "evaluation.json",
+        "canonical-plan.json",
+        "results.json",
+        "runtime-result.json",
+        "report-closure.json",
+        "report.md",
+    }:
+        raise ValueError("wcag_evaluation_file_name_invalid")
+    _reject_local_symlink_components(directory / name, "wcag_evaluation_artifact")
+    return directory / name
+
+
+def _write_wcag_json(
+    directory: Path, name: str, value: Any, *, replace: bool = False
 ) -> dict[str, Any]:
-    current = read_sqlite_workflow_state(workflow_root, workflow_ref)
-    if current.get("status") == "current":
-        return current
-    if current.get("reason") != "workflow_state_not_found":
-        return current
+    path = _wcag_json_path(directory, name)
+    raw = _json_bytes(value)
     try:
-        legacy_path = canonical_state_path(workflow_root, workflow_ref)
-        if legacy_path.is_file():
-            legacy = read_workflow_state(workflow_root, workflow_ref)
-            if legacy.get("status") != "current" or not isinstance(
-                legacy.get("state"), dict
-            ):
-                return {
-                    "status": "blocked",
-                    "reason": "workflow_state_migration_source_unavailable",
-                }
-            state = legacy["state"]
-        else:
-            state = {"overall_state": "実行中", "started_source_refs": []}
-        context_fields = {
-            "project_context_ref": project_context_ref,
-            "project_context_revision": project_context_revision,
-            "project_context_fingerprint": project_context_fingerprint,
-            "workflow_state_root_content_identity": workflow_state_root_content_identity,
-            "used_project_context_fields": [
-                {
-                    "stable_key": "qa.workflow_state_root",
-                    "content_identity": workflow_state_root_content_identity,
-                    "affected_scope": "WCAG workflow state storage",
-                    "operation": "WCAG evaluation state",
-                }
-            ],
+        directory.mkdir(parents=True, exist_ok=True)
+        if path.is_symlink():
+            return {"status": "blocked", "reason": "wcag_evaluation_artifact_symlink"}
+        if not replace:
+            result = create_if_absent(path, raw)
+            if result["status"] == "created":
+                return result
+            if result["status"] != "conflict":
+                return result
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            return {
+                "status": "existing" if existing == value else "conflict",
+                "path": str(path),
+            }
+        temporary: str | None = None
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=directory, prefix=f".{name}.", delete=False
+        ) as stream:
+            temporary = stream.name
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        return {"status": "written", "path": str(path)}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        return {"status": "blocked", "reason": "wcag_evaluation_save_failed"}
+    finally:
+        if "temporary" in locals() and temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def _read_wcag_json(directory: Path, name: str) -> Any:
+    path = _wcag_json_path(directory, name)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("wcag_evaluation_artifact_missing")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write_wcag_text(directory: Path, name: str, value: str) -> dict[str, Any]:
+    if name != "report.md" or not isinstance(value, str):
+        return {"status": "blocked", "reason": "wcag_report_text_invalid"}
+    path = _wcag_json_path(directory, name)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        if path.is_symlink():
+            return {"status": "blocked", "reason": "wcag_evaluation_artifact_symlink"}
+        encoded = value.encode("utf-8")
+        if path.exists():
+            return {
+                "status": "existing" if path.read_bytes() == encoded else "conflict",
+                "path": str(path),
+            }
+        temporary: str | None = None
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=directory, prefix=f".{name}.", delete=False
+        ) as stream:
+            temporary = stream.name
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, path, follow_symlinks=False)
+        return {"status": "created", "path": str(path)}
+    except OSError as exc:
+        return {
+            "status": "blocked",
+            "reason": f"wcag_report_save_failed:{type(exc).__name__}",
         }
-        existing_context = {
-            key: state.get(key) for key in context_fields if key in state
-        }
-        if existing_context and existing_context != context_fields:
-            return {"status": "blocked", "reason": "workflow_project_context_changed"}
-        state.update(context_fields)
-        created = create_sqlite_workflow_state(workflow_root, workflow_ref, state)
-        if created.get("status") == "created":
-            return read_sqlite_workflow_state(workflow_root, workflow_ref)
-        return read_sqlite_workflow_state(workflow_root, workflow_ref)
-    except (OSError, ValueError):
-        return {"status": "blocked", "reason": "workflow_state_initialization_failed"}
+    finally:
+        if "temporary" in locals() and temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
 
 
 def register_wcag_evaluation_plan(
-    workflow_root: str | Path,
-    workflow_ref: str,
+    evaluation_directory: str | Path,
     *,
     evaluation_initialization: dict[str, Any],
     evaluation_inputs: dict[str, Any],
     product_scope_ref: str,
-    project_context_ref: str,
-    project_context_revision: str,
-    project_context_fingerprint: str,
-    workflow_state_root_content_identity: str,
     scope_coverage: dict[str, Any],
     source_artifacts: list[dict[str, Any]],
     canonical_criterion_plan: dict[str, Any],
-    previous_evaluation_revision: str | None = None,
 ) -> dict[str, Any]:
-    """Persist the owner-confirmed WCAG scope and finalized selected-set plan."""
+    """Save the current WCAG Plan and its source/scope contract as ordinary JSON."""
     try:
+        directory = _wcag_evaluation_directory(evaluation_directory)
         record = _build_wcag_evaluation_record(
             evaluation_initialization=evaluation_initialization,
             evaluation_inputs=evaluation_inputs,
             product_scope_ref=product_scope_ref,
-            project_context_ref=project_context_ref,
-            project_context_revision=project_context_revision,
-            project_context_fingerprint=project_context_fingerprint,
-            workflow_state_root_content_identity=workflow_state_root_content_identity,
             scope_coverage=scope_coverage,
             source_artifacts=source_artifacts,
             canonical_criterion_plan=canonical_criterion_plan,
         )
-        ref = workflow_ref.lower()
-        if not _UUID.fullmatch(ref):
-            raise ValueError("workflow_state_identity_invalid")
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, OSError, TypeError, ValueError, _LocalBaselineError):
         return {"status": "blocked", "reason": "wcag_evaluation_registration_invalid"}
-    current = _ensure_sqlite_workflow_state(
-        workflow_root,
-        ref,
-        project_context_ref=project_context_ref,
-        project_context_revision=project_context_revision,
-        project_context_fingerprint=project_context_fingerprint,
-        workflow_state_root_content_identity=workflow_state_root_content_identity,
+    plan_saved = _write_wcag_json(
+        directory, "canonical-plan.json", canonical_criterion_plan
     )
-    if current.get("status") != "current":
+    if plan_saved["status"] not in {"created", "existing"}:
         return {
-            "status": "blocked",
-            "reason": current.get("reason", "workflow_state_unavailable"),
+            "status": plan_saved["status"],
+            "reason": plan_saved.get("reason", "canonical_wcag_plan_conflict"),
         }
-    state = current.get("state")
-    if not isinstance(state, dict):
-        return {"status": "blocked", "reason": "workflow_state_corrupt"}
-    context_values = {
-        "project_context_ref": project_context_ref,
-        "project_context_revision": project_context_revision,
-        "project_context_fingerprint": project_context_fingerprint,
-        "workflow_state_root_content_identity": workflow_state_root_content_identity,
-    }
-    existing_context = {key: state.get(key) for key in context_values if key in state}
-    if existing_context and existing_context != context_values:
-        return {"status": "conflict", "reason": "workflow_project_context_changed"}
-    evaluations = state.get("wcag_evaluations", {})
-    if not isinstance(evaluations, dict):
-        return {"status": "blocked", "reason": "wcag_evaluation_state_corrupt"}
-    if not existing_context and evaluations:
+    evaluation_saved = _write_wcag_json(directory, "evaluation.json", record)
+    if evaluation_saved["status"] not in {"created", "existing"}:
         return {
-            "status": "blocked",
-            "reason": "workflow_project_context_provenance_missing",
-        }
-    state.update(context_values)
-    state["used_project_context_fields"] = [
-        {
-            "stable_key": "qa.workflow_state_root",
-            "content_identity": workflow_state_root_content_identity,
-            "affected_scope": "WCAG workflow state storage",
-            "operation": "WCAG evaluation state",
-        }
-    ]
-    old = evaluations.get(record["evaluation_ref"])
-    if old is not None:
-        if not isinstance(old, dict):
-            return {"status": "blocked", "reason": "wcag_evaluation_state_corrupt"}
-        if old.get("evaluation_revision") == record["evaluation_revision"]:
-            if old.get("canonical_plan_fingerprint") != record[
-                "canonical_plan_fingerprint"
-            ] or any(
-                old.get(key) != record.get(key)
-                for key in (
-                    "wcag_version",
-                    "level",
-                    "initialization_fingerprint",
-                    "product_scope_ref",
-                    "evaluator_ref",
-                    "commissioner_ref",
-                    "product_enclosure_ref",
-                    "project_context_ref",
-                    "project_context_revision",
-                    "project_context_fingerprint",
-                    "workflow_state_root_content_identity",
-                    "scope_coverage",
-                    "scope_evidence_refs",
-                    "source_artifacts",
-                    "selected_samples",
-                    "presentation_variations",
-                    "process_memberships",
-                    "canonical_plan_basis",
-                    "criterion_rows",
-                )
-            ):
-                return {
-                    "status": "conflict",
-                    "reason": "evaluation_revision_scope_or_plan_is_immutable",
-                }
-            return {
-                "status": "current",
-                "evaluation_ref": record["evaluation_ref"],
-                "evaluation_revision": record["evaluation_revision"],
-                "provider_revision": current["state_revision"],
-                "idempotent": True,
-            }
-        if (
-            not _safe_stored_ref(previous_evaluation_revision)
-            or previous_evaluation_revision != old.get("evaluation_revision")
-            or record["evaluation_revision"] == old.get("evaluation_revision")
-            or record["source_artifacts"] == old.get("source_artifacts")
-        ):
-            return {
-                "status": "conflict",
-                "reason": "evaluation_revision_update_not_proven",
-            }
-        record["previous_evaluation_revision"] = old["evaluation_revision"]
-    elif previous_evaluation_revision is not None:
-        return {
-            "status": "conflict",
-            "reason": "previous_evaluation_revision_not_current",
-        }
-    evaluations[record["evaluation_ref"]] = record
-    state["wcag_evaluations"] = evaluations
-    written = conditional_write_sqlite_workflow_state(
-        workflow_root, ref, current["state_revision"], state
-    )
-    if written.get("status") != "written":
-        return {
-            "status": written.get("status", "blocked"),
-            "reason": written.get("reason", "workflow_state_write_failed"),
+            "status": evaluation_saved["status"],
+            "reason": evaluation_saved.get(
+                "reason", "wcag_evaluation_revision_conflict"
+            ),
         }
     verified = read_wcag_evaluation_state(
-        workflow_root,
-        ref,
+        directory,
         record["evaluation_ref"],
         evaluation_revision=record["evaluation_revision"],
-        project_context_ref=project_context_ref,
-        project_context_revision=project_context_revision,
-        project_context_fingerprint=project_context_fingerprint,
-        workflow_state_root_content_identity=workflow_state_root_content_identity,
     )
-    if verified.get("status") != "current" or verified.get("evaluation") != record:
+    if verified.get("status") != "current":
         return {
             "status": "blocked",
-            "reason": "wcag_evaluation_registration_reread_failed",
+            "reason": "wcag_evaluation_registration_readback_failed",
         }
     return {
         "status": "registered",
         "evaluation_ref": record["evaluation_ref"],
         "evaluation_revision": record["evaluation_revision"],
-        "provider_revision": verified["provider_revision"],
-        "idempotent": False,
+        "evaluation_directory": str(directory),
+        "canonical_plan_fingerprint": record["canonical_plan_fingerprint"],
+        "idempotent": plan_saved["status"] == "existing"
+        and evaluation_saved["status"] == "existing",
     }
 
 
 def read_wcag_evaluation_state(
-    workflow_root: str | Path,
-    workflow_ref: str,
+    evaluation_directory: str | Path,
     evaluation_ref: str,
     *,
     evaluation_revision: str | None = None,
-    project_context_ref: str,
-    project_context_revision: str,
-    project_context_fingerprint: str,
-    workflow_state_root_content_identity: str,
 ) -> dict[str, Any]:
-    state_result = read_sqlite_workflow_state(workflow_root, workflow_ref)
-    if state_result.get("status") != "current":
-        return state_result
-    evaluations = state_result["state"].get("wcag_evaluations")
-    if not isinstance(evaluations, dict):
-        return {"status": "blocked", "reason": "wcag_evaluation_state_missing"}
-    record = evaluations.get(evaluation_ref)
-    if not isinstance(record, dict):
-        return {"status": "blocked", "reason": "wcag_evaluation_not_registered"}
-    if (
-        evaluation_revision is not None
-        and record.get("evaluation_revision") != evaluation_revision
-    ):
-        return {
-            "status": "conflict",
-            "reason": "wcag_evaluation_revision_changed",
-            "current_evaluation_revision": record.get("evaluation_revision"),
-        }
-    if any(
-        record.get(key) != value
-        for key, value in (
-            ("project_context_ref", project_context_ref),
-            ("project_context_revision", project_context_revision),
-            ("project_context_fingerprint", project_context_fingerprint),
-            (
-                "workflow_state_root_content_identity",
-                workflow_state_root_content_identity,
-            ),
-        )
-    ):
-        return {"status": "conflict", "reason": "workflow_project_context_changed"}
-    if any(
-        state_result["state"].get(key) != value
-        for key, value in (
-            ("project_context_ref", project_context_ref),
-            ("project_context_revision", project_context_revision),
-            ("project_context_fingerprint", project_context_fingerprint),
-            (
-                "workflow_state_root_content_identity",
-                workflow_state_root_content_identity,
-            ),
-        )
-    ):
-        return {"status": "conflict", "reason": "workflow_project_context_changed"}
-    legacy_required = {
-        "evaluation_ref",
-        "evaluation_revision",
-        "wcag_version",
-        "level",
-        "initialization_fingerprint",
-        "evaluator_ref",
-        "commissioner_ref",
-        "product_enclosure_ref",
-        "project_context_ref",
-        "project_context_revision",
-        "project_context_fingerprint",
-        "workflow_state_root_content_identity",
-        "product_scope_ref",
-        "scope_coverage",
-        "scope_evidence_refs",
-        "source_artifacts",
-        "selected_samples",
-        "presentation_variations",
-        "process_memberships",
-        "canonical_plan_basis",
-        "canonical_plan_fingerprint",
-        "criterion_rows",
-        "criterion_evaluation_refs",
-        "previous_evaluation_revision",
-        "record_status",
-        "report_status",
-        "report_fingerprint",
-        "report_result_refs",
-        "report_criterion_evaluation_refs",
-    }
-    runtime_fields = {
-        "report_runtime_executions",
-        "current_report_runtime_execution_ref",
-        "report_runtime_execution_ref",
-    }
-    if set(record) == legacy_required:
-        record = {
-            **record,
-            "report_runtime_executions": [],
-            "current_report_runtime_execution_ref": None,
-            "report_runtime_execution_ref": None,
-        }
-    required = legacy_required | runtime_fields
-    if set(record) != required or record.get("record_status") != "plan-finalized":
-        return {"status": "blocked", "reason": "wcag_evaluation_state_corrupt"}
-    if (
-        not isinstance(record.get("canonical_plan_fingerprint"), str)
-        or not _SHA256_REF.fullmatch(record["canonical_plan_fingerprint"])
-        or not isinstance(record.get("criterion_rows"), list)
-        or not isinstance(record.get("criterion_evaluation_refs"), list)
-    ):
-        return {"status": "blocked", "reason": "wcag_evaluation_state_corrupt"}
-    executions = record.get("report_runtime_executions")
-    if not isinstance(executions, list):
-        return {"status": "blocked", "reason": "wcag_evaluation_state_corrupt"}
-    execution_refs = [
-        row.get("runtime_execution_ref") for row in executions if isinstance(row, dict)
-    ]
-    execution_fields = {
-        "runtime_execution_ref",
-        "workflow_ref",
-        "evaluation_ref",
-        "evaluation_revision",
-        "source_provider_revision",
-        "input_fingerprint",
-        "generation_fingerprint",
-        "result_fingerprint",
-        "canonical_plan_fingerprint",
-        "results_fingerprint",
-        "runtime_result",
-    }
-    if (
-        len(execution_refs) != len(executions)
-        or len(execution_refs) != len(set(execution_refs))
-        or any(not _safe_stored_ref(ref) for ref in execution_refs)
-        or (
-            record.get("current_report_runtime_execution_ref") is not None
-            and record.get("current_report_runtime_execution_ref") not in execution_refs
-        )
-        or (
-            record.get("report_runtime_execution_ref") is not None
-            and record.get("report_runtime_execution_ref") not in execution_refs
-        )
-        or (
-            execution_refs
-            and record.get("current_report_runtime_execution_ref") != execution_refs[-1]
-        )
-        or (
-            record.get("report_status") == "complete"
-            and record.get("report_runtime_execution_ref") not in execution_refs
-        )
-        or (
-            record.get("report_status") == "open"
-            and record.get("report_runtime_execution_ref") is not None
-        )
-    ):
-        return {"status": "blocked", "reason": "wcag_evaluation_state_corrupt"}
-    for row in executions:
-        runtime_result = row.get("runtime_result")
+    try:
+        directory = _wcag_evaluation_directory(evaluation_directory)
+        record = _read_wcag_json(directory, "evaluation.json")
+        plan = _read_wcag_json(directory, "canonical-plan.json")
+        if not isinstance(record, dict) or record.get("schema_version") not in {
+            "1",
+            "2",
+        }:
+            raise ValueError("wcag_evaluation_state_corrupt")
+        if record.get("evaluation_ref") != evaluation_ref:
+            return {"status": "conflict", "reason": "wcag_evaluation_identity_mismatch"}
         if (
-            set(row) != execution_fields
-            or row.get("workflow_ref") != state_result.get("workflow_ref")
-            or row.get("evaluation_ref") != evaluation_ref
-            or row.get("evaluation_revision") != record.get("evaluation_revision")
-            or not _safe_stored_ref(row.get("source_provider_revision"))
-            or not isinstance(runtime_result, dict)
-            or row.get("input_fingerprint") != runtime_result.get("input_fingerprint")
-            or row.get("generation_fingerprint")
-            != runtime_result.get("generation_fingerprint")
-            or row.get("result_fingerprint")
-            != _wcag_runtime_result_fingerprint(runtime_result)
-            or row.get("canonical_plan_fingerprint")
-            != record.get("canonical_plan_fingerprint")
-            or not isinstance(row.get("results_fingerprint"), str)
-            or not _SHA256_REF.fullmatch(row["results_fingerprint"])
+            evaluation_revision is not None
+            and record.get("evaluation_revision") != evaluation_revision
         ):
-            return {"status": "blocked", "reason": "wcag_evaluation_state_corrupt"}
-    return {
-        "status": "current",
-        "evaluation_ref": evaluation_ref,
-        "evaluation_revision": record["evaluation_revision"],
-        "evaluation": record,
-        "provider_revision": state_result["state_revision"],
-        "workflow_ref": state_result["workflow_ref"],
-    }
+            return {"status": "conflict", "reason": "wcag_evaluation_revision_changed"}
+        expected_record = record
+        if record.get("schema_version") == "2":
+            expected_record = _build_wcag_evaluation_record(
+                evaluation_initialization={
+                    "status": "ready",
+                    "evaluation_ref": record.get("evaluation_ref"),
+                    "revision": record.get("evaluation_revision"),
+                    "input_fingerprint": record.get("initialization_fingerprint"),
+                    "target": {
+                        "status": "supported",
+                        "version": record.get("wcag_version"),
+                        "level": record.get("level"),
+                    },
+                },
+                evaluation_inputs=record.get("evaluation_inputs"),
+                product_scope_ref=record.get("product_scope_ref"),
+                scope_coverage={
+                    "status": "ready",
+                    "scope_coverage": record.get("scope_coverage"),
+                },
+                source_artifacts=record.get("source_artifacts"),
+                canonical_criterion_plan=plan,
+            )
+            expected_record.update(
+                {
+                    key: record.get(key)
+                    for key in (
+                        "record_status",
+                        "report_status",
+                        "report_fingerprint",
+                        "report_result_refs",
+                        "report_criterion_evaluation_refs",
+                    )
+                }
+            )
+        if (
+            (record.get("schema_version") == "2" and expected_record != record)
+            or record.get("record_status") != "plan-finalized"
+            or record.get("canonical_plan_fingerprint")
+            != "sha256:" + content_identity(plan)
+            or validate_wcag_plan_against_state(record, plan).get("status") != "current"
+            or record.get("report_status") not in {"open", "complete"}
+        ):
+            raise ValueError("wcag_evaluation_state_corrupt")
+        if record["report_status"] == "complete":
+            closure = _read_wcag_json(directory, "report-closure.json")
+            results = _read_wcag_json(directory, "results.json")
+            runtime_result = _read_wcag_json(directory, "runtime-result.json")
+            if not isinstance(closure, dict) or not isinstance(results, dict):
+                raise ValueError("wcag_formal_report_state_corrupt")
+            summary = _wcag_report_result_summary(record, results.get("results"))
+            expected_closure = _verify_wcag_em_report_closure(
+                plan, results["results"], closure.get("report_closure_inputs")
+            )
+            runtime_payload = (
+                runtime_result.get("payload")
+                if isinstance(runtime_result, dict)
+                else None
+            )
+            report_fingerprint = "sha256:" + content_identity(
+                {
+                    "evaluation_ref": evaluation_ref,
+                    "evaluation_revision": record["evaluation_revision"],
+                    "canonical_plan_fingerprint": record["canonical_plan_fingerprint"],
+                    "results_fingerprint": summary["fingerprint"],
+                    "runtime_result_fingerprint": _wcag_runtime_result_fingerprint(
+                        runtime_result
+                    ),
+                    "closure": expected_closure,
+                }
+            )
+            expected_report_refs = [
+                row["sample_result_ref"] for row in summary["results"]
+            ]
+            expected_criterion_refs = [
+                row["criterion_evaluation_ref"] for row in summary["results"]
+            ]
+            if (
+                results.get("schema_version") != "1"
+                or results.get("evaluation_ref") != evaluation_ref
+                or results.get("evaluation_revision")
+                != record.get("evaluation_revision")
+                or results.get("results_fingerprint") != summary["fingerprint"]
+                or closure.get("schema_version") != "1"
+                or closure.get("evaluation_ref") != evaluation_ref
+                or closure.get("evaluation_revision")
+                != record.get("evaluation_revision")
+                or closure.get("canonical_plan_fingerprint")
+                != record["canonical_plan_fingerprint"]
+                or closure.get("results_fingerprint") != summary["fingerprint"]
+                or closure.get("closure") != expected_closure
+                or expected_closure.get("status") != "complete"
+                or not isinstance(runtime_result, dict)
+                or runtime_result.get("skill") != "wcag-conformance-evaluation"
+                or runtime_result.get("runtime_unit_key") != "artifact:wcag_runtime:all"
+                or runtime_result.get("runtime_status") != "ok"
+                or runtime_result.get("result_status") != "ready"
+                or not isinstance(runtime_payload, dict)
+                or runtime_payload.get("operation") != "close-report"
+                or runtime_payload.get("result") != expected_closure
+                or closure.get("runtime_result_fingerprint")
+                != _wcag_runtime_result_fingerprint(runtime_result)
+                or closure.get("report_fingerprint") != report_fingerprint
+                or record.get("report_fingerprint") != report_fingerprint
+                or record.get("report_result_refs") != expected_report_refs
+                or record.get("report_criterion_evaluation_refs")
+                != expected_criterion_refs
+                or _wcag_json_path(directory, "report.md").read_text(encoding="utf-8")
+                != _render_wcag_formal_report(
+                    record, summary["results"], closure["report_closure_inputs"]
+                )
+            ):
+                raise ValueError("wcag_formal_report_state_corrupt")
+        return {
+            "status": "current",
+            "evaluation_ref": evaluation_ref,
+            "evaluation_revision": record["evaluation_revision"],
+            "evaluation": record,
+            "canonical_criterion_plan": plan,
+            "evaluation_directory": str(directory),
+        }
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        TypeError,
+        ValueError,
+        _LocalBaselineError,
+    ):
+        return {"status": "blocked", "reason": "wcag_evaluation_unavailable_or_corrupt"}
 
 
 def validate_wcag_plan_against_state(
@@ -2367,21 +1618,14 @@ def validate_wcag_plan_against_state(
 ) -> dict[str, Any]:
     try:
         normalized = _canonical_wcag_basis(canonical_criterion_plan)
-        record_basis = evaluation.get("canonical_plan_basis")
         if (
-            normalized["basis"] != record_basis
+            normalized["basis"] != evaluation.get("canonical_plan_basis")
             or normalized["criterion_evaluation_refs"]
             != evaluation.get("criterion_evaluation_refs")
             or normalized["criteria"] != evaluation.get("criterion_rows")
             or "sha256:" + content_identity(canonical_criterion_plan)
             != evaluation.get("canonical_plan_fingerprint")
-        ):
-            return {
-                "status": "conflict",
-                "reason": "canonical_wcag_plan_does_not_match_saved_current_scope",
-            }
-        if (
-            canonical_criterion_plan.get("evaluation_ref")
+            or canonical_criterion_plan.get("evaluation_ref")
             != evaluation.get("evaluation_ref")
             or canonical_criterion_plan.get("evaluation_revision")
             != evaluation.get("evaluation_revision")
@@ -2391,7 +1635,7 @@ def validate_wcag_plan_against_state(
         ):
             return {
                 "status": "conflict",
-                "reason": "canonical_wcag_plan_target_or_revision_mismatch",
+                "reason": "canonical_wcag_plan_does_not_match_saved_current_scope",
             }
     except (AttributeError, TypeError, ValueError):
         return {"status": "blocked", "reason": "canonical_wcag_plan_invalid"}
@@ -2449,84 +1693,144 @@ def _wcag_report_result_summary(
         }
     if set(actual) != set(expected):
         raise ValueError("wcag_report_result_set_incomplete")
-    summary = [actual[key] for key in sorted(actual)]
-    return {"results": summary, "fingerprint": "sha256:" + content_identity(summary)}
+    rows = [actual[key] for key in sorted(actual)]
+    return {"results": rows, "fingerprint": "sha256:" + content_identity(rows)}
 
 
 def _wcag_runtime_result_fingerprint(runtime_result: dict[str, Any]) -> str:
     return "sha256:" + content_identity(runtime_result)
 
 
-def _record_wcag_report_runtime_execution(
-    workflow_root: str | Path,
-    workflow_ref: str,
+def _verify_wcag_em_report_closure(
+    canonical_criterion_plan: dict[str, Any],
+    sample_results: list[dict[str, Any]],
+    closure_inputs: dict[str, Any],
+) -> dict[str, Any]:
+    required = {"required_steps", "step_outcomes", "example_coverage"}
+    allowed = required | {
+        "required_criterion_evaluation_refs",
+        "all_occurrence_requirements",
+        "accessible_output_closure",
+        "formal_conformance_inputs",
+    }
+    if not required.issubset(closure_inputs) or set(closure_inputs) - allowed:
+        return {"status": "blocked", "reason": "wcag_em_report_closure_inputs_invalid"}
+    scripts = (
+        Path(__file__).resolve().parents[2] / "wcag-conformance-evaluation" / "scripts"
+    )
+    module_path = scripts / "wcag_em_structure.py"
+    if not module_path.is_file():
+        return {"status": "blocked", "reason": "wcag_em_closure_helper_unavailable"}
+    module_name = "wcag_em_structure"
+    existing = sys.modules.get(module_name)
+    if (
+        getattr(existing, "__file__", None)
+        and Path(existing.__file__).resolve() != module_path.resolve()
+    ):
+        return {
+            "status": "blocked",
+            "reason": "wcag_em_closure_helper_identity_mismatch",
+        }
+    added = str(scripts) not in sys.path
+    if added:
+        sys.path.insert(0, str(scripts))
+    try:
+        structure = importlib.import_module(module_name)
+        closure = structure.close_report(
+            **closure_inputs,
+            sample_results=sample_results,
+            canonical_criterion_plan=canonical_criterion_plan,
+        )
+    except (AttributeError, ImportError, KeyError, OSError, TypeError, ValueError):
+        return {
+            "status": "blocked",
+            "reason": "wcag_em_report_closure_verification_failed",
+        }
+    finally:
+        if added:
+            try:
+                sys.path.remove(str(scripts))
+            except ValueError:
+                pass
+    return (
+        closure
+        if isinstance(closure, dict)
+        else {"status": "blocked", "reason": "wcag_em_report_closure_invalid"}
+    )
+
+
+def _render_wcag_formal_report(
+    record: dict[str, Any],
+    results: list[dict[str, Any]],
+    closure_inputs: dict[str, Any],
+) -> str:
+    lines = [
+        "# WCAG適合性評価報告",
+        "",
+        f"- 評価ref: `{record['evaluation_ref']}`",
+        f"- 評価revision: `{record['evaluation_revision']}`",
+        f"- 対象範囲ref: `{record['product_scope_ref']}`",
+        f"- WCAG: {record['wcag_version']} Level {record['level']}",
+        "- 評価工程closure: complete",
+        "",
+        "## 適合性基準結果",
+        "",
+        "| 基準ref | サンプル結果ref | 結果 | 現在性 |",
+        "| --- | --- | --- | --- |",
+    ]
+    for row in results:
+        lines.append(
+            f"| `{row['requirement_ref']}` | `{row['sample_result_ref']}` | {row['result']} | {row['freshness_status']} |"
+        )
+    lines.extend(
+        [
+            "",
+            "## WCAG-EM工程",
+            "",
+            f"必須工程: {', '.join(closure_inputs.get('required_steps', []))}",
+            "",
+            "この報告は評価結果と工程の記録です。適合主張・部分適合声明は別の正式判断です。",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def finalize_wcag_report(
+    evaluation_directory: str | Path,
     *,
-    expected_provider_revision: str,
     evaluation_ref: str,
     evaluation_revision: str,
     canonical_criterion_plan: dict[str, Any],
     sample_results: list[dict[str, Any]],
-    saved_workflow_state_runtime_result: dict[str, Any],
+    report_closure_inputs: dict[str, Any],
     wcag_runtime_result: dict[str, Any],
-    project_context_ref: str,
-    project_context_revision: str,
-    project_context_fingerprint: str,
-    workflow_state_root_content_identity: str,
 ) -> dict[str, Any]:
-    """Persist only the result produced by the owner-invoked WCAG runtime."""
-    current = read_sqlite_workflow_state(
-        workflow_root, workflow_ref, expected_revision=expected_provider_revision
+    """Validate saved WCAG inputs and persist one complete report JSON/Markdown set."""
+    saved = read_wcag_evaluation_state(
+        evaluation_directory, evaluation_ref, evaluation_revision=evaluation_revision
     )
-    if current.get("status") != "current":
+    if saved.get("status") != "current":
         return {
-            "status": current.get("status", "blocked"),
-            "reason": current.get("reason", "workflow_state_revision_changed"),
+            "status": "blocked",
+            "reason": saved.get("reason", "wcag_evaluation_unavailable"),
         }
-    evaluation = read_wcag_evaluation_state(
-        workflow_root,
-        workflow_ref,
-        evaluation_ref,
-        evaluation_revision=evaluation_revision,
-        project_context_ref=project_context_ref,
-        project_context_revision=project_context_revision,
-        project_context_fingerprint=project_context_fingerprint,
-        workflow_state_root_content_identity=workflow_state_root_content_identity,
-    )
-    if (
-        evaluation.get("status") != "current"
-        or evaluation.get("provider_revision") != expected_provider_revision
-    ):
+    record, saved_plan = saved["evaluation"], saved["canonical_criterion_plan"]
+    plan_check = validate_wcag_plan_against_state(record, canonical_criterion_plan)
+    if plan_check.get("status") != "current" or canonical_criterion_plan != saved_plan:
         return {
             "status": "conflict",
-            "reason": "wcag_evaluation_state_changed_before_runtime_record",
-        }
-    if evaluation["evaluation"].get("report_status") != "open":
-        return {"status": "blocked", "reason": "wcag_report_not_open"}
-    plan_check = validate_wcag_plan_against_state(
-        evaluation["evaluation"], canonical_criterion_plan
-    )
-    if plan_check.get("status") != "current":
-        return {
-            "status": plan_check.get("status", "blocked"),
-            "reason": plan_check.get("reason", "canonical_wcag_plan_invalid"),
+            "reason": "canonical_wcag_plan_not_current_saved_plan",
         }
     try:
-        result_summary = _wcag_report_result_summary(
-            evaluation["evaluation"], sample_results
-        )
+        result_summary = _wcag_report_result_summary(record, sample_results)
     except (KeyError, TypeError, ValueError):
         return {
             "status": "blocked",
             "reason": "wcag_report_result_set_incomplete_or_stale",
         }
-
-    saved_payload = (
-        saved_workflow_state_runtime_result.get("payload")
-        if isinstance(saved_workflow_state_runtime_result, dict)
-        else None
-    )
-    saved_read = (
-        saved_payload.get("result") if isinstance(saved_payload, dict) else None
+    closure = _verify_wcag_em_report_closure(
+        saved_plan, sample_results, report_closure_inputs
     )
     runtime_payload = (
         wcag_runtime_result.get("payload")
@@ -2536,811 +1840,116 @@ def _record_wcag_report_runtime_execution(
     runtime_result = (
         runtime_payload.get("result") if isinstance(runtime_payload, dict) else None
     )
-    runtime_dependency_rows = (
-        wcag_runtime_result.get("upstream_runtime_units")
-        if isinstance(wcag_runtime_result, dict)
-        else None
-    )
-    expected_saved_fingerprint = (
-        _wcag_runtime_result_fingerprint(saved_workflow_state_runtime_result)
-        if isinstance(saved_workflow_state_runtime_result, dict)
-        else None
-    )
-    matching_dependencies = [
-        row
-        for row in runtime_dependency_rows or []
-        if isinstance(row, dict)
-        and row.get("skill") == "qa-workflow"
-        and row.get("runtime_unit_key") == "artifact:workflow_runtime:all"
-    ]
     if (
-        not isinstance(saved_read, dict)
-        or saved_read.get("status") != "current"
-        or saved_read.get("workflow_ref") != workflow_ref
-        or saved_read.get("evaluation_ref") != evaluation_ref
-        or saved_read.get("evaluation_revision") != evaluation_revision
-        or saved_read.get("provider_revision") != expected_provider_revision
+        not isinstance(wcag_runtime_result, dict)
         or wcag_runtime_result.get("skill") != "wcag-conformance-evaluation"
         or wcag_runtime_result.get("runtime_unit_key") != "artifact:wcag_runtime:all"
         or wcag_runtime_result.get("runtime_status") != "ok"
-        or wcag_runtime_result.get("result_status") not in {"blocked", "unresolved"}
-        or wcag_runtime_result.get("deterministic_generated") is not True
-        or not isinstance(wcag_runtime_result.get("input_fingerprint"), str)
-        or not _SHA256_REF.fullmatch(wcag_runtime_result["input_fingerprint"])
-        or not isinstance(wcag_runtime_result.get("generation_fingerprint"), str)
-        or not _SHA256_REF.fullmatch(wcag_runtime_result["generation_fingerprint"])
-        or len(matching_dependencies) != 1
-        or matching_dependencies[0].get("generation_fingerprint")
-        != saved_workflow_state_runtime_result.get("generation_fingerprint")
-        or matching_dependencies[0].get("result_fingerprint")
-        != expected_saved_fingerprint
-        or not isinstance(runtime_result, dict)
+        or wcag_runtime_result.get("result_status") != "ready"
         or runtime_payload.get("operation") != "close-report"
-        or runtime_result.get("status") not in {"blocked", "pending-persistence"}
-        or not isinstance(runtime_result.get("report_closure_inputs"), dict)
+        or runtime_result != closure
+        or closure.get("status") != "complete"
     ):
-        return {"status": "blocked", "reason": "owner_wcag_runtime_result_invalid"}
-
-    if runtime_result.get("status") == "pending-persistence":
-        if (
-            wcag_runtime_result.get("result_status") != "unresolved"
-            or runtime_result.get("closure_status") != "complete"
-            or runtime_result.get("workflow_ref") != workflow_ref
-            or runtime_result.get("evaluation_ref") != evaluation_ref
-            or runtime_result.get("evaluation_revision") != evaluation_revision
-            or runtime_result.get("provider_revision") != expected_provider_revision
-            or runtime_result.get("canonical_plan_fingerprint")
-            != evaluation["evaluation"].get("canonical_plan_fingerprint")
-            or runtime_result.get("results_fingerprint")
-            != result_summary.get("fingerprint")
-            or runtime_result.get("criterion_evaluation_refs")
-            != evaluation["evaluation"].get("criterion_evaluation_refs")
-        ):
-            return {
-                "status": "blocked",
-                "reason": "owner_wcag_runtime_candidate_mismatch",
-            }
-    elif (
-        wcag_runtime_result.get("result_status") != "blocked"
-        or runtime_result.get("closure_status") == "complete"
-    ):
-        return {"status": "blocked", "reason": "owner_wcag_runtime_status_mismatch"}
-
-    run_ref = "WCAG-RUN-" + uuid.uuid4().hex
+        return {
+            "status": "blocked",
+            "reason": "owner_wcag_runtime_result_or_closure_invalid",
+        }
     runtime_fingerprint = _wcag_runtime_result_fingerprint(wcag_runtime_result)
-    run = {
-        "runtime_execution_ref": run_ref,
-        "workflow_ref": workflow_ref,
-        "evaluation_ref": evaluation_ref,
-        "evaluation_revision": evaluation_revision,
-        "source_provider_revision": expected_provider_revision,
-        "input_fingerprint": wcag_runtime_result["input_fingerprint"],
-        "generation_fingerprint": wcag_runtime_result["generation_fingerprint"],
-        "result_fingerprint": runtime_fingerprint,
-        "canonical_plan_fingerprint": evaluation["evaluation"][
-            "canonical_plan_fingerprint"
-        ],
-        "results_fingerprint": result_summary["fingerprint"],
-        "runtime_result": wcag_runtime_result,
-    }
-    state = current["state"]
-    record = dict(state["wcag_evaluations"][evaluation_ref])
-    record.setdefault("report_runtime_executions", [])
-    record.setdefault("current_report_runtime_execution_ref", None)
-    record.setdefault("report_runtime_execution_ref", None)
-    record["report_runtime_executions"] = [*record["report_runtime_executions"], run]
-    record["current_report_runtime_execution_ref"] = run_ref
-    state["wcag_evaluations"][evaluation_ref] = record
-    written = conditional_write_sqlite_workflow_state(
-        workflow_root, workflow_ref, expected_provider_revision, state
-    )
-    if written.get("status") != "written":
-        return {
-            "status": written.get("status", "blocked"),
-            "reason": written.get(
-                "reason", "wcag_runtime_record_conditional_write_failed"
-            ),
-        }
-    reread = read_wcag_evaluation_state(
-        workflow_root,
-        workflow_ref,
-        evaluation_ref,
-        evaluation_revision=evaluation_revision,
-        project_context_ref=project_context_ref,
-        project_context_revision=project_context_revision,
-        project_context_fingerprint=project_context_fingerprint,
-        workflow_state_root_content_identity=workflow_state_root_content_identity,
-    )
-    stored = next(
-        (
-            row
-            for row in reread.get("evaluation", {}).get("report_runtime_executions", [])
-            if isinstance(row, dict) and row.get("runtime_execution_ref") == run_ref
-        ),
-        None,
-    )
-    if (
-        reread.get("status") != "current"
-        or reread.get("provider_revision") != written.get("state_revision")
-        or reread.get("evaluation", {}).get("current_report_runtime_execution_ref")
-        != run_ref
-        or stored != run
-    ):
-        return {"status": "blocked", "reason": "wcag_runtime_record_reread_failed"}
-    return {
-        "status": "recorded",
-        "runtime_execution_ref": run_ref,
-        "provider_revision": reread["provider_revision"],
-        "runtime_result_status": wcag_runtime_result["result_status"],
-        "result_fingerprint": runtime_fingerprint,
-    }
-
-
-def _verify_wcag_em_report_closure(
-    evaluation: dict[str, Any],
-    canonical_criterion_plan: dict[str, Any],
-    sample_results: list[dict[str, Any]],
-    runtime_execution: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """Re-run the WCAG Skill's closure using the persisted owner runtime result."""
-    runtime_result = (
-        runtime_execution.get("runtime_result")
-        if isinstance(runtime_execution, dict)
-        else None
-    )
-    payload = (
-        runtime_result.get("payload") if isinstance(runtime_result, dict) else None
-    )
-    candidate = payload.get("result") if isinstance(payload, dict) else None
-    report_closure_inputs = (
-        candidate.get("report_closure_inputs") if isinstance(candidate, dict) else None
-    )
-    if not isinstance(report_closure_inputs, dict):
-        return {
-            "status": "blocked",
-            "reason": "current_saved_wcag_runtime_execution_required",
-        }
-    if (
-        runtime_result.get("skill") != "wcag-conformance-evaluation"
-        or runtime_result.get("runtime_unit_key") != "artifact:wcag_runtime:all"
-        or runtime_result.get("runtime_status") != "ok"
-        or runtime_result.get("result_status") != "unresolved"
-        or candidate.get("status") != "pending-persistence"
-        or candidate.get("closure_status") != "complete"
-        or runtime_execution.get("result_fingerprint")
-        != _wcag_runtime_result_fingerprint(runtime_result)
-        or runtime_execution.get("input_fingerprint")
-        != runtime_result.get("input_fingerprint")
-        or runtime_execution.get("generation_fingerprint")
-        != runtime_result.get("generation_fingerprint")
-        or runtime_execution.get("canonical_plan_fingerprint")
-        != evaluation.get("canonical_plan_fingerprint")
-    ):
-        return {
-            "status": "blocked",
-            "reason": "current_saved_wcag_runtime_execution_invalid",
-        }
-    required = {"required_steps", "step_outcomes", "example_coverage"}
-    allowed = required | {
-        "required_criterion_evaluation_refs",
-        "all_occurrence_requirements",
-        "accessible_output_closure",
-    }
-    if (
-        not required.issubset(report_closure_inputs)
-        or set(report_closure_inputs) - allowed
-    ):
-        return {"status": "blocked", "reason": "wcag_em_report_closure_inputs_invalid"}
-    report_closure_arguments = {
-        **report_closure_inputs,
-        "sample_results": sample_results,
-        "canonical_criterion_plan": canonical_criterion_plan,
-    }
-
-    scripts = (
-        Path(__file__).resolve().parents[2] / "wcag-conformance-evaluation" / "scripts"
-    )
-    module_path = scripts / "wcag_em_structure.py"
-    if not module_path.is_file():
-        return {"status": "blocked", "reason": "wcag_em_closure_helper_unavailable"}
-    module_name = "wcag_em_structure"
-    existing = sys.modules.get(module_name)
-    existing_path = getattr(existing, "__file__", None)
-    if (
-        existing_path is not None
-        and Path(existing_path).resolve() != module_path.resolve()
-    ):
-        return {
-            "status": "blocked",
-            "reason": "wcag_em_closure_helper_identity_mismatch",
-        }
-    script_path = str(scripts)
-    added_path = script_path not in sys.path
-    if added_path:
-        sys.path.insert(0, script_path)
-    try:
-        structure = importlib.import_module(module_name)
-        closure = structure.close_report(**report_closure_arguments)
-    except (AttributeError, ImportError, KeyError, OSError, TypeError, ValueError):
-        return {
-            "status": "blocked",
-            "reason": "wcag_em_report_closure_verification_failed",
-        }
-    finally:
-        if added_path:
-            try:
-                sys.path.remove(script_path)
-            except ValueError:
-                pass
-    if not isinstance(closure, dict) or closure.get("status") != "complete":
-        return {
-            "status": "blocked",
-            "reason": "wcag_em_report_closure_not_complete",
-            "closure_status": closure.get("status")
-            if isinstance(closure, dict)
-            else None,
-        }
-    return {"status": "complete"}
-
-
-def finalize_wcag_report(
-    workflow_root: str | Path,
-    workflow_ref: str,
-    *,
-    expected_provider_revision: str,
-    evaluation_ref: str,
-    evaluation_revision: str,
-    canonical_criterion_plan: dict[str, Any],
-    sample_results: list[dict[str, Any]],
-    runtime_execution_ref: str,
-    project_context_ref: str,
-    project_context_revision: str,
-    project_context_fingerprint: str,
-    workflow_state_root_content_identity: str,
-) -> dict[str, Any]:
-    """Persist completion only from the current owner-executed WCAG runtime result."""
-    if not _safe_stored_ref(runtime_execution_ref):
-        return {"status": "blocked", "reason": "wcag_runtime_execution_ref_required"}
-    current = read_sqlite_workflow_state(
-        workflow_root, workflow_ref, expected_revision=expected_provider_revision
-    )
-    if current.get("status") != "current":
-        return {
-            "status": current.get("status", "blocked"),
-            "reason": current.get("reason", "workflow_state_revision_changed"),
-        }
-    evaluation = read_wcag_evaluation_state(
-        workflow_root,
-        workflow_ref,
-        evaluation_ref,
-        evaluation_revision=evaluation_revision,
-        project_context_ref=project_context_ref,
-        project_context_revision=project_context_revision,
-        project_context_fingerprint=project_context_fingerprint,
-        workflow_state_root_content_identity=workflow_state_root_content_identity,
-    )
-    if (
-        evaluation.get("status") != "current"
-        or evaluation.get("provider_revision") != expected_provider_revision
-    ):
-        return {
-            "status": "conflict",
-            "reason": "wcag_evaluation_state_changed_before_report_close",
-        }
-    plan_check = validate_wcag_plan_against_state(
-        evaluation["evaluation"], canonical_criterion_plan
-    )
-    if plan_check.get("status") != "current":
-        return {
-            "status": plan_check.get("status", "blocked"),
-            "reason": plan_check.get("reason", "canonical_wcag_plan_invalid"),
-        }
-    try:
-        result_summary = _wcag_report_result_summary(
-            evaluation["evaluation"], sample_results
-        )
-    except (KeyError, TypeError, ValueError):
-        return {
-            "status": "blocked",
-            "reason": "wcag_report_result_set_incomplete_or_stale",
-        }
-    evaluation_record = evaluation["evaluation"]
-    executions = evaluation_record.get("report_runtime_executions", [])
-    runtime_execution = next(
-        (
-            row
-            for row in executions
-            if isinstance(row, dict)
-            and row.get("runtime_execution_ref") == runtime_execution_ref
-        ),
-        None,
-    )
-    source_revision_number = (
-        _provider_revision_number(runtime_execution.get("source_provider_revision"))
-        if runtime_execution
-        else None
-    )
-    current_revision_number = _provider_revision_number(expected_provider_revision)
-    if (
-        runtime_execution is None
-        or evaluation_record.get("current_report_runtime_execution_ref")
-        != runtime_execution_ref
-        or runtime_execution.get("workflow_ref") != workflow_ref
-        or runtime_execution.get("evaluation_ref") != evaluation_ref
-        or runtime_execution.get("evaluation_revision") != evaluation_revision
-        or source_revision_number is None
-        or current_revision_number != source_revision_number + 1
-        or runtime_execution.get("canonical_plan_fingerprint")
-        != evaluation_record.get("canonical_plan_fingerprint")
-        or runtime_execution.get("results_fingerprint")
-        != result_summary.get("fingerprint")
-    ):
-        return {
-            "status": "blocked",
-            "reason": "current_wcag_runtime_execution_required",
-        }
-    runtime_payload = runtime_execution.get("runtime_result", {}).get("payload")
-    candidate = (
-        runtime_payload.get("result") if isinstance(runtime_payload, dict) else None
-    )
-    if (
-        not isinstance(candidate, dict)
-        or candidate.get("workflow_ref") != workflow_ref
-        or candidate.get("evaluation_ref") != evaluation_ref
-        or candidate.get("evaluation_revision") != evaluation_revision
-        or candidate.get("provider_revision")
-        != runtime_execution.get("source_provider_revision")
-        or candidate.get("canonical_plan_fingerprint")
-        != evaluation_record.get("canonical_plan_fingerprint")
-        or candidate.get("results_fingerprint") != result_summary.get("fingerprint")
-        or candidate.get("criterion_evaluation_refs")
-        != evaluation_record.get("criterion_evaluation_refs")
-    ):
-        return {
-            "status": "blocked",
-            "reason": "current_wcag_runtime_candidate_mismatch",
-        }
-    closure_check = _verify_wcag_em_report_closure(
-        evaluation_record,
-        canonical_criterion_plan,
-        sample_results,
-        runtime_execution,
-    )
-    if closure_check.get("status") != "complete":
-        return {
-            "status": "blocked",
-            "reason": closure_check.get(
-                "reason", "wcag_em_report_closure_not_complete"
-            ),
-            "closure_status": closure_check.get("closure_status"),
-        }
     report_fingerprint = "sha256:" + content_identity(
         {
             "evaluation_ref": evaluation_ref,
             "evaluation_revision": evaluation_revision,
-            "canonical_plan_fingerprint": evaluation_record[
-                "canonical_plan_fingerprint"
-            ],
+            "canonical_plan_fingerprint": record["canonical_plan_fingerprint"],
             "results_fingerprint": result_summary["fingerprint"],
-            "runtime_execution_ref": runtime_execution_ref,
-            "runtime_result_fingerprint": runtime_execution["result_fingerprint"],
+            "runtime_result_fingerprint": runtime_fingerprint,
+            "closure": closure,
         }
     )
-    state = current["state"]
-    record = state["wcag_evaluations"][evaluation_ref]
     if record.get("report_status") == "complete":
-        if (
-            record.get("report_fingerprint") == report_fingerprint
-            and record.get("report_runtime_execution_ref") == runtime_execution_ref
-        ):
+        if record.get("report_fingerprint") == report_fingerprint:
             return {
                 "status": "complete",
-                "provider_revision": expected_provider_revision,
                 "evaluation_ref": evaluation_ref,
                 "evaluation_revision": evaluation_revision,
                 "report_fingerprint": report_fingerprint,
-                "runtime_execution_ref": runtime_execution_ref,
                 "idempotent": True,
             }
         return {"status": "conflict", "reason": "completed_wcag_report_is_immutable"}
     if record.get("report_status") != "open":
         return {"status": "blocked", "reason": "wcag_report_state_invalid"}
-    record["report_status"] = "complete"
-    record["report_fingerprint"] = report_fingerprint
-    record["report_result_refs"] = [
-        row["sample_result_ref"] for row in result_summary["results"]
-    ]
-    record["report_criterion_evaluation_refs"] = [
-        row["criterion_evaluation_ref"] for row in result_summary["results"]
-    ]
-    record["report_runtime_execution_ref"] = runtime_execution_ref
-    # Keep the saved record finite: no result narrative, DOM text, URL, or semantic prose is persisted.
-    state["wcag_evaluations"][evaluation_ref] = record
-    written = conditional_write_sqlite_workflow_state(
-        workflow_root, workflow_ref, expected_provider_revision, state
+    directory = Path(saved["evaluation_directory"])
+    result_document = {
+        "schema_version": "1",
+        "evaluation_ref": evaluation_ref,
+        "evaluation_revision": evaluation_revision,
+        "results": sample_results,
+        "results_fingerprint": result_summary["fingerprint"],
+    }
+    closure_document = {
+        "schema_version": "1",
+        "evaluation_ref": evaluation_ref,
+        "evaluation_revision": evaluation_revision,
+        "canonical_plan_fingerprint": record["canonical_plan_fingerprint"],
+        "results_fingerprint": result_summary["fingerprint"],
+        "runtime_result_fingerprint": runtime_fingerprint,
+        "report_fingerprint": report_fingerprint,
+        "closure": closure,
+        "report_closure_inputs": report_closure_inputs,
+    }
+    report_markdown = _render_wcag_formal_report(
+        record, result_summary["results"], report_closure_inputs
     )
-    if written.get("status") != "written":
+    for name, document in (
+        ("results.json", result_document),
+        ("runtime-result.json", wcag_runtime_result),
+    ):
+        saved_file = _write_wcag_json(directory, name, document)
+        if saved_file["status"] not in {"created", "existing"}:
+            return {
+                "status": "blocked",
+                "reason": saved_file.get("reason", "wcag_report_save_failed"),
+            }
+    saved_markdown = _write_wcag_text(directory, "report.md", report_markdown)
+    if saved_markdown["status"] not in {"created", "existing"}:
         return {
-            "status": written.get("status", "blocked"),
-            "reason": written.get("reason", "workflow_state_conditional_write_failed"),
+            "status": "blocked",
+            "reason": saved_markdown.get("reason", "wcag_report_save_failed"),
         }
-    reread = read_wcag_evaluation_state(
-        workflow_root,
-        workflow_ref,
-        evaluation_ref,
-        evaluation_revision=evaluation_revision,
-        project_context_ref=project_context_ref,
-        project_context_revision=project_context_revision,
-        project_context_fingerprint=project_context_fingerprint,
-        workflow_state_root_content_identity=workflow_state_root_content_identity,
+    saved_closure = _write_wcag_json(directory, "report-closure.json", closure_document)
+    if saved_closure["status"] not in {"created", "existing"}:
+        return {
+            "status": "blocked",
+            "reason": saved_closure.get("reason", "wcag_report_closure_save_failed"),
+        }
+    record = dict(record)
+    record.update(
+        {
+            "report_status": "complete",
+            "report_fingerprint": report_fingerprint,
+            "report_result_refs": [
+                row["sample_result_ref"] for row in result_summary["results"]
+            ],
+            "report_criterion_evaluation_refs": [
+                row["criterion_evaluation_ref"] for row in result_summary["results"]
+            ],
+        }
     )
-    verified = (
-        reread.get("status") == "current"
-        and reread.get("evaluation", {}).get("report_status") == "complete"
+    record_saved = _write_wcag_json(directory, "evaluation.json", record, replace=True)
+    if record_saved.get("status") != "written":
+        return {"status": "blocked", "reason": "wcag_report_status_save_failed"}
+    verified = read_wcag_evaluation_state(
+        directory, evaluation_ref, evaluation_revision=evaluation_revision
     )
-    verified = (
-        verified
-        and reread.get("evaluation", {}).get("report_fingerprint") == report_fingerprint
-    )
-    verified = (
-        verified
-        and reread.get("evaluation", {}).get("report_runtime_execution_ref")
-        == runtime_execution_ref
-    )
-    verified = verified and reread.get("provider_revision") == written.get(
-        "state_revision"
-    )
-    if not verified:
-        return {"status": "blocked", "reason": "wcag_report_close_reread_failed"}
+    if (
+        verified.get("status") != "current"
+        or verified["evaluation"].get("report_fingerprint") != report_fingerprint
+    ):
+        return {"status": "blocked", "reason": "wcag_report_save_verification_failed"}
     return {
         "status": "complete",
-        "provider_revision": reread["provider_revision"],
         "evaluation_ref": evaluation_ref,
         "evaluation_revision": evaluation_revision,
         "report_fingerprint": report_fingerprint,
-        "runtime_execution_ref": runtime_execution_ref,
+        "evaluation_directory": str(directory),
         "idempotent": False,
-    }
-
-
-def _claim_path(
-    workflow_state_root: str | Path, workflow_ref: str, operation_ref: str
-) -> Path:
-    digest = content_identity(
-        {"workflow_ref": workflow_ref, "operation_ref": operation_ref}
-    )
-    return Path(workflow_state_root) / "claims" / f"{digest}.json"
-
-
-def _validate_claim_details(value: Any) -> dict[str, Any]:
-    """Validate pre-start facts; caller must independently verify their sources."""
-    required = {
-        "owner_skill",
-        "scope_ref",
-        "operation_type",
-        "target_ref",
-        "source_revisions",
-        "artifact_revisions",
-        "expected_revision",
-        "approval_ref",
-        "permission_scope",
-        "resume_owner",
-    }
-    if not isinstance(value, dict) or set(value) != required:
-        raise ValueError("claim_details_schema_invalid")
-
-    def ref(value: Any, field: str, *, optional: bool = False) -> str | None:
-        if value is None and optional:
-            return None
-        if (
-            not isinstance(value, str)
-            or not value.strip()
-            or len(value) > 512
-            or any(
-                ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF
-                for char in value
-            )
-        ):
-            raise ValueError(f"claim_details_{field}_invalid")
-        return value
-
-    validated = {
-        name: ref(value[name], name)
-        for name in (
-            "owner_skill",
-            "scope_ref",
-            "operation_type",
-            "target_ref",
-            "resume_owner",
-        )
-    }
-    for name in ("expected_revision", "approval_ref", "permission_scope"):
-        validated[name] = ref(value[name], name, optional=True)
-    for name in ("source_revisions", "artifact_revisions"):
-        rows = value[name]
-        if not isinstance(rows, list) or len(rows) > 256:
-            raise ValueError(f"claim_details_{name}_invalid")
-        identities: set[str] = set()
-        normalized = []
-        for row in rows:
-            if not isinstance(row, dict) or set(row) != {"ref", "revision"}:
-                raise ValueError(f"claim_details_{name}_invalid")
-            artifact_ref = ref(row["ref"], f"{name}_ref")
-            revision = ref(row["revision"], f"{name}_revision")
-            if artifact_ref in identities:
-                raise ValueError(f"claim_details_{name}_duplicate")
-            identities.add(artifact_ref)
-            normalized.append({"ref": artifact_ref, "revision": revision})
-        validated[name] = sorted(normalized, key=lambda row: row["ref"])
-    if not validated["source_revisions"]:
-        raise ValueError("claim_details_source_revisions_required")
-    return validated
-
-
-def claim_mutable_operation(
-    workflow_state_root: str | Path,
-    workflow_ref: str,
-    operation_ref: str,
-    *,
-    operation_details: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Persist a mandatory detailed pre-start claim, then independently reread it.
-
-    Existing detail-free claims are readable for migration but may never
-    authorize a new side effect. This is not approval authentication.
-    """
-    if operation_details is None:
-        return {
-            "status": "blocked",
-            "may_start": False,
-            "reason": "operation_details_required",
-        }
-    try:
-        ref = _local_baseline_identity(workflow_ref)
-        if (
-            not isinstance(operation_ref, str)
-            or not operation_ref.strip()
-            or len(operation_ref) > 512
-            or any(
-                ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF
-                for char in operation_ref
-            )
-        ):
-            raise ValueError("operation_ref_invalid")
-        details = (
-            _validate_claim_details(operation_details)
-            if operation_details is not None
-            else None
-        )
-        root = _local_baseline_root(workflow_state_root, create=True)
-        _ensure_local_directory(root / "claims", reason="workflow_claim_root")
-        target = _claim_path(root, ref, operation_ref)
-        claim = {
-            "workflow_ref": ref,
-            "operation_ref": operation_ref,
-            "status": "claimed",
-        }
-        if details is not None:
-            claim["operation_details"] = details
-        raw = _json_bytes(claim)
-        if len(raw) > 2 * 1024 * 1024:
-            raise ValueError("claim_limit_exceeded")
-        result = create_if_absent(target, raw)
-        if result["status"] == "created":
-            try:
-                _assert_local_regular_file(target, "workflow_claim")
-                stored = target.read_bytes()
-            except (OSError, _LocalBaselineError):
-                return {
-                    "status": "blocked",
-                    "may_start": False,
-                    "reason": "claim_readback_failed",
-                }
-            if stored != raw:
-                return {
-                    "status": "blocked",
-                    "may_start": False,
-                    "reason": "claim_readback_mismatch",
-                }
-            return {
-                **result,
-                "status": "claim_acquired",
-                "may_start": True,
-                "claim_revision": "sha256:" + hashlib.sha256(stored).hexdigest(),
-            }
-        if result["status"] == "conflict":
-            return {
-                **result,
-                "status": "blocked",
-                "may_start": False,
-                "reason": "operation_already_claimed; inspect_owner_execution_and_cleanup",
-            }
-        return {**result, "may_start": False}
-    except OSError:
-        return {
-            "status": "blocked",
-            "may_start": False,
-            "reason": "claim_storage_unavailable",
-        }
-    except (_LocalBaselineError, ValueError, TypeError) as exc:
-        reason = exc.reason if isinstance(exc, _LocalBaselineError) else str(exc)
-        return {"status": "blocked", "may_start": False, "reason": reason}
-
-
-def read_mutable_operation_claim(
-    workflow_state_root: str | Path,
-    workflow_ref: str,
-    operation_ref: str,
-    *,
-    expected_claim_revision: str | None = None,
-) -> dict[str, Any]:
-    """Read a persisted claim in a fresh session without restarting its action."""
-    try:
-        ref = _local_baseline_identity(workflow_ref)
-        if not isinstance(operation_ref, str) or not operation_ref.strip():
-            raise ValueError("operation_ref_invalid")
-        root = _local_baseline_root(workflow_state_root, create=False)
-        target = _claim_path(root, ref, operation_ref)
-        _assert_local_regular_file(target, "workflow_claim")
-        with target.open("rb") as stream:
-            raw = stream.read(2 * 1024 * 1024 + 1)
-        if len(raw) > 2 * 1024 * 1024:
-            raise ValueError("claim_limit_exceeded")
-        record = json.loads(raw.decode("utf-8"))
-        if (
-            not isinstance(record, dict)
-            or set(record)
-            not in (
-                {"workflow_ref", "operation_ref", "status"},
-                {"workflow_ref", "operation_ref", "status", "operation_details"},
-            )
-            or record.get("workflow_ref") != ref
-            or record.get("operation_ref") != operation_ref
-            or record.get("status") != "claimed"
-            or raw != _json_bytes(record)
-        ):
-            raise ValueError("claim_identity_or_contents_invalid")
-        if "operation_details" in record:
-            _validate_claim_details(record["operation_details"])
-        revision = "sha256:" + hashlib.sha256(raw).hexdigest()
-        if expected_claim_revision is not None and expected_claim_revision != revision:
-            return {
-                "status": "conflict",
-                "may_start": False,
-                "reason": "claim_revision_changed",
-                "current_revision": revision,
-            }
-        return {
-            "status": "current",
-            "may_start": False,
-            "workflow_ref": ref,
-            "operation_ref": operation_ref,
-            "claim_revision": revision,
-            "operation_details": record.get("operation_details"),
-        }
-    except (_LocalBaselineError, OSError, UnicodeError, ValueError, TypeError) as exc:
-        reason = (
-            exc.reason if isinstance(exc, _LocalBaselineError) else "claim_unreadable"
-        )
-        return {"status": "blocked", "may_start": False, "reason": reason}
-
-
-def recover_claim(
-    *,
-    owner_source_state: str | None,
-    cleanup_confirmed: bool,
-    expected_claim_revision: str | None,
-    native_atomic_conditional_release: bool,
-) -> dict[str, Any]:
-    if (
-        owner_source_state != "not_started"
-        or not cleanup_confirmed
-        or not expected_claim_revision
-    ):
-        return {"status": "blocked", "reason": "owner_execution_or_cleanup_unverified"}
-    if not native_atomic_conditional_release:
-        return {"status": "blocked", "reason": "atomic_claim_release_unavailable"}
-    # No selected owner provider can atomically release the claim.
-    return {
-        "status": "blocked",
-        "may_start": False,
-        "reason": "claim_release_provider_not_connected",
-        "expected_revision": expected_claim_revision,
-    }
-
-
-def reserve_shared_resource(
-    reservation_root: str | Path,
-    resource_ref: str,
-    workflow_ref: str,
-    *,
-    native_atomic_conditional_release: bool,
-    isolated: bool = False,
-    external_reservation: str | None = None,
-    external_reservation_acquired: bool = False,
-    external_reservation_revision: str | None = None,
-) -> dict[str, Any]:
-    if isolated:
-        return {"status": "not_required", "reason": "isolated_resource"}
-    if external_reservation and external_reservation_acquired:
-        if (
-            not isinstance(external_reservation_revision, str)
-            or not external_reservation_revision.strip()
-        ):
-            return {
-                "status": "blocked",
-                "reason": "external_reservation_revision_missing",
-            }
-        # An asserted acquisition and revision are not verified provider state.
-        # Return the references for independent owner readback, never permission.
-        return {
-            "status": "blocked",
-            "reason": "external_reservation_readback_required",
-            "reservation_ref": external_reservation,
-            "owner_workflow_ref": workflow_ref,
-            "provider": "unverified_external_reservation",
-            "reservation_revision": external_reservation_revision,
-        }
-    if external_reservation:
-        return {"status": "blocked", "reason": "external_reservation_not_confirmed"}
-    if not native_atomic_conditional_release:
-        return {"status": "blocked", "reason": "atomic_conditional_release_unavailable"}
-    # Capability flags do not constitute a project-level provider selection.
-    return {"status": "blocked", "reason": "reservation_provider_not_selected"}
-
-
-def release_shared_resource(
-    *,
-    current_workflow_ref: str,
-    expected_workflow_ref: str,
-    expected_reservation_revision: str | None,
-    current_reservation_revision: str | None,
-    native_atomic_conditional_release: bool,
-    owner_state_verified: bool = False,
-    owner_execution_state: str | None = None,
-    cleanup_confirmed: bool = False,
-) -> dict[str, Any]:
-    if current_workflow_ref != expected_workflow_ref:
-        return {"status": "blocked", "reason": "reservation_owner_mismatch"}
-    if (
-        not owner_state_verified
-        or owner_execution_state not in {"not_started", "complete"}
-        or not cleanup_confirmed
-    ):
-        return {"status": "blocked", "reason": "owner_execution_or_cleanup_unverified"}
-    if (
-        not expected_reservation_revision
-        or expected_reservation_revision != current_reservation_revision
-    ):
-        return {"status": "conflict", "reason": "reservation_revision_mismatch"}
-    if not native_atomic_conditional_release:
-        return {"status": "blocked", "reason": "atomic_conditional_release_unavailable"}
-    # Owner/cleanup flags are caller assertions, not authenticated provider evidence.
-    # The selected owner provider must perform its own conditional release.
-    return {"status": "blocked", "reason": "reservation_release_provider_not_connected"}
-
-
-def partial_update_decision(
-    *,
-    owner_boundary_defined: bool,
-    same_target_identity: bool,
-    update_scopes_disjoint: bool,
-    upstream_dependencies_unchanged: bool,
-    native_atomic_conditional_write: bool,
-    expected_revision: str | None,
-) -> dict[str, Any]:
-    if not all(
-        (
-            owner_boundary_defined,
-            same_target_identity,
-            update_scopes_disjoint,
-            upstream_dependencies_unchanged,
-            native_atomic_conditional_write,
-            expected_revision,
-        )
-    ):
-        return {"status": "blocked", "reason": "partial_update_contract_not_proven"}
-    return {
-        "status": "conditional_write_required",
-        "expected_revision": expected_revision,
     }

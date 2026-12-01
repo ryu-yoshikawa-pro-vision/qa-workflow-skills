@@ -1,0 +1,10 @@
+[
+  {
+    "query": "保存済みrunを計画の予定件数と比べ、進捗の遅れ、残作業、対処が必要なproject riskを追跡してください。",
+    "should_trigger": true
+  },
+  {
+    "query": "各ownerの結果を横断してread-only集計し、結果snapshotと取得漏れを報告してください。",
+    "should_trigger": false
+  }
+]

@@ -21,7 +21,7 @@ CONFIG = {
         None,
         "all",
         "direct",
-        "analysis-entities-v1",
+        "analysis-entities-v2",
         "skills/test-analysis/scripts/analysis_entities.py",
     ),
     "risk_matrix": (

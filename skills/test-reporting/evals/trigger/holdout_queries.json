@@ -1,0 +1,10 @@
+[
+  {
+    "query": "全ownerの実施結果を計画対象に照合し、未取得分とcleanup statusを含む統合QA報告を作ってください。",
+    "should_trigger": true
+  },
+  {
+    "query": "障害をreleaseしてよいか、リスクを受け入れて承認する判断をしてください。",
+    "should_trigger": false
+  }
+]

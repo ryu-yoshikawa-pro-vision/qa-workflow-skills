@@ -108,14 +108,12 @@ class ManagementRuntimeTests(unittest.TestCase):
             "owner": "test-management",
             "scope": packet["scope"],
             "artifact_ref": packet["artifact_ref"],
-            "revision": packet["revision"],
             "content_hash": self.stored_hash(packet),
         }
         request = {
             "operation": "validate_readback",
             "candidate_artifact": packet,
             "readback": readback,
-            "expected_revision": packet["revision"],
         }
         request.update(overrides)
         return request
@@ -173,7 +171,7 @@ class ManagementRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(result["storage_content_sha256"], self.stored_hash(packet))
         self.assertEqual(
-            result["provider_authenticity"], "not_established_by_this_validator"
+            result["readback_authenticity"], "not_established_by_this_validator"
         )
 
     def test_impact_is_current_when_every_planned_source_matches(self) -> None:
@@ -188,7 +186,7 @@ class ManagementRuntimeTests(unittest.TestCase):
         self.assertEqual((result["status"], result["valid"]), ("current", True))
         self.assertEqual(result["stale_source_ids"], [])
 
-    # Tampering, revision and provider readback.
+    # Tampering and current-file readback.
 
     def test_tampered_stored_content_fails_readback(self) -> None:
         packet = self.packet()
@@ -198,29 +196,14 @@ class ManagementRuntimeTests(unittest.TestCase):
         self.assertEqual((result["status"], result["valid"]), ("blocked", False))
         self.assertIn("readback_hash_mismatch", self.codes(result))
 
-    def test_expected_revision_mismatch_none_empty_and_missing_are_refused(
-        self,
-    ) -> None:
+    def test_provider_revision_fields_are_not_a_readback_contract(self) -> None:
         packet = self.packet()
-        mismatch = self.call(
-            self.readback_request(packet, expected_revision="tm-rev-9999")
-        )
-        self.assertEqual(mismatch["valid"], False)
-        self.assertIn("readback_revision_mismatch", self.codes(mismatch))
-        for value in (None, "", "   "):
-            with self.subTest(expected_revision=value):
-                code, _, result = self.call_raw(
-                    json.dumps(
-                        self.readback_request(packet, expected_revision=value)
-                    ).encode()
-                )
-                self.assertEqual(code, 0)
-                self.assertEqual(result["valid"], False)
-                self.assertEqual(result["status"], "blocked")
-        missing = self.readback_request(packet)
-        del missing["expected_revision"]
-        result = self.call(missing)
+        request = self.readback_request(packet)
+        request["expected_revision"] = packet["revision"]
+        request["readback"]["revision"] = packet["revision"]
+        result = self.call(request)
         self.assertEqual((result["valid"], result["status"]), (False, "blocked"))
+        self.assertIn("request_schema", self.codes(result))
 
     def test_readback_from_other_scope_artifact_or_owner_is_refused(self) -> None:
         packet = self.packet()

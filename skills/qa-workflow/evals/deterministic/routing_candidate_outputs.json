@@ -1045,5 +1045,55 @@
     "overall": "実行中",
     "targets": {},
     "states": {}
+  },
+  {
+    "id": "WF-PROCESS-019",
+    "start": "context-signal-audit",
+    "final": "context-signal-audit",
+    "skills": [
+      "context-signal-audit"
+    ],
+    "overall": "実行中",
+    "targets": {},
+    "states": {}
+  },
+  {
+    "id": "WF-PROCESS-020",
+    "start": "context-rule-synthesis",
+    "final": "question-analysis",
+    "skills": [
+      "context-rule-synthesis",
+      "spec-analysis",
+      "question-analysis"
+    ],
+    "overall": "実行中",
+    "targets": {},
+    "states": {}
+  },
+  {
+    "id": "WF-PROCESS-021",
+    "start": "spec-analysis",
+    "final": "test-analysis",
+    "skills": [
+      "spec-analysis",
+      "test-analysis"
+    ],
+    "overall": "実行中",
+    "targets": {
+      "test-analysis": "テスト分析"
+    },
+    "final_target": "テスト分析",
+    "states": {}
+  },
+  {
+    "id": "WF-PROCESS-022",
+    "start": "test-requirements-analysis",
+    "final": "test-requirements-analysis",
+    "skills": [
+      "test-requirements-analysis"
+    ],
+    "overall": "実行中",
+    "targets": {},
+    "states": {}
   }
 ]

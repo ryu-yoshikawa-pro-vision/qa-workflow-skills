@@ -1,6 +1,6 @@
 ---
 name: qa-workflow
-description: 新規・変更機能のQA設計と要求されたE2E工程に加え、Regression / Exploration / QA Knowledgeを含む複合QA workflowの開始点、既存成果物の再利用、routing、停止・再開、修正確認を成果物ベースで判断する。workflowを複数Skillへ接続するときに使用する。
+description: 「既存Playwright testを修正して」や既存TCをPlaywrightでE2E化する依頼など、対象選定やinspection根拠が未提示の単独依頼では最初に使用し、範囲・根拠・順序を決めてownerへhandoffする。E2E対象選定・画面inspectionからPlaywright実装・修復・実行までの複合workflow、Regression / Exploration / QA Knowledgeの再利用、局所停止・再開も扱う。対象と観測事実が確定しowner内の実行だけを求める場合はownerへ直接渡す。
 ---
 
 # QAワークフロー
@@ -8,7 +8,7 @@ description: 新規・変更機能のQA設計と要求されたE2E工程に加�
 ## 実行契約
 
 1. 本Skillはオーケストレーションだけを担当し、工程固有ロジックを再定義しません。
-2. ユーザー要求、要求成果物、対象範囲から最も早い開始Skillを判断します。作業の最初に既存のworkflow stateと成果物を読み、記録された入力revision（製品commit・仕様書の版など）が現在と同一なら保存済み成果物を再利用して再生成しません。入力が変わった範囲だけを再実行し、再利用・再実行の別と、中断・再開の事実をworkflow stateへ記録します。
+2. ユーザー要求、要求成果物、対象範囲から最も早い開始Skillを判断します。継続・再開依頼では既存workflow state（存在する場合）と成果物を読み、依頼・source・意味上の依存・現在性から再利用可否を判断します。単発作業にstateを要求せず、stateがない場合は元依頼と実成果物から再開可能な情報を確認します。入力が変わった範囲だけを再実行し、必要な未完了情報だけを既存stateへ記録します。
 3. 必要Skillが利用できない、または担当Skillの必須入力が不足する場合は、そのSkillが必要な範囲だけをブロック中として扱います。
 4. 上流成果物の意味が変わった場合は、影響する下流だけを`要再検証`へ戻します。
 5. Skillを参照するときは正規Skill名を使い、番号だけの参照は使用しません。
@@ -16,17 +16,18 @@ description: 新規・変更機能のQA設計と要求されたE2E工程に加�
 7. 案件固有情報を新規整理する場合は必要に応じて`assets/project-context-template.md`を利用できます。
 8. ワークフロー状態を明示する必要がある場合だけ`assets/workflow-state-template.md`を使用します。
 9. 同一Skillを複数用途で使う場合は、状態を`Skill + 対象 / 実行範囲`で識別し、開始・最終・再開の対象も正規値で保持します。
-10. 案件配置・機能ID・QA要求・方式・計画・欠陥・統合報告・活動評価は各担当Skillへroutingし、本Skillで判断しません。`workflow_runtime.py`にowner verifierが登録されていないSkillのscopeは`unverified_scopes`として残し、Skill名がroutingに載っていることや担当Skillの自己申告だけで完了扱いしません。
+10. 案件配置・機能ID・QA要求・方式・計画・欠陥・統合報告・活動評価は各担当Skillへroutingし、本Skillで工程固有の判断をしません。`workflow_runtime.py`は機械検証が必要な登録scopeだけを検証します。その他のscopeは担当Skillの実成果物・意味上の完了条件をqa-workflowが元依頼と照合し、未登録を理由に一律blockedへしません。
 11. E2E固有のlocator、Playwrightコード、実行command、原因分析、報告再解釈は担当E2E Skillへ委譲します。本SkillはE2Eを要求しない既存経路も維持します。
 12. ワークフロー完了と全E2EテストPASSを同一視しません。必要な実行・分析・報告・cleanup確認・再検証が完了しているかで判定します。
-13. 最終出力前に、実際に利用した入力が本Skillの入力契約を満たし、停止条件に該当する未解決状態がないか確認します。あわせて、生成したオーケストレーション成果物へ本Skill自身の出力契約・品質ゲートを適用して自己検証します。明白かつ局所的で新しい工程固有の判断を必要としないオーケストレーション契約違反だけを最大1回修正し、修正後は修正箇所を含めて最終確認します。仕様根拠不足、上流判断不足、他Skillの工程固有ロジックが必要な問題は推測補完せず既存の停止条件・ブロック中・ルーティングに従います。最終確認後も本Skill自身のオーケストレーション契約違反が残り、既存の停止条件・ブロック中・ルーティングに該当しない場合は2回目の自動修正を行わず、その成果物を契約適合済み・完成済みとして扱わず、現在残る契約上の制約だけを明示します。自己検証でも他Skillの工程固有ロジックを再判定・再設計せず、自己検証の経緯や修正回数は出力しません。
+13. 最終出力前に、入力・停止条件・成果物を本Skillの契約に照らして確認します。明白かつ局所的で工程固有判断の不要な違反のみ1回修正し、修正箇所も再確認します。根拠不足や他Skill固有の問題は補完せず既存停止・ブロック・ルーティングに従います。残存違反は完了扱いせず制約を示し、自己検証の経緯・回数は出力しません。
 
 ## 横断コンテキスト分析
 
-- 単一の仕様・決定・承認済みASM・実装確認・探索成果物から、中立な観察signalの抽出、範囲の訂正、batch再利用を求められた場合は`context-signal-audit`へroutingします。
-- 別workflowのsignal・候補・Authority・回答・Knowledgeを横断する法則性分析、新機能QA開始時の再利用、重大反例や下流設計前の再評価は`context-rule-synthesis`へroutingします。A実行のたびにBを自動起動しません。
+- 利用者が無効化した場合はA/Bを起動しません。非保存指定がある場合は新規永続成果物を作らず、既存知識の参照と許可された一時分析だけを行います。明示された対象・範囲・必須/補助の指定はそのまま適用します。
+- 通常の資料参照ではA/Bを起動しません。未指定でも、後続workflowで再利用する価値がある単一sourceの観察が必要なら`context-signal-audit`（A）を補助として起動します。複数source/workflowの法則、反例、差異条件を分析しないとQA判断が不足する場合は`context-rule-synthesis`（B）を補助として起動します。
+- 有効なKnowledge・過去合意・既存batchの参照で足りる場合は再分析しません。Aの後にBを無条件起動しません。分析がなければ必須成果物を成立させられない場合だけ、開始前に必須scopeとして登録します。
 - 両Skillの候補は仮説であり、期待仕様・正式Product Risk・テスト期待結果へ昇格させません。Authorityは`spec-analysis`、未知事項は`question-analysis`、調査は対応する既存調査ownerへ渡します。
-- モードが無効 / 未指定なら起動しません。補助モードの未設定・失敗は既存workflow完了を破壊せず、必須モードの未設定・不完全・認可不足はrequested scopeに残して該当範囲をblockedにします。単体実行も既存owner verifierと保存・認可条件を満たした範囲だけ正式完了とします。
+- 補助分析の保存先不明・失敗は、その分析の制約を示して独立したQAを継続します。必須分析の根拠不足・保存不能・検証未達は該当scopeを未完了にします。単体利用でも担当Skillの既存保存・readback・owner検証契約を守ります。
 - A試行とB run refは既存workflow stateへ記録します。指定されたrootにOS権限でアクセスできる場合、通常保存は既存ファイル操作で行い、専用認証hostや保存ごとの承認を要求しません。root不明・書込権限不足・必要な共有/外部owner認可の不足は該当scopeだけを未完了にし、独立した調査を続けます。
 
 ## 決定論的runtime統合
@@ -34,9 +35,11 @@ description: 新規・変更機能のQA設計と要求されたE2E工程に加�
 本Skillは工程固有generatorを再実装せず、対象scopeが1件以上ある場合だけ担当Skillのruntime dispatch結果を統合します。scope 0ではruntimeをdispatchせず、既存のworkflow契約を維持します。統合するMachine Runtime Input / ResultとMachine Entityは、Skill名・runtime unit・Model Key・stable ID・fingerprint・freshnessを持つ機械証拠です。
 
 `workflow_runtime.py`へのnormalized inputは、既存workflow stateと同じcanonical UUIDの`workflow_ref`を必須で渡します。Result payloadも同じ値を返し、別workflowのevidence混在を許しません。
-`workflow_runtime.py`へ渡す`requested_scopes`（各要素は`skill / target / execution_range / requirement`）は、今回の最終判定で必要なscope集合です。未宣言・空は完了不可（`required_scopes_undeclared`）です。Context A/Bを含む場合、開始時に受け付けた元要求は既存workflow stateに固定して保存します。仮targetから実artifact refへ具体化した後は、そのstate対応とowner検証から導ける実scope集合を最終runtime入力へ渡します。元要求はstateから削除せず、対応がない要求を最終集合から黙って落としません。要求集合に含まれる`required` scopeの欠落は`required_scope_missing`、`excluded_by_approval`は、承認の照合手段（承認provider）が定義されるまで対象外として確定しません。該当scopeは必須のまま残り、placeholderや欠落は`approval_ref_missing`、具体的な参照は`approval_unverifiable`として`unverified_exclusions`に出ます（完了不可）。`approval_ref`の形式があっても承認済みとして扱わず、真正性・対象scope・revision・承認状態は`workflow_runtime.py`が確認しません。再開条件と検証の範囲は`references/guidance.md`の「要求集合と「省略」」を参照します。要求外のSkillを推論で追加せず、状態値「省略」の定義は`references/guidance.md`の「要求集合と「省略」」に従います。
+`workflow_runtime.py`へ渡す`started_requested_scopes`は実行前に確定した機械検証必須scopeの独立した開始集合、`requested_scopes`は今回の最終判定集合です（各要素は`skill / target / execution_range / requirement`）。開始集合は元依頼・既存計画・既存workflow stateから作り、最終集合から再構築しません。Context A/Bだけの要求は、既存context stateの開始時要求mappingと実batch/run readbackを独立照合元として使えます。他の機械検証scopeで開始集合を確認できない場合は完了判定を通しません。最終集合から開始scopeを削除するには対象・理由・影響を伴う明示変更記録が必要で、追加scopeにも既存の`added`/`reinstated`契約を適用します。Context A/Bの仮targetから実artifact refへの具体化は、既存context stateの要求mappingとreadbackで照合します。元要求は削除せず、対応がない要求を黙って落としません。再開条件は`references/guidance.md`の「要求集合と「省略」」に従います。要求外のSkillを推論で機械検証へ追加せず、状態値「省略」は明示された要求範囲に対してだけ使います。
 
-context A/Bが必須scopeに含まれるworkflowでは、最初のcontext処理前に同じ`workflow_ref`・指定artifact rootで`context_workflow_state.py register-requested-scopes`を呼び、開始時の全要求集合とA/Bの要求契約を既存stateへ保存します。既に初期stateへ保存済みなら同一内容の登録を再利用します。A契約には元source ref、既知ならrevision/hash、要求範囲、観測条件を、B契約には開始時のoperation input、analysis scope、target batch refsを固定します。識別可能な未確定要求は開始contractと元`request_scope`を保持したまま、他要求のattempt/run後でも既知情報を具体化できます。Aの取得で判明したrevision/hashはstate CASと同じ更新内でcontractへ確定します。Bの要求には同一workflow・同一artifact rootのrequired A attemptで保存され、ref/revision/hashを独立readbackしたbatchだけを後から追加できます。既存の開始条件を維持し、source置換、scope/range縮小、観測/調査条件変更、確定済みversionの上書きは拒否します。古い開始contractの再送は現在の具体化を巻き戻しません。A attemptの`request_scope`、B run groupの`request_scopes`と各runの開始時input/target snapshotには開始時の元scope identityを残し、仮targetを実refへ具体化した後はstateの要求mappingと実readbackに対応するartifact scopeを最終`requested_scopes`と`workflow_scopes`へ渡します。
+Context A/B以外の開始scopeも、仮targetから実artifact refへ具体化する場合は、最終要求行に`scope_change_action: concretized`、開始時の`original_target`（nullを含む）、具体的な変更参照・理由・影響を記録します。開始要求から最終scopeへの対応は一対一で、最終`workflow_scopes`にある実refとowner検証結果も一致する必要があります。
+
+context A/Bが必須scopeに含まれるworkflowでは、最初のcontext処理前に同じ`workflow_ref`・指定artifact rootで`context_workflow_state.py register-requested-scopes`を呼び、開始時の全要求集合とA/Bの要求契約を既存stateへ保存します。既に初期stateへ保存済みなら同一内容の登録を再利用します。A契約には元source ref、既知ならrevision/hash、要求範囲、観測条件を、B契約には開始時のoperation input、analysis scope、target batch refsを固定します。識別可能な未確定要求は開始contractと元`request_scope`を保持したまま、他要求のattempt/run後でも既知情報を具体化できます。Aの取得で判明したsource版/hashは、元の要求identityを維持したworkflow state更新でcontractへ具体化し、保存後に読み直して確認します。Bの要求には同一workflow・同一artifact rootのrequired A attemptで保存され、ref/revision/hashを独立readbackしたbatchだけを後から追加できます。既存の開始条件を維持し、source置換、scope/range縮小、観測/調査条件変更、確定済みversionの上書きは拒否します。古い開始contractの再送は現在の具体化を巻き戻しません。A attemptの`request_scope`、B run groupの`request_scopes`と各runの開始時input/target snapshotには開始時の元scope identityを残し、仮targetを実refへ具体化した後はstateの要求mappingと実readbackに対応するartifact scopeを最終`requested_scopes`と`workflow_scopes`へ渡します。
 
 同じ必須context workflowの最終runtime inputには、`context_workflow_state_root`を`requested_scopes`と`workflow_scopes`とは独立して渡します。runtimeはこのrootから開始時の要求を再読込し、最終入力からA/Bの要求・scope・state参照がすべて落ちていても未完了にします。共通workflow runtimeでこのfieldは任意なので、Context A/Bを使わない単体・補助実行には追加しません。最終gateは開始要求、永続attempt/run group、最終scope集合を一体で照合します。補助実行と過去履歴は必須要求の充足に数えません。
 
@@ -58,7 +61,7 @@ previous downstream stateはcurrent workflow stateの`last_completed_qa_workflow
 
 通常のblocked scopeは`scope_refs[]`に交差するEntityだけをinactiveへ移し、last-active snapshotをhelper出力どおり各generatorへ渡します。inactive自身はcurrent Entity / runtimeへ含めず、それだけでready scopeを停止させません。retired scopeはsemantic ownerのreuse / deletion判断とgenerator適用stateをhelperで照合するまで解決済みにしません。再ready時はEntity history / materialize historyをsemantic identityの比較とstable ID復元に使います。
 
-candidate qa-workflow artifactの`verify_runtime_evidence.valid=true`とruntime payloadの`can_complete=true`を確認した後にだけbaselineを保存します。local単一hostではimmutable snapshotの保存・exact refetch・workflow-ref lock内state revision比較・atomic state updateがすべて成功した場合だけbindingを更新します。失敗・blocked・unresolvedでは直前のbindingを保持します。
+candidate qa-workflow artifactの`verify_runtime_evidence.valid=true`とruntime payloadの`can_complete=true`を確認した後にだけbaselineを保存します。baseline artifactはcontent-addressed immutable snapshotとして保存し、完全なreadbackを確認した後にworkflow stateのbaseline bindingを通常JSONで更新・readbackします。同じworkflow stateは担当writer一人が更新します。失敗・blocked・unresolvedでは直前のbindingを保持します。
 
 ### 最終runtime evidence gate
 
@@ -66,20 +69,19 @@ candidate qa-workflow artifactの`verify_runtime_evidence.valid=true`とruntime 
 
 ### 新設Skillのowner verifier
 
-runtime-v2 rootを持たないSkillのscopeは、`scripts/owner_verifiers.py`に登録されたowner validatorが保存済み成果物を検証できた場合だけ、`workflow_runtime.py`が完了対象（`verified_owner_scopes`）にします。登録済みownerは`test-item-analysis`、`test-condition-analysis`（保存本文のhash、owner validator、source currentness）、`e2e-test-selection`（owner validator、保存本文のhash）、`test-reporting`（入力からの再計算との一致、完全性、currentness）です。F 3 Skillの`test-requirements-analysis`・`test-architecture-design`・`test-management`も登録済みで、canonical JSON packetの保存本文を`validate`・`validate_readback`・`impact`・`completion_check`で検証します。`context-signal-audit`はcanonical batch、current source、要求範囲に対するreadback batchの和集合を検証し、`context-rule-synthesis`はrun identity、planned candidate、直接根拠、handoffと保存readback一式を検証します。新規2 ownerのverifierは渡されたreadbackの整合性を検証し、独立してproviderへ接続する機能は持ちません。通常の指定root保存はローカル実filesystem上の保存/readbackを含むテストで確認済みですが、運用rootは未指定で、共有writerと外部owner認可は未検証です。未検証・stale・未完了は完了扱いしません。
+機械検証を必須とするrequested scopeのうち、runtime-v2 rootを持たないscopeは`owner_verifiers.py`に登録されたowner validatorが保存済み成果物を検証できた場合だけ`verified_owner_scopes`になります。通常Markdownの相談・分析は機械scopeとして要求せず、担当Skillの実成果物と完了条件で判断します。同じSkillでも、機械JSON成果物を要求したscopeだけowner verifierを通します。登録済みownerは`test-item-analysis`、`test-condition-analysis`（保存本文のhash、owner validator、source currentness）、`e2e-test-selection`（owner validator、保存本文のhash）、`test-reporting`（入力からの再計算との一致、完全性、currentness）です。F 3 Skillの`test-requirements-analysis`・`test-architecture-design`・`test-management`も登録済みで、canonical JSON packetの保存本文を`validate`・`validate_readback`・`impact`・`completion_check`で検証します。`context-signal-audit`はcanonical batch、current source、要求範囲に対するreadback batchの和集合を検証し、`context-rule-synthesis`はrun identity、planned candidate、直接根拠、handoffと保存readback一式を検証します。新規2 ownerのverifierは渡されたreadbackの整合性を検証し、独立してproviderへ接続する機能は持ちません。通常の指定root保存はローカル実filesystem上の保存/readbackを含むテストで確認済みですが、運用rootは未指定で、共有writerと外部owner認可は未検証です。未検証・stale・未完了は完了扱いしません。
 
-証拠は`normalized_input.owner_verification`に、保存境界がhashした**保存本文そのもの（JSON文字列）**で渡します。runtimeは構造化入力を並べ替えるため、構造化データではhashの元のbytesを保てません。本文のhash、ownerのvalidator、source currentnessのどれかが確認できない、ownerのscriptが無い・失敗する、scopeのtargetと成果物のrefが違う場合は未検証のままで、自己申告の`verified`や`can_complete`は証拠になりません。登録されていないSkill（`defect-management`、`test-evaluation`、`feature-analysis`、`project-context`、`ui-target-analysis`など）はowner入口が無いため、`unverified_scopes`として完了不可のままです。fixtureだけでは運用rootの権限や外部owner認可を証明しません。
+機械検証scopeの証拠は`normalized_input.owner_verification`に、保存境界がhashした**保存本文そのもの（JSON文字列）**で渡します。runtimeは構造化入力を並べ替えるため、構造化データではhashの元のbytesを保てません。本文のhash、ownerのvalidator、source currentnessのどれかが確認できない、ownerのscriptが無い・失敗する、scopeのtargetと成果物のrefが違う場合はその機械scopeを未検証のままにし、自己申告の`verified`や`can_complete`は証拠になりません。`requested_scopes`のscope identityが機械検証境界です。同じSkillの別scopeでも、この集合に含まれない通常相談・意味判断scopeは`semantic_scopes`に記録し、generic owner verifierの登録有無にかかわらず担当Skillの実成果物と完了条件で照合します。保存済みv2の再開も同じscope identityで機械検証scopeと意味scopeを区別します。fixtureだけでは運用rootの権限や外部owner認可を証明しません。
+requested scopeとのidentityが一致しないscopeは、Skill名がowner verifier登録済みでもこのruntimeから機械検証しません。意味判断scopeは担当Skillの成果物・完了条件と元依頼で判定し、混合workflowでは機械scopeの結果と合わせてqa-workflowが全体を照合します。
 保存済みv2 workflowを再開するときは、runtime-v2 rootのscopeの`current_structure_state`を従来どおり検証します。owner完了scopeは`current_structure_state=null`で、保存済みresultの`verified_owner_scopes`の記録と1対1に対応し、登録Skill、記録の`verified_artifact`（artifact_ref・artifact_revision・content_hash）、保存済み証拠の本文のsha256、targetが一致する場合だけ受理します。root以外のscopeに非nullの構造stateがある場合、rootのscopeにnullがある場合は拒否します。v1は従来の検査のままで（owner scopeのnullは従来どおり拒否）、新しい完了baselineにしません。この照合は保存された記録を信頼する境界の内側の整合性確認で、保存本文・記録・証拠を一式で偽造された場合は検出できません（残る制約）。
 
 ## 継続管理workflowの決定論的処理
 
-persisted workflowのProject Context stable key parse / 必須key検証 / used-field currentness、workflow stateのcanonical path / 初回create、fixed-root scan、state CAS capability gate、mutable operation pre-start claim、shared resource reservationは、Resourcesに記載した`artifact_graph.py` production helperで実行します。これらの処理結果をAgentの意味判断や手計算で置き換えません。
+必要なpersisted workflowでは、許可された`qa.workflow_state_root`と`workflow_ref`に対応する通常JSON envelopeを`artifact_graph.py`で作成・読取・更新します。Contextに有効なstable keyがあれば今回使う値だけcurrentness確認に利用し、Contextが無い場合は必要な情報を依頼や既存成果物から受け取ります。全案件の初期化、案件登録、SQLite DB、全更新履歴は前提にしません。
 
-WCAG formal report provenanceでは、`workflow_runtime.py`の`register-wcag-evaluation-plan` / `read-wcag-evaluation-state` / `finalize-wcag-report`を使います。これは既存`qa.workflow_state_root`配下のPython `sqlite3` providerを使う単一ホストlocal filesystem限定のstate operationです。評価refごとのcurrent revision、WCAG target、scope evidence refs、selected sample / variation / process、source refs、canonical Planとreport状態を保存します。generic JSON state / handoff / reservation providerには拡張せず、network filesystem・複数host・state root未設定・provider failureではblockします。保存済みrecordは承認の代替にならず、既存evaluation ownerの入力・scope根拠を確認して登録します。
+通常の独立読取・分析・成果物保存をclaimやreservationで止めません。同じ正本は担当writerを一つにし、別scope・別fileへの作業を並行して必要な結果だけ統合します。実際に共有するresourceや外部副作用には、そのownerが提供する認可、idempotency、開始、結果照会、cleanupの保証を適用します。保証が無い危険な操作は止めますが、独立作業は継続します。既存helperの能力フラグやstate書込は外部実行の安全証拠として扱いません。
 
-`finalize-wcag-report`は呼び出し側の`wcag_runtime_result`や`upstream_runtime_units`を完了証拠として受け取りません。QA workflow ownerがcurrent evaluation stateを正式なQA runtimeで再読込し、同じ保存済みPlan・current results・提示されたWCAG-EM工程入力で公式`wcag_runtime.py close-report`を内部実行します。ownerはそのruntime envelopeと有限なclosure入力を生成した実行ref付きで既存SQLite stateへCAS保存し、独立再読込後に保存されたcurrent runを使ってclosureを再検証します。必須工程・accessible output・結果集合がcompleteの場合だけ、別のnative conditional writeと独立再読込でreportを完了します。再実行は新しいrefとなり過去実行を上書きしません。偽造した候補やmetadataの同時入力はfinalize schemaで拒否され、metadata自体は証明に使いません。評価ownerが実行前に与える意味上の工程判断は引き続きWCAG評価責務であり、SQLiteは特権DB writerや分散環境に対する暗号学的真正性を保証しません。WCAG evaluation revisionとSQLite provider revisionは別々に扱います。handoff用のtest-only SQLite providerは引き続きproductionで使いません。
-
-helperの必須処理が入力不足・実行不能・保存先能力不足で失敗した場合、影響するscopeを`incomplete` / `unresolved` / `blocked`として閉じます。LLM fallbackで保存、CAS、claim、reservationを成立したことにしません。
+Context A/Bを必須scopeとして使うときは、元の要求・対象・範囲を開始前に保存し、batch/runの実scopeと要求対応、currentな根拠、実際の保存成果物を最終gateで照合します。最終入力から必須scopeが消えても開始時の要求から未達を検出します。A/Bが不要な通常workflowでは横断分析やstate作成を要求しません。WCAG formal reportは評価ディレクトリの通常JSON/Markdown契約を使い、browser observation handoffには別途そのownerの安全契約を適用します。
 
 ## インターフェース
 
@@ -137,7 +139,7 @@ helperの必須処理が入力不足・実行不能・保存先能力不足で�
 
 - オーケストレーション詳細: `references/guidance.md`
 - 製品CI向け成果物受渡しの決定論的検証と信頼境界: `references/ci-handoff.md`、`scripts/ci_handoff.py`。保存先・承認元未選定時の実CI接続はblocked。
-- artifact graph / workflow state / currentness / claim / reservation production helper: `scripts/artifact_graph.py`
+- artifact graph / workflow state / currentness helper: `scripts/artifact_graph.py`
 - Project ContextがDEC / ASM正本ownerの場合のID materialize / 履歴検証: `scripts/project_context_ids.py`
 - runtime-v2 migration / scope ownershipのnext action: `scripts/migration_preflight.py`
 - previous downstream scope ownership / inactive history / scope removal resolution: `scripts/downstream_state.py`

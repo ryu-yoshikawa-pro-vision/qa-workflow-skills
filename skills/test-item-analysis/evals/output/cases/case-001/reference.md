@@ -10,7 +10,7 @@
 | Feature inventory ref / revision / hash | feature-analysis / feature-r1 / aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa |
 | Confirmed source boundary               | complete                                                                                         |
 | Candidate model fingerprint             | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb                                 |
-| Provider revision / readback            | 未保存 / 未確認                                                                                  |
+| 保存・現行本文の再読込                  | 未保存 / 未確認                                                                                  |
 
 ## Feature population
 
@@ -50,10 +50,10 @@
 
 ## Unknown, stale, blocked, or resume conditions
 
-| Scope or item | State   | Evidence or missing input           | Resume owner / condition                 |
-| ------------- | ------- | ----------------------------------- | ---------------------------------------- |
-| item artifact | blocked | provider CAS/readback not connected | A / select provider and confirm revision |
+| Scope or item | State | Evidence or missing input                                                | Resume owner / condition |
+| ------------- | ----- | ------------------------------------------------------------------------ | ------------------------ |
+| none          | —     | Candidate summary is ready; no persistent save was requested or claimed. | —                        |
 
 ## Handoff
 
-Send ITEM-001 and ITEM-002 refs, source revisions, candidate fingerprint, history, and local validation evidence to `test-condition-analysis` and E. The helper output is an unpersisted candidate payload; no provider revision or approval is asserted.
+Send ITEM-001 and ITEM-002 refs, source revisions, candidate fingerprint, history, and local validation evidence to `test-condition-analysis` and E. The candidate payload is ready for ordinary JSON saving to an authorized root when persistent storage is requested; this response does not claim a save or readback.

@@ -97,16 +97,8 @@ def fingerprint(value: Any) -> str:
     return hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
-STORAGE_CONTENT_ENCODING = "canonical-json-utf8"
-
-
-def storage_content_sha256(artifact: dict[str, Any]) -> str:
-    """SHA-256 of the complete artifact (including content_fingerprint) as stored.
-
-    This is the hash a provider reports for content saved as the canonical UTF-8
-    JSON bytes of the whole candidate artifact. It is distinct from the candidate
-    ``content_fingerprint`` (which excludes that field) and from provider revisions.
-    """
+def artifact_content_sha256(artifact: dict[str, Any]) -> str:
+    """Hash the canonical serialized artifact for local save verification."""
     return hashlib.sha256(canonical_bytes(artifact)).hexdigest()
 
 
@@ -153,13 +145,11 @@ def identification_coverage(
 
 
 def validate_history_event_ids(events: list[dict[str, Any]]) -> None:
-    """Accept legacy event hashes, then require linked IDs for new appended events."""
+    """Require every current history event to bind its sequence and predecessor."""
     previous_event_id = None
-    linked_history_started = False
     for sequence, event in enumerate(events):
         body = {key: value for key, value in event.items() if key != "event_id"}
         event_id = event["event_id"]
-        legacy_id = fingerprint(body)
         linked_id = fingerprint(
             {
                 "event": body,
@@ -167,18 +157,10 @@ def validate_history_event_ids(events: list[dict[str, Any]]) -> None:
                 "previous_event_id": previous_event_id,
             }
         )
-        if linked_history_started:
-            if event_id != linked_id:
-                raise ContractError(
-                    "history_event_integrity",
-                    "linked history event is altered or missing",
-                )
-        elif event_id == linked_id:
-            linked_history_started = True
-        elif event_id != legacy_id:
+        if event_id != linked_id:
             raise ContractError(
                 "history_event_integrity",
-                "legacy history event does not match its content",
+                "history event is altered or missing its sequence link",
             )
         previous_event_id = event_id
 
@@ -346,6 +328,8 @@ def feature_inventory(value: Any) -> dict[str, Any]:
         "artifact_ref",
         "artifact_revision",
         "source_revision",
+        "event",
+        "event_change_ids",
         "sources",
         "expected_source_ids",
         "features",
@@ -452,9 +436,82 @@ def feature_inventory(value: Any) -> dict[str, Any]:
                 "feature_inventory_analysis_mismatch", "B candidate status is invalid"
             )
         candidate_rows[row["id"]] = row
+    superseded_ids: set[str] = set()
+    for row in change_rows.values():
+        one = row.get("supersedes_id")
+        many = row.get("supersedes_ids")
+        if one is not None and many is not None:
+            raise ContractError(
+                "feature_inventory_analysis_mismatch",
+                "change supersession is ambiguous",
+            )
+        if one is not None:
+            if not isinstance(one, str):
+                raise ContractError(
+                    "feature_inventory_analysis_mismatch", "superseded ID is invalid"
+                )
+            superseded_ids.add(one)
+        if many is not None:
+            parents = string_list(many, "change.supersedes_ids")
+            if len(parents) < 2:
+                raise ContractError(
+                    "feature_inventory_analysis_mismatch",
+                    "supersession group is invalid",
+                )
+            superseded_ids.update(parents)
+    if not superseded_ids.issubset(change_rows):
+        raise ContractError(
+            "feature_inventory_analysis_mismatch", "superseded change is missing"
+        )
+    active_change_ids = set(change_rows) - superseded_ids
+    stored_current_ids = snapshot["event_change_ids"]
+    if not isinstance(stored_current_ids, list):
+        raise ContractError(
+            "feature_inventory_snapshot_incomplete",
+            "saved event change population is unavailable",
+        )
+    current_change_ids = string_list(stored_current_ids, "snapshot.event_change_ids")
+    if current_change_ids != sorted(current_change_ids) or not set(
+        current_change_ids
+    ).issubset(active_change_ids):
+        raise ContractError(
+            "feature_inventory_analysis_mismatch",
+            "current change population is incomplete or invalid",
+        )
+    expected_current_ids: list[str] | None = None
+    if snapshot["event"] == "initial":
+        expected_current_ids = sorted(active_change_ids)
+    elif snapshot["event"] == "analysis_update":
+        source_revisions = {
+            row.get("id"): row.get("revision")
+            for row in snapshot["sources"]
+            if isinstance(row, dict)
+            and row.get("status") == "complete"
+            and isinstance(row.get("id"), str)
+            and isinstance(row.get("revision"), str)
+        }
+        reconstructible = all(
+            change_rows[did].get("source_id") in source_revisions
+            for did in active_change_ids
+        )
+        if reconstructible:
+            expected_current_ids = sorted(
+                did
+                for did in active_change_ids
+                if change_rows[did].get("after_revision")
+                == source_revisions[change_rows[did].get("source_id")]
+            )
+    if expected_current_ids is not None and current_change_ids != expected_current_ids:
+        raise ContractError(
+            "feature_inventory_analysis_mismatch",
+            "stored change population differs from the current event",
+        )
+    current_change_rows = {
+        change_id: change_rows[change_id] for change_id in current_change_ids
+    }
     classified_ids = sorted(
         change_id
-        for change_id, row in change_rows.items()
+        for change_id, row in current_change_rows.items()
         if row.get("classification") in {"impact", "no_impact", "out_of_scope"}
     )
     mapped_ids = sorted(
@@ -466,7 +523,7 @@ def feature_inventory(value: Any) -> dict[str, Any]:
         metrics["change_classification"], "change_classification", "DIF"
     ) != (
         classified_ids,
-        sorted(change_rows),
+        current_change_ids,
     ):
         raise ContractError(
             "feature_inventory_analysis_mismatch", "change metric differs from snapshot"
@@ -503,6 +560,7 @@ def feature_inventory(value: Any) -> dict[str, Any]:
         )
     if not isinstance(analysis["handoff"], dict) or set(analysis["handoff"]) != {
         "snapshot_sha256",
+        "current_change_ids",
         "source_inventory",
         "artifact_ref",
         "artifact_revision",
@@ -542,6 +600,11 @@ def feature_inventory(value: Any) -> dict[str, Any]:
         raise ContractError(
             "feature_inventory_revision_mismatch",
             "snapshot and handoff identity differ",
+        )
+
+    if handoff["current_change_ids"] != current_change_ids:
+        raise ContractError(
+            "feature_inventory_handoff_mismatch", "current change population differs"
         )
 
     expected_source_ids = string_list(
@@ -683,17 +746,17 @@ def feature_inventory(value: Any) -> dict[str, Any]:
     impacted = sorted(
         {
             feature_id
-            for row in change_rows.values()
+            for row in current_change_rows.values()
             if row.get("classification") == "impact"
             for feature_id in string_list(row["feature_ids"], "change.feature_ids")
         }
     )
     approval_required = sorted(
         change_id
-        for change_id, row in change_rows.items()
+        for change_id, row in current_change_rows.items()
         if row.get("classification") in {"no_impact", "out_of_scope"}
     )
-    unclassified = sorted(set(change_rows) - set(classified_ids))
+    unclassified = sorted(set(current_change_rows) - set(classified_ids))
     if (
         handoff["impacted_feature_ids"] != impacted
         or handoff["approval_required_change_ids"] != approval_required
@@ -746,6 +809,7 @@ def feature_inventory(value: Any) -> dict[str, Any]:
         "artifact_revision": artifact_revision,
         "source_revision": source_revision,
         "snapshot_sha256": snapshot_hash,
+        "current_change_ids": current_change_ids,
         "source_inventory": source_projection,
         "expected_source_ids": expected_source_ids,
         "feature_ids": feature_ids,
@@ -790,6 +854,7 @@ def validate_feature_inventory_context(
         "artifact_revision",
         "source_revision",
         "snapshot_sha256",
+        "current_change_ids",
         "source_inventory",
         "expected_source_ids",
         "feature_ids",
@@ -856,6 +921,15 @@ def validate_feature_inventory_context(
     unknown = string_list(
         value["unknown_areas"], "feature_inventory_context.unknown_areas"
     )
+    current_change_ids = string_list(
+        value["current_change_ids"], "feature_inventory_context.current_change_ids"
+    )
+    if current_change_ids != sorted(current_change_ids) or any(
+        not re.fullmatch(r"DIF-[0-9]{3,}", row) for row in current_change_ids
+    ):
+        raise ContractError(
+            "feature_inventory_context_invalid", "current change IDs are invalid"
+        )
     if any(not re.fullmatch(r"SRC-[0-9]{3,}", row) for row in expected):
         raise ContractError(
             "feature_inventory_context_invalid", "expected source IDs are invalid"
@@ -949,11 +1023,7 @@ def validate_item_artifact(value: Any) -> dict[str, Any]:
         "history",
         "content_fingerprint",
     }
-    legacy_required = required - {"feature_inventory_context"}
-    if not isinstance(value, dict) or frozenset(value) not in {
-        frozenset(required),
-        frozenset(legacy_required),
-    }:
+    if not isinstance(value, dict) or set(value) != required:
         raise ContractError(
             "item_artifact_schema", "item artifact fields do not match v1"
         )
@@ -1207,89 +1277,6 @@ def derive_currentness(
         elif source_key(current) != source_key(ref):
             return "stale"
     return "unknown" if unknown else "current"
-
-
-def _claim_text(value: Any, name: str) -> str:
-    result = text(value, name)
-    if len(result) > 512 or any(
-        ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF
-        for char in result
-    ):
-        raise ContractError(
-            "operation_claim_field_invalid", f"{name} exceeds A's ref contract"
-        )
-    return result
-
-
-def operation_claim_ref(owner: str, scope: str, artifact_ref: str) -> str:
-    from urllib.parse import quote
-
-    parts = [
-        quote(_claim_text(value, "operation_claim_ref"), safe="")
-        for value in (owner, scope, artifact_ref)
-    ]
-    result = "qa-artifact:/" + "/".join(parts)
-    if len(result) > 512:
-        raise ContractError(
-            "operation_claim_ref_too_long",
-            "operation claim ref exceeds A's 512 character limit",
-        )
-    return result
-
-
-def operation_claim_details(
-    *,
-    owner: str,
-    scope: str,
-    artifact_ref: str,
-    source_refs_value: list[dict[str, str]],
-    expected_revision: str | None,
-    approval_ref: str | None,
-    permission_scope: str,
-) -> dict[str, Any]:
-    if len(source_refs_value) > 256:
-        raise ContractError(
-            "operation_claim_sources_exceeded",
-            "A accepts at most 256 source revisions",
-        )
-    target_ref = operation_claim_ref(owner, scope, artifact_ref)
-    source_revisions = [
-        {
-            "ref": operation_claim_ref(row["owner"], row["scope"], row["artifact_ref"]),
-            "revision": _claim_text(row["revision"], "source_revision"),
-        }
-        for row in source_refs_value
-    ]
-    return {
-        "owner_skill": _claim_text(owner, "owner_skill"),
-        "scope_ref": _claim_text(scope, "scope_ref"),
-        "operation_type": _claim_text(
-            "owner_artifact_create_or_update", "operation_type"
-        ),
-        "target_ref": target_ref,
-        "source_revisions": sorted(source_revisions, key=lambda row: row["ref"]),
-        "artifact_revisions": (
-            [{"ref": target_ref, "revision": expected_revision}]
-            if expected_revision is not None
-            else []
-        ),
-        "expected_revision": (
-            _claim_text(expected_revision, "expected_revision")
-            if expected_revision is not None
-            else None
-        ),
-        "approval_ref": (
-            _claim_text(approval_ref, "approval_ref")
-            if approval_ref is not None
-            else None
-        ),
-        "permission_scope": (
-            _claim_text(permission_scope, "permission_scope")
-            if permission_scope is not None
-            else None
-        ),
-        "resume_owner": _claim_text(owner, "resume_owner"),
-    }
 
 
 def make_result(

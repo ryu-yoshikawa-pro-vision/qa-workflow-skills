@@ -53,6 +53,9 @@ def workflow(scopes: list[dict]) -> dict:
         current_runtime_units=[],
         current_entities=[],
     )
+    request["input"]["started_requested_scopes"] = copy.deepcopy(
+        request["input"]["requested_scopes"]
+    )
     return wf.run(request)
 
 
@@ -87,13 +90,15 @@ class OwnerVerifierRegistryTests(unittest.TestCase):
                 )
             )["candidate"]
             owner = "test-condition-analysis"
-        readback = d_fixture._stored_readback(
-            artifact, owner=owner, artifact_ref=artifact["artifact_ref"]
-        )
+        text = stored_text(artifact)
         evidence = {
-            "stored_content": stored_text(artifact),
-            "readback": readback,
-            "expected_revision": readback["revision"],
+            "stored_content": text,
+            "readback": {
+                "owner": owner,
+                "scope": artifact["scope"],
+                "artifact_ref": artifact["artifact_ref"],
+                "content_hash": sha(text),
+            },
             "current_source_refs": sources,
         }
         return evidence, owner, artifact["artifact_ref"]
@@ -167,7 +172,11 @@ class OwnerVerifierRegistryTests(unittest.TestCase):
         current = {row["ref"]: row["revision"] for row in packet["source_refs"]}
         return {
             "stored_content": text,
-            "readback": {"revision": "git:" + "a" * 40, "content_hash": sha(text)},
+            "readback": {
+                "owner": "e2e-test-selection",
+                "artifact_ref": packet["selection_ref"],
+                "content_hash": sha(text),
+            },
             "current_source_revisions": current,
         }, packet["selection_ref"]
 
@@ -280,37 +289,34 @@ class OwnerVerifierRegistryTests(unittest.TestCase):
             "selection_not_ready",
         )
 
-    def test_candidate_expected_revision_must_be_a_real_saved_revision(self) -> None:
-        # owner側はexpected_revision=Noneで比較を省略するため、入口で必ず拒否する。
+    def test_candidate_readback_requires_matching_identity_and_content_hash(
+        self,
+    ) -> None:
         for kind, owner in (
             ("item", "test-item-analysis"),
             ("condition", "test-condition-analysis"),
         ):
             evidence, _, ref = self.candidate_evidence(kind)
-            evidence["readback"]["revision"] = "rev-WRONG"
-            for expected in (None, "", "   ", 7):
-                with self.subTest(kind=kind, expected=expected):
-                    bypass = copy.deepcopy(evidence)
-                    bypass["expected_revision"] = expected
+            for key, wrong in (
+                ("owner", "other-skill"),
+                ("scope", "other-scope"),
+                ("artifact_ref", "other:artifact"),
+                ("content_hash", "0" * 64),
+            ):
+                with self.subTest(kind=kind, key=key):
+                    mismatched = copy.deepcopy(evidence)
+                    mismatched["readback"][key] = wrong
                     self.assert_blocked(
-                        workflow([scope(owner, ref, bypass)]),
+                        workflow([scope(owner, ref, mismatched)]),
                         owner,
-                        "owner_verification_schema_invalid",
+                        "stored_artifact_readback_not_verified",
                     )
-            missing = copy.deepcopy(evidence)
-            del missing["expected_revision"]
+            stale_contract = copy.deepcopy(evidence)
+            stale_contract["expected_revision"] = "provider-rev-1"
             self.assert_blocked(
-                workflow([scope(owner, ref, missing)]),
+                workflow([scope(owner, ref, stale_contract)]),
                 owner,
                 "owner_verification_schema_invalid",
-            )
-            # 正しいexpected_revisionを渡しても、readback revisionが違えば完了しない。
-            mismatch = copy.deepcopy(evidence)
-            mismatch["expected_revision"] = "sha256:" + "1" * 64
-            self.assert_blocked(
-                workflow([scope(owner, ref, mismatch)]),
-                owner,
-                "stored_artifact_readback_not_verified",
             )
 
     # --- test-reporting ----------------------------------------------------
@@ -373,7 +379,6 @@ class OwnerVerifierRegistryTests(unittest.TestCase):
             "test-item-analysis",
             "e2e-test-selection",
             "test-reporting",
-            "defect-management",
         ):
             with self.subTest(skill=skill):
                 result = workflow([scope(skill, "any", declared)])
@@ -411,7 +416,7 @@ class OwnerVerifierRegistryTests(unittest.TestCase):
                 "context-rule-synthesis",
             },
         )
-        # 検証入口を持たないownerは登録しない（登録しないことが完了不可を保つ）。
+        # 検証入口がないSkillはowner verifierへ登録しない。意味評価のroutingは別契約。
         for skill in (
             "defect-management",
             "test-evaluation",
@@ -437,6 +442,11 @@ class OwnerVerifierRegistryTests(unittest.TestCase):
         )
         request["input"]["requested_scopes"].append(
             wf.required_scope("e2e-test-selection", ref, "plan")
+        )
+        # This is a scope known at workflow start; do not model it as an
+        # unrecorded mid-workflow addition under the independent start-set contract.
+        request["input"]["started_requested_scopes"] = copy.deepcopy(
+            request["input"]["requested_scopes"]
         )
         result = wf.run(request)
         self.assertTrue(result["payload"]["can_complete"], result)

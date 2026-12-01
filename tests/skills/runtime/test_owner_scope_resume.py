@@ -101,6 +101,7 @@ def run_workflow(
     }
     if requested is not None:
         value["requested_scopes"] = requested
+        value["started_requested_scopes"] = copy.deepcopy(requested)
     value.update(extra)
     result = W.run({"metadata": copy.deepcopy(metadata), "input": value})
     return value, result
@@ -114,6 +115,8 @@ def tcd_with_owners(fx: "OwnerFixture") -> tuple[dict, dict, list[dict]]:
         base["input"]["requested_scopes"][0],
         *fx.requested(),
     ]
+    base["input"]["requested_scopes"] = requested
+    base["input"]["started_requested_scopes"] = copy.deepcopy(requested)
     value, result = run_workflow(
         base["metadata"],
         scopes,
@@ -206,7 +209,7 @@ class OwnerFixture:
     """owner 3 Skill（RA/TA/TM）の保存成果物と、検証に使う証拠。"""
 
     def __init__(self) -> None:
-        self.store = I.FixtureProvider()
+        self.store = I.FixtureStore()
         self.arts = {skill: I.Stored(skill, self.store) for skill in OWNER_SKILLS}
 
     def scopes(self, skills: tuple[str, ...] = OWNER_SKILLS) -> list[dict]:
@@ -252,9 +255,20 @@ class OwnerScopeResumeTests(unittest.TestCase):
 
     def test_n2_runtime_v2_only_scope_resumes_as_before(self) -> None:
         base = tcd_base()
+        scopes = copy.deepcopy(base["input"]["workflow_scopes"])
+        scopes.append(
+            {
+                "skill": TCD,
+                "target": "condition-review",
+                "execution_range": "相談",
+                "input_mode": "direct",
+                "normalized_input": {"question": "条件設計の観点を相談する"},
+                "current_structure_state": None,
+            }
+        )
         value, result = run_workflow(
             base["metadata"],
-            base["input"]["workflow_scopes"],
+            scopes,
             base["input"]["requested_scopes"],
             runtime_units=base["input"]["runtime_units"],
             current_runtime_units=base["input"]["current_runtime_units"],
@@ -263,6 +277,14 @@ class OwnerScopeResumeTests(unittest.TestCase):
         )
         self.assertTrue(result["payload"]["can_complete"], result)
         self.assertEqual(result["payload"]["verified_owner_scopes"], [])
+        self.assertIn(
+            {
+                "skill": TCD,
+                "target": "condition-review",
+                "execution_range": "相談",
+            },
+            result["payload"]["semantic_scopes"],
+        )
         _, payload = ds._validate_frozen_pair(
             saved_markdown(base["metadata"], value, result), REF
         )
@@ -294,10 +316,10 @@ class OwnerScopeResumeTests(unittest.TestCase):
         fx = OwnerFixture()
         meta = W.metadata()
         scopes = fx.scopes()
-        # TM の revision だけを古い値に変える（保存後に revision が進んだ想定）。
-        scopes[2]["normalized_input"]["owner_verification"]["expected_revision"] = (
-            "tm-stale-rev"
-        )
+        # TM のreadback hashだけを旧値にし、他のscopeの記録を維持する。
+        scopes[2]["normalized_input"]["owner_verification"]["readback"][
+            "content_hash"
+        ] = "0" * 64
         _, result = run_workflow(meta, scopes, fx.requested())
         self.assertFalse(result["payload"]["can_complete"], result)
         self.assertEqual(verified_skills(result), {I.RA, I.TA})
@@ -331,6 +353,7 @@ class OwnerScopeResumeTests(unittest.TestCase):
         }
         envelope = copy.deepcopy(result)
         del source["input"]["requested_scopes"]
+        source["input"].pop("started_requested_scopes", None)
         for key in V2_ONLY_PAYLOAD_KEYS:
             envelope["payload"].pop(key, None)
         _refresh_identity(source, envelope, "workflow-runtime-v1")
@@ -350,6 +373,7 @@ class OwnerScopeResumeTests(unittest.TestCase):
         source = copy.deepcopy(source)
         envelope = copy.deepcopy(result)
         del source["input"]["requested_scopes"]
+        source["input"].pop("started_requested_scopes", None)
         for key in V2_ONLY_PAYLOAD_KEYS:
             envelope["payload"].pop(key, None)
         _refresh_identity(source, envelope, "workflow-runtime-v1")
@@ -521,7 +545,12 @@ class OwnerScopeRejectionTests(unittest.TestCase):
         fx = OwnerFixture()
         meta = W.metadata()
         requested = fx.requested((I.RA, I.TA)) + [I.excluded(I.TM)]
-        value, result = run_workflow(meta, fx.scopes((I.RA, I.TA)), requested)
+        value, result = run_workflow(
+            meta,
+            fx.scopes((I.RA, I.TA)),
+            requested,
+            started_requested_scopes=fx.requested(),
+        )
         self.assertEqual(result["payload"]["excluded_scopes"], [], result)
         self.assertFalse(result["payload"]["can_complete"], result)
         forged = copy.deepcopy(result)
@@ -530,18 +559,45 @@ class OwnerScopeRejectionTests(unittest.TestCase):
         with self.assertRaises(InvalidInput):
             ds._validate_frozen_pair(saved_markdown(meta, value, forged), REF)
 
-    def test_e10_unregistered_skill_is_not_completed_by_null_state(self) -> None:
+    def test_e10_semantic_skill_without_generic_verifier_remains_visible(self) -> None:
         fx = OwnerFixture()
         meta = W.metadata()
-        unregistered = I.owner_scope(UNREGISTERED, "unregistered-target", {})
-        requested = fx.requested() + [I.required(UNREGISTERED, "unregistered-target")]
-        value, result = run_workflow(meta, fx.scopes() + [unregistered], requested)
-        self.assertFalse(result["payload"]["can_complete"], result)
+        semantic_scopes = [
+            {
+                "skill": skill,
+                "target": target,
+                "execution_range": "plan",
+                "input_mode": "direct",
+                "normalized_input": {"question": "通常のQA相談を行う"},
+                "current_structure_state": None,
+            }
+            for skill, target in (
+                (I.TA, "architecture-review"),
+                (UNREGISTERED, "unregistered-target"),
+            )
+        ]
+        requested = fx.requested()
+        value, result = run_workflow(meta, fx.scopes() + semantic_scopes, requested)
+        self.assertTrue(result["payload"]["can_complete"], result)
         self.assertEqual(
-            result["payload"]["unverified_scopes"][0]["skill"], UNREGISTERED
+            result["payload"]["semantic_scopes"],
+            [
+                {
+                    "skill": skill,
+                    "target": target,
+                    "execution_range": "plan",
+                }
+                for skill, target in (
+                    (I.TA, "architecture-review"),
+                    (UNREGISTERED, "unregistered-target"),
+                )
+            ],
         )
-        with self.assertRaises(InvalidInput):
-            ds._validate_frozen_pair(saved_markdown(meta, value, result), REF)
+        self.assertNotIn(
+            UNREGISTERED,
+            {row["skill"] for row in result["payload"]["unverified_scopes"]},
+        )
+        ds._validate_frozen_pair(saved_markdown(meta, value, result), REF)
 
     def test_e11_owner_verifier_failure_is_not_completed(self) -> None:
         fx = OwnerFixture()
@@ -565,13 +621,13 @@ class OwnerScopeRejectionTests(unittest.TestCase):
                 self.assertFalse(result["payload"]["can_complete"], result)
                 self.assertNotIn(I.TA, verified_skills(result))
 
-    def test_e13_revision_change_after_save_is_not_the_latest_readback(self) -> None:
+    def test_e13_readback_hash_mismatch_is_not_current(self) -> None:
         fx = OwnerFixture()
         scopes = fx.scopes()
-        # 保存後に expected_revision が進んだ場合、古い readback を最新として扱わない。
-        scopes[1]["normalized_input"]["owner_verification"]["expected_revision"] = (
-            "ta-r2"
-        )
+        # 保存本文と一致しないreadback hashを現行内容として採用しない。
+        scopes[1]["normalized_input"]["owner_verification"]["readback"][
+            "content_hash"
+        ] = "0" * 64
         _value, result = run_workflow(W.metadata(), scopes, fx.requested())
         self.assertFalse(result["payload"]["can_complete"], result)
         self.assertNotIn(I.TA, verified_skills(result))
@@ -728,6 +784,14 @@ class OwnerRecordEvidenceTests(unittest.TestCase):
                     "requirement": "required",
                 }
             )
+            value["started_requested_scopes"].append(
+                {
+                    "skill": UNREGISTERED,
+                    "target": "DM-1",
+                    "execution_range": "plan",
+                    "requirement": "required",
+                }
+            )
             result["payload"]["requested_scopes"] = copy.deepcopy(
                 value["requested_scopes"]
             )
@@ -761,6 +825,14 @@ class OwnerRecordEvidenceTests(unittest.TestCase):
                 }
             )
             value["requested_scopes"].append(
+                {
+                    "skill": UNREGISTERED,
+                    "target": "DM-1",
+                    "execution_range": "plan",
+                    "requirement": "required",
+                }
+            )
+            value["started_requested_scopes"].append(
                 {
                     "skill": UNREGISTERED,
                     "target": "DM-1",

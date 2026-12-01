@@ -85,33 +85,103 @@ def load_example(skill: str, name: str) -> dict:
     return json.loads((SKILLS / skill / "assets" / name).read_text(encoding="utf-8"))
 
 
-def revision_of(skill: str, packet: dict) -> str:
-    # TA の packet は revision を持たないため、保存時のrevisionラベルを固定値にする。
-    if skill == TA:
-        return "ta-r1"
-    return str(packet["revision"])
+def architecture_approval_rows(packet: dict) -> list[dict]:
+    """現行packetの割当・根拠・制約を束縛する承認証拠fixtureを作る。"""
+    target_fields = (
+        "assignment_id",
+        "target_ref",
+        "target_kind",
+        "level",
+        "test_type",
+        "method",
+        "verification_responsibility",
+        "environment",
+        "data",
+        "runner_tool",
+        "automation",
+        "measurement",
+        "selection_basis",
+        "selection_reason",
+        "basis_source_ids",
+        "source_ids",
+    )
+    source_rows = {row["source_id"]: row for row in packet["sources"]}
+    grouped: dict[str, list[dict]] = {}
+    for assignment in packet["assignments"]:
+        approval_id = assignment["approval_id"]
+        if approval_id is None:
+            continue
+        target = {key: assignment[key] for key in target_fields}
+        artifact_ref, local_revision = assignment["qa_requirement_ref"].split("#", 1)
+        local_id, _revision = local_revision.split("@", 1)
+        target["qa_requirement_identity"] = {
+            "artifact_ref": artifact_ref,
+            "local_id": local_id,
+        }
+        constraints = sorted(
+            (
+                constraint
+                for constraint in packet.get("constraints", [])
+                if assignment["assignment_id"] in constraint["assignment_ids"]
+            ),
+            key=lambda constraint: constraint["constraint_id"],
+        )
+        source_ids = set(assignment["source_ids"])
+        source_ids.update(
+            constraint["threshold_source_id"]
+            for constraint in constraints
+            if constraint["threshold_source_id"] is not None
+        )
+        basis_sources = []
+        for source_id in sorted(source_ids):
+            source = source_rows[source_id]
+            basis = {
+                key: source[key]
+                for key in ("source_id", "role", "owner", "scope", "artifact_ref")
+            }
+            if source.get("semantic_fingerprint") is not None:
+                basis["semantic_fingerprint"] = source["semantic_fingerprint"]
+            else:
+                basis["revision"] = source["revision"]
+                basis["content_hash"] = source["content_hash"]
+            basis_sources.append(basis)
+        target["basis_sources"] = basis_sources
+        target["constraints"] = copy.deepcopy(constraints)
+        grouped.setdefault(approval_id, []).append(target)
+    return [
+        {
+            "approval_id": approval_id,
+            "artifact_ref": packet["artifact_ref"],
+            "scope": packet["scope"],
+            "assignment_ids": sorted(target["assignment_id"] for target in targets),
+            "approved_assignments": [
+                {"assignment_id": target["assignment_id"], "approved_target": target}
+                for target in targets
+            ],
+            "approver": "QA責任者",
+            "approver_role": "QA責任者",
+            "evidence_ref": f"evidence:{approval_id}",
+            "state": "承認済み",
+        }
+        for approval_id, targets in sorted(grouped.items())
+    ]
 
 
-class FixtureProvider:
-    """呼出し側の保存・読戻しを模した fixture（実providerではない）。
+class FixtureStore:
+    """呼出し側の通常ファイル保存・読戻しを模した小さなfixture。
 
-    save は本文の sha256 と owner / scope / artifact_ref / revision を記録し、readback は
-    その時点の記録から読戻し証拠を作る。別writerの save で revision が進んだ状態は、
-    後から save し直した読戻しとして再現する（保存基盤のCASそのものは対象外）。
+    保存内容と対象identityからhash付きreadbackを返す。provider revisionやCASは持たない。
     """
 
     def __init__(self) -> None:
         self.rows: dict[str, dict] = {}
 
-    def save(
-        self, ref: str, text: str, *, owner: str, scope: str, revision: str
-    ) -> None:
+    def save(self, ref: str, text: str, *, owner: str, scope: str) -> None:
         self.rows[ref] = {
             "text": text,
             "owner": owner,
             "scope": scope,
             "artifact_ref": ref,
-            "revision": revision,
         }
 
     def readback(self, ref: str) -> dict:
@@ -120,7 +190,6 @@ class FixtureProvider:
             "owner": row["owner"],
             "scope": row["scope"],
             "artifact_ref": row["artifact_ref"],
-            "revision": row["revision"],
             "content_hash": sha(row["text"]),
         }
 
@@ -128,55 +197,45 @@ class FixtureProvider:
 class Stored:
     """保存済みのF 3 Skill成果物（canonical JSON）と、その検証証拠の組立。"""
 
-    def __init__(self, skill: str, store: FixtureProvider, packet: dict | None = None):
+    def __init__(self, skill: str, store: FixtureStore, packet: dict | None = None):
         self.skill = skill
         self.store = store
         owner, example, sources_key = EXAMPLES[skill]
         self.packet = packet if packet is not None else load_example(owner, example)
         self.ref = self.packet["artifact_ref"]
         self.text = canonical(self.packet)
-        self.revision = revision_of(skill, self.packet)
         self.sources_key = sources_key
         store.save(
             self.ref,
             self.text,
             owner=skill,
             scope=self.packet["scope"],
-            revision=self.revision,
         )
 
     def refs(self) -> list[dict]:
         return [
-            {key: row[key] for key in REF_KEYS} for row in self.packet[self.sources_key]
+            {
+                key: row[key]
+                for key in (
+                    *REF_KEYS,
+                    *(
+                        ("semantic_fingerprint",)
+                        if "semantic_fingerprint" in row
+                        else ()
+                    ),
+                )
+            }
+            for row in self.packet[self.sources_key]
         ]
 
     def approval_rows(self) -> list[dict]:
-        # test-architecture-design の承認証拠（承認が必要な ARCH-002 / ARCH-003）。
-        return [
-            {
-                "approval_id": approval_id,
-                "artifact_ref": self.packet["artifact_ref"],
-                "scope": self.packet["scope"],
-                "content_fingerprint": self.packet["content_fingerprint"],
-                "revision": "ta-r1",
-                "assignment_ids": [assignment_id],
-                "approver": "QA責任者",
-                "approver_role": "QA責任者",
-                "evidence_ref": f"evidence:{approval_id}",
-                "state": "承認済み",
-            }
-            for approval_id, assignment_id in (
-                ("APR-001", "ARCH-002"),
-                ("APR-002", "ARCH-003"),
-            )
-        ]
+        return architecture_approval_rows(self.packet)
 
     def evidence(self) -> dict:
-        """保存本文・読戻し（fixture）・expected_revision・current source refs の証拠。"""
+        """保存本文・identity/hash読戻し・current source refs の証拠。"""
         value = {
             "stored_content": self.text,
             "readback": self.store.readback(self.ref),
-            "expected_revision": self.revision,
             "current_source_refs": self.refs(),
         }
         if self.skill == TA:
@@ -234,8 +293,20 @@ def run_workflow(
         "current_entities": [],
         "unsupported_item_closures": [],
     }
-    if requested is not None:
+    if isinstance(requested, list):
         value["requested_scopes"] = requested
+        if requested:
+            value["started_requested_scopes"] = [
+                {
+                    "skill": row["skill"],
+                    "target": row["target"],
+                    "execution_range": row["execution_range"],
+                    "requirement": "required",
+                }
+                for row in requested
+                if isinstance(row, dict)
+                and all(key in row for key in ("skill", "target", "execution_range"))
+            ]
     value.update(input_extra or {})
     payload = {"metadata": copy.deepcopy(METADATA), "input": value}
     completed = subprocess.run(
@@ -310,14 +381,11 @@ def selection_packet() -> dict:
 class SelectionStored:
     """保存済みの E2E selection（fixture の保存・読戻し経由）。"""
 
-    def __init__(self, store: FixtureProvider, packet: dict | None = None) -> None:
+    def __init__(self, store: FixtureStore, packet: dict | None = None) -> None:
         self.packet = packet if packet is not None else selection_packet()
         self.ref = self.packet["selection_ref"]
         self.text = canonical(self.packet)
-        self.revision = "git:" + "a" * 40
-        store.save(
-            self.ref, self.text, owner=E2E, scope="selection", revision=self.revision
-        )
+        store.save(self.ref, self.text, owner=E2E, scope="selection")
         self.store = store
 
     def evidence(self, current: dict[str, str] | None = None) -> dict:
@@ -326,7 +394,11 @@ class SelectionStored:
         }
         return {
             "stored_content": self.text,
-            "readback": {"revision": self.revision, "content_hash": sha(self.text)},
+            "readback": {
+                "owner": E2E,
+                "artifact_ref": self.ref,
+                "content_hash": sha(self.text),
+            },
             "current_source_revisions": current_map,
         }
 
@@ -437,7 +509,7 @@ class IntegrationScenarioTests(unittest.TestCase):
     """qa-workflow（workflow_runtime CLI）と owner_verifiers.verify の統合シナリオ。"""
 
     def setUp(self) -> None:
-        self.store = FixtureProvider()
+        self.store = FixtureStore()
         self.arts = {skill: Stored(skill, self.store) for skill in (RA, TA, TM)}
 
     def scopes_for(self, *skills: str) -> list[dict]:
@@ -567,9 +639,8 @@ class IntegrationScenarioTests(unittest.TestCase):
     def test_p4_unregistered_or_blocked_scope_keeps_independent_verified_scopes(
         self,
     ) -> None:
-        # 期待結果: TA は verified、TM は source 変更で局所 blocked、DM は未登録で
-        #   fail-closed。workflow は can_complete=false だが、TA の verified 記録は失われない。
-        #   unverified の理由は TM=source_not_current、DM=owner_verifier_not_registered。
+        # semantic-onlyのDMはsemantic_scopesへ残り、generic verifier不在だけではblockしない。
+        # TMのstale sourceは局所blockし、TAのverified記録は保持する。
         tm_refs = self.arts[TM].refs()
         tm_refs[0]["revision"] = "rev-changed"
         tm_refs[0]["content_hash"] = "c" * 64
@@ -586,17 +657,27 @@ class IntegrationScenarioTests(unittest.TestCase):
             "normalized_input": {},
             "current_structure_state": None,
         }
+        # DMは元依頼に含まれる意味判断scopeだが、機械検証要求には含めない。
         requested = [
             required(TA, self.arts[TA].ref),
             required(TM, self.arts[TM].ref),
-            required(UNREGISTERED, "dm-target"),
         ]
         result = run_workflow(requested, [self.scopes_for(TA)[0], tm_scope, dm_scope])
         self.assertFalse(result["payload"]["can_complete"], result)
         self.assertEqual(verified_skills(result), [TA])
         self.assertEqual(
             unverified_reasons(result),
-            {TM: "source_not_current", UNREGISTERED: "owner_verifier_not_registered"},
+            {TM: "source_not_current"},
+        )
+        self.assertEqual(
+            result["payload"]["semantic_scopes"],
+            [
+                {
+                    "skill": UNREGISTERED,
+                    "target": "dm-target",
+                    "execution_range": "plan",
+                }
+            ],
         )
         ta_record = result["payload"]["verified_owner_scopes"][0]
         self.assertEqual(
@@ -870,44 +951,30 @@ class IntegrationScenarioTests(unittest.TestCase):
                     )
                     self.assertFalse(result["payload"]["can_complete"], result)
 
-    def test_a9_revision_conflict_in_readback_is_refused(self) -> None:
-        # 期待結果: 別writerが revision を進めた（readback は新 revision を返す）後に、
-        #   古い expected_revision で検証すると、F 3 Skill は artifact_revision_mismatch で
-        #   完了しない。競合を示す readback を verifier が拒否することの確認（CAS 本体は対象外）。
-        concurrent = {RA: "2", TA: "ta-r2", TM: "tm-rev-0002"}
+    def test_a9_normal_file_readback_uses_identity_and_content_hash(self) -> None:
+        # 通常保存のreadbackは対象identityと本文hashだけで成立し、provider revisionを要求しない。
         for skill in (RA, TA, TM):
             art = self.arts[skill]
-            expected_old = art.revision
-            self.store.save(
-                art.ref,
-                art.text,
-                owner=skill,
-                scope=art.packet["scope"],
-                revision=concurrent[skill],
-            )
-            evidence = {**art.evidence(), "expected_revision": expected_old}
+            evidence = art.evidence()
             with self.subTest(skill=skill):
+                self.assertEqual(
+                    set(evidence["readback"]),
+                    {"owner", "scope", "artifact_ref", "content_hash"},
+                )
+                if skill != TA:
+                    self.assertNotIn("expected_revision", evidence)
                 outcome = owner_verifiers.verify(
                     skill, owner_scope(skill, art.ref, evidence)
                 )
-                self.assertEqual(
-                    outcome,
-                    {"status": "unverified", "reason": "artifact_revision_mismatch"},
-                )
+                self.assertEqual(outcome["status"], "verified", outcome)
                 result = run_workflow(
                     self.requested_for(skill),
                     [owner_scope(skill, art.ref, evidence)],
                 )
-                self.assertFalse(result["payload"]["can_complete"], result)
-                self.assertEqual(
-                    unverified_reasons(result),
-                    {skill: "artifact_revision_mismatch"},
-                )
+                self.assert_complete(result)
 
-    def test_a10_resumed_session_with_old_expected_revision_is_refused(self) -> None:
-        # 期待結果: 中断前の expected_revision（"1"）で再開すると、保存先は revision 2 の本文に
-        #   進んでいるため、現在の readback（2）と本文（2）に対して artifact_revision_mismatch。
-        #   再開時に現在の revision（"2"）で証拠を組み直した場合だけ verified（対照）。
+    def test_a10_resume_uses_current_file_content_and_matching_readback(self) -> None:
+        # 再開時は現行本文とidentity/hash読戻しを照合し、provider revisionを必要としない。
         newer = load_example(RA, "packet-example.json")
         newer["revision"] = 2
         newer["history"].append(
@@ -921,22 +988,24 @@ class IntegrationScenarioTests(unittest.TestCase):
             }
         )
         current = Stored(RA, self.store, packet=newer)
-        resumed_with_old = {**current.evidence(), "expected_revision": "1"}
+        evidence = current.evidence()
+        self.assertNotIn("expected_revision", evidence)
+        stale_readback = copy.deepcopy(evidence)
+        stale_readback["readback"]["content_hash"] = sha(self.arts[RA].text)
         outcome = owner_verifiers.verify(
-            RA, owner_scope(RA, current.ref, resumed_with_old)
+            RA, owner_scope(RA, current.ref, stale_readback)
         )
         self.assertEqual(
-            outcome, {"status": "unverified", "reason": "artifact_revision_mismatch"}
+            outcome,
+            {"status": "unverified", "reason": "stored_artifact_readback_not_verified"},
         )
         result = run_workflow(
-            self.requested_for(RA),
-            [owner_scope(RA, current.ref, resumed_with_old)],
+            self.requested_for(RA), [owner_scope(RA, current.ref, stale_readback)]
         )
         self.assertFalse(result["payload"]["can_complete"], result)
-        self.assertEqual(unverified_reasons(result), {RA: "artifact_revision_mismatch"})
         result = run_workflow(
             self.requested_for(RA),
-            [owner_scope(RA, current.ref, current.evidence())],
+            [owner_scope(RA, current.ref, evidence)],
         )
         self.assert_complete(result)
         self.assertEqual(verified_skills(result), [RA])
@@ -944,8 +1013,7 @@ class IntegrationScenarioTests(unittest.TestCase):
     # --- qa-workflow の入力契約（X） -----------------------------------------------
 
     def test_x1_undeclared_requested_scopes_never_complete(self) -> None:
-        # 期待結果: requested_scopes が無い・空・null のときは、全 scope が verified でも
-        #   can_complete=false、scope_set_declared=false、required_scopes_undeclared。
+        # 機械検証scopeがない入力はworkflow_runtimeへdispatchせず、InvalidInputとなる。
         scopes = self.scopes_for(RA, TA, TM)
         cases = (
             ("absent", None, None),
@@ -955,23 +1023,17 @@ class IntegrationScenarioTests(unittest.TestCase):
         for label, requested, extra in cases:
             with self.subTest(case=label):
                 result = run_workflow(requested, scopes, input_extra=extra)
-                self.assertFalse(result["payload"]["can_complete"], result)
-                self.assertFalse(result["payload"]["scope_set_declared"], result)
-                self.assertIn("required_scopes_undeclared", issue_types(result))
-                self.assertEqual(sorted(verified_skills(result)), sorted([RA, TA, TM]))
+                self.assertEqual(result["runtime_status"], "invalid_input", result)
 
     def test_x2_approved_exclusion_requires_a_reference(self) -> None:
-        # 期待結果: excluded_by_approval に approval_ref が無い（欠落・空白）と、
-        #   approval_ref_missing で完了しない。
-        # 旧期待値（approval_ref があれば除外されて完了）は変更した。承認の照合手段が無いため、
-        #   具体的な参照があっても対象外は確定せず、approval_unverifiable で完了しない（利用者要求 4.4）。
+        # 実際の要求変更、理由、影響の記録が無ければ、旧approval_refだけで除外しない。
         scopes = self.scopes_for(RA, TA)
         base = [required(RA, self.arts[RA].ref), required(TA, self.arts[TA].ref)]
         for approval in (None, "   "):
             with self.subTest(approval=approval):
                 result = run_workflow(base + [excluded(TM, approval)], scopes)
                 self.assertFalse(result["payload"]["can_complete"], result)
-                self.assertIn("approval_ref_missing", issue_types(result))
+                self.assertIn("scope_change_missing", issue_types(result))
         result = run_workflow(base + [excluded(TM, "APPROVAL-001")], scopes)
         self.assertFalse(result["payload"]["can_complete"], result)
         self.assertEqual(result["payload"]["excluded_scopes"], [], result)
@@ -982,57 +1044,31 @@ class IntegrationScenarioTests(unittest.TestCase):
         self.assertIn("approval_unverifiable", issue_types(result))
 
     def test_x5_placeholder_exclusion_does_not_hide_an_unverified_scope(self) -> None:
-        # 期待結果: 承認参照がplaceholderなら、excluded_by_approval は対象外にならず、
-        #   未登録 Skill の scope は未検証のまま残る。他scopeが verified でも完了しない。
-        #   対照（具体的な承認参照）も、照合手段が無いため対象外は確定せず完了しない（旧期待値は完了）。
-        dm_scope = {
-            "skill": UNREGISTERED,
-            "target": "unregistered-target",
-            "execution_range": "plan",
-            "input_mode": "artifact",
-            "normalized_input": {},
-            "current_structure_state": None,
-        }
+        # placeholderや旧approval_refだけでは登録済み機械scopeを除外しない。
         for approval in ("未設定", "unknown", "N/A", "dummy", "失効", "承認済み", "-"):
             with self.subTest(approval=approval):
-                requested = self.requested_for(RA, TA, TM) + [
-                    {
-                        **excluded(UNREGISTERED, approval),
-                        "target": "unregistered-target",
-                    }
+                requested = self.requested_for(RA, TA) + [
+                    {**excluded(TM, approval), "target": self.arts[TM].ref}
                 ]
-                result = run_workflow(
-                    requested, self.scopes_for(RA, TA, TM) + [dm_scope]
-                )
+                result = run_workflow(requested, self.scopes_for(RA, TA, TM))
                 self.assertFalse(result["payload"]["can_complete"], result)
                 self.assertEqual(result["payload"]["excluded_scopes"], [], result)
-                self.assertEqual(
-                    unverified_reasons(result),
-                    {UNREGISTERED: "owner_verifier_not_registered"},
-                )
                 self.assertEqual(
                     [
                         row["skill"]
                         for row in result["payload"]["unverified_exclusions"]
                     ],
-                    [UNREGISTERED],
+                    [TM],
                 )
-                self.assertIn("approval_ref_missing", issue_types(result))
+                self.assertEqual(sorted(verified_skills(result)), sorted([RA, TA, TM]))
+                self.assertIn("scope_change_missing", issue_types(result))
         result = run_workflow(
-            self.requested_for(RA, TA, TM)
-            + [
-                {
-                    **excluded(UNREGISTERED, "APPROVAL-001"),
-                    "target": "unregistered-target",
-                }
-            ],
-            self.scopes_for(RA, TA, TM) + [dm_scope],
+            self.requested_for(RA, TA)
+            + [{**excluded(TM, "APPROVAL-001"), "target": self.arts[TM].ref}],
+            self.scopes_for(RA, TA, TM),
         )
         self.assertFalse(result["payload"]["can_complete"], result)
         self.assertEqual(result["payload"]["excluded_scopes"], [], result)
-        self.assertEqual(
-            unverified_reasons(result), {UNREGISTERED: "owner_verifier_not_registered"}
-        )
         self.assertEqual(
             [row["reason"] for row in result["payload"]["unverified_exclusions"]],
             ["approval_unverifiable"],
@@ -1077,11 +1113,8 @@ class IntegrationScenarioTests(unittest.TestCase):
         self.assertEqual(result["runtime_status"], "invalid_input", result)
         self.assertTrue(blocked(result))
 
-    def test_x4_unregistered_skill_stays_fail_closed(self) -> None:
-        # 期待結果: F 3 Skill 以外の未登録 Skill（defect-management / test-evaluation）を
-        #   required で宣言すると、登録が無いため unverified（owner_verifier_not_registered）。
-        #   その他の scope が verified でも完了しない。承認済み除外（approval_ref あり）なら、
-        #   その scope は完了判定から外れる（対照）。
+    def test_x4_semantic_scope_does_not_require_generic_owner_verifier(self) -> None:
+        # 意味判断scopeを機械検証要求集合へ混ぜず、担当Skillの評価対象として残す。
         for skill in (UNREGISTERED, "test-evaluation"):
             with self.subTest(skill=skill):
                 dm_scope = {
@@ -1092,30 +1125,20 @@ class IntegrationScenarioTests(unittest.TestCase):
                     "normalized_input": {},
                     "current_structure_state": None,
                 }
-                requested = self.requested_for(RA, TA, TM) + [
-                    required(skill, "unregistered-target")
-                ]
+                requested = self.requested_for(RA, TA, TM)
                 result = run_workflow(
                     requested, self.scopes_for(RA, TA, TM) + [dm_scope]
                 )
-                self.assertFalse(result["payload"]["can_complete"], result)
-                self.assertEqual(
-                    unverified_reasons(result),
-                    {skill: "owner_verifier_not_registered"},
+                self.assert_complete(result)
+                self.assertIn(
+                    {
+                        "skill": skill,
+                        "target": "unregistered-target",
+                        "execution_range": "plan",
+                    },
+                    result["payload"]["semantic_scopes"],
                 )
-                self.assertIn("unsupported_skill_verifier", issue_types(result))
-        # 旧期待値: 承認済み除外（approval_ref あり）なら完了する。
-        # 新期待値: 対象外は確定しない。scope は必須のまま残り、workflow_scopes に無いので欠落し、完了しない。
-        excluded_result = run_workflow(
-            self.requested_for(RA, TA, TM) + [excluded(UNREGISTERED)],
-            self.scopes_for(RA, TA, TM),
-        )
-        self.assertFalse(excluded_result["payload"]["can_complete"], excluded_result)
-        self.assertEqual(excluded_result["payload"]["excluded_scopes"], [])
-        self.assertEqual(
-            excluded_result["payload"]["missing_requested_scopes"],
-            [{"skill": UNREGISTERED, "target": None, "execution_range": "plan"}],
-        )
+                self.assertNotIn(skill, unverified_reasons(result))
 
 
 if __name__ == "__main__":

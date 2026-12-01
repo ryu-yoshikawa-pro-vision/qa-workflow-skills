@@ -1,0 +1,10 @@
+[
+  {
+    "query": "登録済みSafari制約のsource revisionが変わりました。現在も使える根拠を確かめてentryの状態を更新してください。",
+    "should_trigger": true
+  },
+  {
+    "query": "既存の端末制約を今回のProduct Risk評価に参照してください。knowledge自体は変更しません。",
+    "should_trigger": false
+  }
+]

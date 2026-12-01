@@ -394,13 +394,13 @@ def _owner_transport_paths(value: Any) -> frozenset[tuple[str | int, ...]]:
                     readback.get("content"), str
                 ):
                     paths.add(base + ("batch_readbacks", item_index, "content"))
-        provider_readbacks = evidence.get("provider_readbacks")
-        if isinstance(provider_readbacks, list):
-            for item_index, readback in enumerate(provider_readbacks):
+        artifact_readbacks = evidence.get("artifact_readbacks")
+        if isinstance(artifact_readbacks, list):
+            for item_index, readback in enumerate(artifact_readbacks):
                 if isinstance(readback, dict) and isinstance(
                     readback.get("content"), str
                 ):
-                    paths.add(base + ("provider_readbacks", item_index, "content"))
+                    paths.add(base + ("artifact_readbacks", item_index, "content"))
 
     def visit(node: Any, path: tuple[str | int, ...]) -> None:
         if isinstance(node, dict):

@@ -1,6 +1,6 @@
 ---
 name: test-condition-analysis
-description: Independently identify reusable common test-condition candidates from current specifications, Authority refs, product feature inventory, and available UI or item refs. When the user asks (in Japanese or English) to list, maintain or recheck common test-condition candidates (共通テスト条件候補, COND ID, 根拠revision, stale化, ITEMとの照合), load this Skill first, before analysing. Use for stable COND IDs, evidence, lifecycle, source revision impact, and advisory candidate crosschecks; do not use for formal TCN/CI, item applicability decisions, expected results, risk scoring, or test execution.
+description: 複数feature/item kindで再利用する条件候補、とくに未確認の非機能テスト条件を候補のまま抽出し、不足evidenceと適用可能なitem kindを整理するときに使用する。source/dependency/currentnessを確認し、Authority revision変更後は影響候補だけを特定する。同名異義CONDのID維持や分割・統合・廃止履歴を管理する。
 ---
 
 # Test Condition Analysis
@@ -25,10 +25,10 @@ Do not start for formal TCN / CI / disposition / expected-result design (`test-c
 6. Report possible missing item refs, item candidates without a pair proposal, condition candidates without a pair proposal, incomplete source population, and unconfirmed candidates as review prompts. Do not decide applicability, exclusion, duplication, or coverage.
 7. Keep candidate counts, E-owned applicability/formal-design results, and execution counts separate. D outputs `null`/not-provided for measurements owned by E or execution owners; zero candidates do not mean 100% coverage.
 
-Older v1 item and condition artifacts without `feature_inventory_context` remain readable with IDs/history preserved, but their crosscheck is incomplete until a new materialization carries current B context. A well-formed item ID that is not present is reported as unconfirmed with a recheck request; D does not create the item or decide that it is formally rejected.
+`feature_inventory_context.current_change_ids` is required for both item and condition candidates and is the exact event population from `feature-analysis.event_change_ids`, including unclassified changes; it is not all retained DIF history. The snapshot and analysis handoff must match, and consumers do not re-fetch Git. Prior machine artifacts without the current context/history contract are not read or migrated automatically; preserve them unchanged and rebuild current candidates from available source material and valid decisions/evidence. Current-format IDs and append-only history remain stable across ordinary updates. A well-formed item ID that is not present is reported as unconfirmed with a recheck request; D does not create the item or decide that it is formally rejected.
 
 ## Save and resume
 
-The artifact owner is `test-condition-analysis`; `artifact_ref` is a logical owner ref, not a file path. A write precondition carries owner, scope, artifact ref, expected provider revision, source refs/revisions, permission requirement, approval ref, and resume owner for the A-owned adapter. The helper does not persist data or authenticate permission/approval. The selected provider must perform native CAS/create-if-absent and an independent hash-matching readback before the artifact is current. Preserve draft output and block persistence if that contract is unavailable. Re-evaluate only candidates affected by changed evidence refs.
+The artifact owner is `test-condition-analysis`; `artifact_ref` is a logical owner ref, not a file path. Save to the allowed root with ordinary filesystem operations. Before replacement, compare the actual current artifact with the candidate and check ID continuity, retirements, reasons, and source changes. After saving, read the current file and validate its structure, identity, content fingerprint, history, and currentness. The helper does not persist data or establish permission and approval. No provider revision, CAS, save approval, or write receipt is required. If a save result is uncertain, read the target file before retrying. Re-evaluate only candidates affected by changed evidence refs.
 
 Use `assets/output-template.md` and the contracts in `references/guidance.md` and `references/data-contract.md`.

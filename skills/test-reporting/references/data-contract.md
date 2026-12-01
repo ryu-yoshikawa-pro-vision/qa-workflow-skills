@@ -18,7 +18,7 @@
 
 ## 保存・履歴
 
-報告snapshotは、source revisionに紐づくimmutableなsnapshotとして案件の保存先へ保存する。新規はprovider-nativeなcreate-if-absent、保存後に独立readbackを必要とする。同じ`snapshot_ref`の再保存は同一内容の確認とし、上書きしない。保存provider・承認が未選定の場合は保存をblockedにし、集計結果の提示までは続行できる。他ownerの正本（計画、元結果、欠陥）を複製して第二の正本にしない。
+報告snapshotはsource revisionに紐づくimmutableな通常JSON artifactとして許可済み保存先に保存する。同じ`snapshot_ref`の再保存は同一内容なら再利用し、異なる内容ならconflictにする。保存後に実体を読み、identity・content hash・構造を照合する。保存権限不足や読戻し不一致は保存scopeだけを未完了とし、集計結果の提示は続ける。他ownerの正本（計画、元結果、欠陥）を複製して第二の正本にしない。
 
 ## 各ownerの結果の投影（PR #22）
 

@@ -1,30 +1,27 @@
 ---
 name: feature-analysis
-description: 製品の機能階層・機能ID・情報源母集団・開発差分・変更履歴（UI/API/バッチ/連携/権限/データ処理）を、初回製品分析・PR更新・merge・release・資料改版のときに調査する。「機能一覧・機能ID・機能差分・source revisionの更新や確認」を求められたら、自分でファイルを調べる前に必ずこのSkillを読み込んで従う。
+description: 機能・source inventoryの抽出完全性、網羅率と分母（未確認sourceを0件扱いしないこと）を確認するときに使用する。初回QA、PR更新、merge/release、仕様改版でUI・API・batch・連携・認可・data処理の機能ID、source境界、差分と影響も分析し、機能IDの分割・統合・廃止履歴を更新する。source抽出とtest coverageは区別し、テスト網羅率だけの確認はcoverage-analysisへ渡す。
 ---
 
 # 製品機能と開発差分の分析
 
 ## 実行契約
 
-1. 対象案件の許可された情報源・基準revision・保存先を確認し、references/guidance.mdとreferences/data-contract.mdに従います。
-2. Issue、仕様・設計、コード、既存テスト、PR全差分、必要な実対象観測を列挙します。取得できない資料・未完了pagination・未分析領域を隠しません。
-3. UI・API・バッチ・外部連携・認可・データ処理を含む機能を安定IDと親子関係で同定します。ファイルpathを機能IDにせず、実装要素は別のrefに保持します。
-4. 名称変更、追加、変更、分割、統合、削除、廃止に対し旧機能ID・根拠・revisionを維持します。未知の変更を影響なしに分類しません。
-5. Gitの全ファイルとbase→headの差分は許可されたlocal checkoutのfull commit SHAに対しscripts/git_source_inventory.pyで列挙します。renameをold/new pathで記録し、列挙失敗・未対応データをcompleteにしません。Issueや外部設計の取得には許可済みの提供手段を使用します。
-6. scripts/feature_registry.pyでsource inventory、feature hierarchy、candidate、変更分類、履歴、旧HEAD、分母0を検証します。結果のcompleteは宣言された情報源境界での機械検証であり、製品全機能の発見保証ではありません。
-   Git差分がある場合、scripts/reconcile_git_coverage.pyでGit列挙した全変更pathと機能差分台帳を突き合わせます。未登録変更を分類済みと報告せず、製品CIへはこの照合結果も渡します。gitlink／submodule内部を未取得ならsourceはincompleteです。
-7. 明示選択されたローカル保存先ではproject-context/scripts/artifact_store.pyとpersist_snapshotでCAS・履歴・独立readbackを検証します。code sourceを含む台帳の保存には信頼済み呼出し元が指定したgit_inventory_requestsを必須とし、Git全体・差分を再取得して照合します。未取得のsubmoduleや未登録DIFがあれば保存をblockします。未選定の遠隔保存providerの代用にはしません。
-8. 案件の保存先がnative CASと履歴・独立readbackを保証できない場合は保存をblockします。認証済みの承認を得る前に対象外へ変更しません。
-9. 下流へ機能ID・source refs/revisions・未分類・未知領域・成果物ref/revisionを渡します。仕様Authorityはspec-analysis、Product Riskはtest-analysis、正式TCNはtest-condition-designが正本です。
+1. 利用者が指定したsource、許可された作業範囲、既存機能台帳を確認します。Issue、仕様、設計、コード、既存テスト、PR差分のrevision・scope・取得制限・未知領域をsource別に保持します。
+2. UI、API、batch、外部連携、認可、data処理を含む意味上の機能を階層化します。file pathを機能IDにせず、実装refは別に記録します。
+3. 機能IDはsemantic identityに結び付け、renameやpath移動で再採番しません。split、merge、retireは旧IDと履歴を残します。
+4. 差分を`impact`、`no_impact`、`out_of_scope`、`unclassified`、`unresolved`に分類します。正式な対象外・無影響判断には必要な人間の判断と根拠を記録し、単なるapproval文字列で認証済みと主張しません。
+5. Git sourceは`scripts/git_source_inventory.py`でfull SHAのtreeとbase→head差分を取得し、`scripts/reconcile_git_coverage.py`で全変更pathとDIFを照合します。pagination・submodule・権限・未解析pathを隠しません。
+6. `scripts/feature_registry.py`でsource母集団、機能階層、候補、変更分類、履歴、分母0、今回のevent変更母集団を検証します。completeは申告した境界内の機械検証であり全製品機能の発見保証ではありません。
+7. 成果物依頼は既存正本を更新し、指定がなければ許可されたQA root内の`features/feature-registry.json`へ保存します。更新前に実ファイルと差分を確認し、既存ID・履歴を保ちます。通常保存にCAS、専用provider、認証callbackを要求しません。
+8. 保存後は実JSONを読み、schema・ID・履歴・event変更母集団・source refs・snapshot hash・現在性を検証します。現行schemaに適合しない旧機械成果物は自動変換せず、旧ファイルを保全して元sourceと有効な判断から現行形式を再作成します。保存不能や曖昧な正本は正しく報告し、読取・分析を続けられる範囲は続けます。
+9. 下流へ機能ID、同一の`event_change_ids`母集団、source refs/revisions、未分類・未知領域、成果物ref・revisionを渡します。仕様Authorityは`spec-analysis`、Product Riskは`test-analysis`、正式TCNは`test-condition-design`のowner責務です。
 
 ## リソース
 
-- 分析手順: references/guidance.md
-- 機械可読契約: references/data-contract.md
-- 出力例: assets/output-template.md
-- 解析・履歴検証: scripts/feature_registry.py
-- Git全体snapshot・差分列挙: scripts/git_source_inventory.py
-- Git差分と機能差分台帳の照合: scripts/reconcile_git_coverage.py
-
-Git管理の機能台帳JSONを正本にする案件では、`project-context/scripts/git_artifact_store.py`を`persist_snapshot`へ明示的に渡すことができます。Git branchのcommit SHAによるnative CASと履歴読戻しを利用し、SQLite・Gitの二重正本を作りません。どちらも選定されていない案件では、保存をblockedとします。
+- 分析手順: `references/guidance.md`
+- JSON契約: `references/data-contract.md`
+- 出力例: `assets/output-template.md`
+- 機能一覧・履歴検証: `scripts/feature_registry.py`
+- Git tree・差分列挙: `scripts/git_source_inventory.py`
+- Git差分照合: `scripts/reconcile_git_coverage.py`

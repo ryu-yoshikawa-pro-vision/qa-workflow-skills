@@ -1,0 +1,10 @@
+[
+  {
+    "query": "既存Project Contextに、案件共通の環境別制限、用語、合意済み前提を追記して整合を確認してください。",
+    "should_trigger": true
+  },
+  {
+    "query": "Project Contextを必須にするべきか、一般的な運用上の利点だけ説明してください。",
+    "should_trigger": false
+  }
+]

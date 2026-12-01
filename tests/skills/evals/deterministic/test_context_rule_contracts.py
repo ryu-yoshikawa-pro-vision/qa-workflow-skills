@@ -30,6 +30,11 @@ class ContextRuleContractFixtureTests(unittest.TestCase):
                 "context-rule-candidate",
             ),
             ("context-rule-synthesis", "run-example.json", "context-synthesis-run"),
+            (
+                "context-rule-synthesis",
+                "run-example-v2.json",
+                "context-synthesis-run",
+            ),
         )
         for skill, filename, kind in examples:
             with self.subTest(skill=skill, filename=filename):
@@ -44,7 +49,7 @@ class ContextRuleContractFixtureTests(unittest.TestCase):
                 )
 
     def test_run_fixture_keeps_request_scope_single_source_of_identity(self) -> None:
-        run = load_example("context-rule-synthesis", "run-example.json")
+        run = load_example("context-rule-synthesis", "run-example-v2.json")
         operation_input = run["operation_input"]
         self.assertNotIn("requested_scope", operation_input)
         identity = context_artifacts.workflow_operation_id(
@@ -53,8 +58,16 @@ class ContextRuleContractFixtureTests(unittest.TestCase):
         self.assertEqual(run["workflow_operation_id"], identity)
         self.assertEqual(run["run_identity"], context_artifacts.run_identity(identity))
 
-    def test_zero_change_run_needs_exact_provider_readback(self) -> None:
+    def test_legacy_run_fixture_keeps_v1_read_contract(self) -> None:
         run = load_example("context-rule-synthesis", "run-example.json")
+        self.assertEqual(run["schema_version"], context_artifacts.SCHEMA_VERSION)
+        self.assertIn("planned_candidate_ops", run["triage_plan"])
+        self.assertEqual(
+            context_artifacts.validate_artifact(run, "context-synthesis-run"), run
+        )
+
+    def test_zero_change_run_needs_exact_artifact_readback(self) -> None:
+        run = load_example("context-rule-synthesis", "run-example-v2.json")
         source_content = "Example payment refund specification.\n"
         source_hash = hashlib.sha256(source_content.encode("utf-8")).hexdigest()
         source = run["operation_input"]["input_sources"][0]
@@ -93,7 +106,7 @@ class ContextRuleContractFixtureTests(unittest.TestCase):
         verified = context_artifacts.completion_check(
             run,
             root_binding="fixture-root:context-artifacts",
-            provider_readbacks=[source_readback, readback],
+            artifact_readbacks=[source_readback, readback],
             run_readback_revision="fixture:revision-1",
         )
         self.assertTrue(verified["complete"], verified)
@@ -101,7 +114,7 @@ class ContextRuleContractFixtureTests(unittest.TestCase):
         rejected = context_artifacts.completion_check(
             run,
             root_binding="fixture-root:context-artifacts",
-            provider_readbacks=[source_readback, altered],
+            artifact_readbacks=[source_readback, altered],
             run_readback_revision="fixture:revision-1",
         )
         self.assertFalse(rejected["complete"], rejected)
@@ -116,7 +129,7 @@ class ContextRuleContractFixtureTests(unittest.TestCase):
             ),
             (
                 "context-rule-synthesis",
-                "run-example.json",
+                "run-example-v2.json",
                 "context-synthesis-run",
                 "CRS-OUT-001",
             ),

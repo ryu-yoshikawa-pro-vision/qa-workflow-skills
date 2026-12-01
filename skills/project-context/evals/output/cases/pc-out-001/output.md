@@ -1,9 +1,10 @@
 # Project Contextの確認・変更
 
-- 判定状態：unconfirmed
-- 対象案件と許可された探索範囲：Sample、許可候補docs/context.md
-- 既存候補ref／revision／確認状態：docs/context.md、revision取得不可、403
-- Project Contextの正本ref／revision：未確認
-- 既存16節・DEC/ASMと必要stable keyの検証結果：読込不可のため未検証
-- blockedの操作・理由・再開条件：新規作成と更新がblocked。docs/context.mdのread権限取得後に再確認
-- native create-if-absent／CAS、履歴再取得、独立readbackの結果：未実施。保存先と権限未確認
+- 判定状態：blocked
+- 依頼と対象範囲：SampleのContext新規保存依頼。許可範囲はcontext.md
+- 参照した正本・許可範囲：context.mdは403で読取不能。不存在とは判断できない
+- 依頼に必要なDEC/ASM・stable key：既存正本の確認後に必要項目だけ調べる
+- 不足情報・読取不能と影響：既存pathの読取権限と正本状態が不明
+- 変更差分と根拠：未確認の別pathへ新規正本を作らない
+- 保存先と通常ファイルの保存・検証結果：保存していない
+- 未完了と再開条件：context.mdの読取と許可された保存先を確認する。可能な読取専用分析は続行

@@ -13,13 +13,13 @@ US、UC、Behavior、AC、業務ルール、仕様根拠、UNKNOWNの解決は`s
 ## Authorityと観測事実
 
 - UI構造の存在・名称・到達方法は、使用したcurrent source refと取得revisionに紐付けます。
-- screenshot、Figma、live UI、repository実装、usability finding、WCAG結果は、Project ContextでAuthorityと指定されない限り、期待仕様の正本ではありません。
+- screenshot、Figma、live UI、repository実装、usability finding、WCAG結果は、既存のAuthority契約で指定されない限り、期待仕様の正本ではありません。
 - 画面上の観測結果と期待挙動が異なる場合、観測事実をUI packageへ残し、期待挙動の変更はAuthority owner・承認者へ戻します。
 - 現在の`ui-target-v1`ではUI行のsource provenanceを独立列として保持しません。既存のAuthority参照をUI source refの代用にせず、source refは編集／レビューhandoff証拠に保持します。共有runtimeが証拠を保存できない場合は正式な外部接続をblockedにします。
 
 ## 分析手順
 
-1. Project Contextから対象repository／source、revision、機能ID、scope、保存先、正本owner、承認済み編集範囲を確認します。
+1. 利用者の依頼・許可範囲・既存資料から対象repository／source、revision、機能ID、scope、保存先、正本owner、承認済み編集範囲を確認します。Project Contextが利用可能なら必要な意味情報を参照しますが、Context作成を前提にしません。
 2. 現行packageは`ui_target_package.py inspect`で読取り、有効な`update_snapshot`とpackage versionを保持します。旧形式は`spec-analysis`へ渡して既存migration contractを使います。
 3. UI sourceの確認範囲と未確認領域を記録し、PAGE、STATE、VIEW、STEP、MODAL、BROWSER-DIALOG、PANEL、POPOVER、GLOBAL UI、EXTERNAL、SHARED PAGEを意味に応じて分類します。分類不能な構造に仮IDを付けません。
 4. 操作、対象構造、関係するScope、Authority refを確認します。構造が同じであることだけからUCや期待結果を推測しません。

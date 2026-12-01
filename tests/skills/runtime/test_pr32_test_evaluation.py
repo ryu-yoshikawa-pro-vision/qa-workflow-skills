@@ -235,6 +235,21 @@ def adoption(**overrides):
     return value
 
 
+def requester_confirmation(**overrides):
+    value = {
+        "source": "requester_response",
+        "confirmation_ref": "answer:1",
+        "confirmed_by": "requester:1",
+        "decision": "adopt",
+        "operation": "adopt_improvement",
+        "improvement_ref": "IMP-1",
+        "artifact_revision": "prop-1",
+        "scope_ref": "scope:checkout",
+    }
+    value.update(overrides)
+    return value
+
+
 def advance(improvement, event):
     result = evaluation.advance_improvement(improvement, event, NOW)
     return result
@@ -303,6 +318,49 @@ class ImprovementLifecycleTests(unittest.TestCase):
                 result = advance(proposal(), {"type": "adopt", "approval": approval})
                 self.assertEqual(result["status"], "blocked")
                 self.assertEqual(result["improvement"]["state"], "proposed")
+
+    def test_requester_response_can_adopt_only_the_bound_proposal(self):
+        item = proposal(requester="requester:1")
+        result = advance(
+            item,
+            {
+                "type": "adopt",
+                "requester": "requester:1",
+                "confirmation": requester_confirmation(),
+            },
+        )
+        self.assertEqual(result["status"], "advanced")
+        self.assertEqual(result["improvement"]["adoption_ref"], "answer:1")
+
+        for name, overrides in {
+            "different requester": {"confirmed_by": "requester:2"},
+            "wrong revision": {"artifact_revision": "prop-0"},
+            "wrong scope": {"scope_ref": "scope:other"},
+            "wrong improvement": {"improvement_ref": "IMP-2"},
+            "no response ref": {"confirmation_ref": ""},
+            "no explicit decision": {"decision": ""},
+        }.items():
+            with self.subTest(name=name):
+                result = advance(
+                    item,
+                    {
+                        "type": "adopt",
+                        "requester": "requester:1",
+                        "confirmation": requester_confirmation(**overrides),
+                    },
+                )
+                self.assertEqual(result["status"], "blocked")
+
+    def test_requester_response_does_not_claim_authenticated_authority(self):
+        result = advance(
+            proposal(requester="requester:1"),
+            {
+                "type": "adopt",
+                "requester": "requester:1",
+                "confirmation": requester_confirmation(),
+            },
+        )
+        self.assertNotIn("authentication_verified", result["improvement"])
 
     def test_steps_cannot_be_skipped(self):
         adopted, handed, applied = self.full_path()
@@ -527,6 +585,31 @@ class InputsHandoffAndPropagationTests(unittest.TestCase):
         self.assertFalse(
             evaluation.handoff_status([{**item, "confirmation": None}], NOW)["closed"]
         )
+
+    def test_receiver_response_closes_only_its_bound_handoff(self):
+        confirmation = {
+            "source": "receiver_response",
+            "confirmation_ref": "answer:receiver-1",
+            "confirmed_by": "ops",
+            "decision": "accept_handoff",
+            "operation": "confirm_handoff",
+            "artifact_revision": "a1",
+            "item_ref": "item:1",
+        }
+        item = {
+            "item_ref": "item:1",
+            "receiver": "ops",
+            "artifact_revision": "a1",
+            "confirmation": confirmation,
+        }
+        self.assertTrue(evaluation.handoff_status([item], NOW)["closed"])
+        wrong_receiver = {**item, "receiver": "other"}
+        self.assertFalse(evaluation.handoff_status([wrong_receiver], NOW)["closed"])
+        wrong_revision = {
+            **item,
+            "confirmation": {**confirmation, "artifact_revision": "a0"},
+        }
+        self.assertFalse(evaluation.handoff_status([wrong_revision], NOW)["closed"])
 
     def test_plan_change_propagates_only_to_dependents(self):
         depends_on = {

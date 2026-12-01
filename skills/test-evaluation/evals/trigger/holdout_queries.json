@@ -1,0 +1,10 @@
+[
+  {
+    "query": "今期の一つの製品QAについて品質、追跡性、工数、再利用の状況を振り返り、過去改善の効果を記録してください。",
+    "should_trigger": true
+  },
+  {
+    "query": "Agent Skillのdescriptionを入れ替えた前後で、QA作業時間を測って比較してください。",
+    "should_trigger": false
+  }
+]

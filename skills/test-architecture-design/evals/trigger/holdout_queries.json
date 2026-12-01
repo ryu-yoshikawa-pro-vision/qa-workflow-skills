@@ -1,0 +1,10 @@
+[
+  {
+    "query": "確定したQA要求ごとに検証レベル、担当、必要環境と共有data準備を割り当ててください。",
+    "should_trigger": true
+  },
+  {
+    "query": "選択済みの状態遷移を網羅するtest caseの操作手順とassertionを書いてください。",
+    "should_trigger": false
+  }
+]

@@ -35,7 +35,7 @@ def metadata(
         "envelope_version": "1",
         "skill": "test-analysis",
         "runtime_contract_version": "runtime-v2",
-        "generator_contract_version": "analysis-entities-v1",
+        "generator_contract_version": "analysis-entities-v2",
         "runtime_unit_key": "artifact:analysis_entities:all",
         "model_key": None,
         "model_type": None,
@@ -245,6 +245,28 @@ class AnalysisEntityRuntimeTests(unittest.TestCase):
         self.assertIn(("test_analysis_context", "analysis-context:all"), identities)
         self.assertIn(("product_risk", "R-001"), identities)
         self.assertIn(("environment_requirement", "env-1"), identities)
+        self.assertRegex(result["payload"]["semantic_fingerprint"], r"^[0-9a-f]{64}$")
+
+    def test_owner_semantic_fingerprint_tracks_machine_entity_meaning(self) -> None:
+        baseline_input = valid_input()
+        baseline = run(baseline_input)["payload"]["semantic_fingerprint"]
+
+        presentation_update = copy.deepcopy(baseline_input)
+        failure = presentation_update["product_risks"][0]["failure"]
+        presentation_update["product_risks"][0]["failure"] = (
+            "  " + "  ".join(failure.split()) + "  "
+        )
+        self.assertEqual(
+            baseline,
+            run(presentation_update)["payload"]["semantic_fingerprint"],
+        )
+
+        meaning_update = copy.deepcopy(baseline_input)
+        meaning_update["product_risks"][0]["failure"] = "payment is charged twice"
+        self.assertNotEqual(
+            baseline,
+            run(meaning_update)["payload"]["semantic_fingerprint"],
+        )
 
     def test_missing_join_row_is_invalid(self) -> None:
         value = valid_input()
@@ -910,6 +932,22 @@ class AnalysisEntityRuntimeTests(unittest.TestCase):
             workflow_metadata,
             {
                 "workflow_ref": "00000000-0000-4000-8000-000000000016",
+                "requested_scopes": [
+                    {
+                        "skill": "test-analysis",
+                        "target": None,
+                        "execution_range": None,
+                        "requirement": "required",
+                    }
+                ],
+                "started_requested_scopes": [
+                    {
+                        "skill": "test-analysis",
+                        "target": None,
+                        "execution_range": None,
+                        "requirement": "required",
+                    }
+                ],
                 "workflow_scopes": [
                     {
                         "skill": "test-analysis",

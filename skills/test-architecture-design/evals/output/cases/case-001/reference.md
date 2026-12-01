@@ -42,9 +42,9 @@
 
 ## 承認
 
-| 対象scope         | artifact_ref                        | revision | 承認主体・role        | 承認証拠ref     | 状態     | 失効条件                       |
-| ----------------- | ----------------------------------- | -------- | --------------------- | --------------- | -------- | ------------------------------ |
-| orders-release-q4 | fixture://qa/architecture/orders-r1 | arch-r1  | QA architecture owner | APPROVAL-ARCH-1 | 承認済み | sourceまたは割当revisionの変更 |
+| 対象scope         | artifact_ref                        | revision | 回答者 | role（正式権限が必要な場合のみ） | 回答・承認ref | 状態     | 失効条件                       |
+| ----------------- | ----------------------------------- | -------- | ------ | -------------------------------- | ------------- | -------- | ------------------------------ |
+| orders-release-q4 | fixture://qa/architecture/orders-r1 | arch-r1  | 依頼者 | -                                | ANSWER-ARCH-1 | 承認済み | sourceまたは割当revisionの変更 |
 
 ## 変更影響・handoff
 

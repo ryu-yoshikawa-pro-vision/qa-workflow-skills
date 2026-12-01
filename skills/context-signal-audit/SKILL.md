@@ -1,11 +1,15 @@
 ---
 name: context-signal-audit
-description: 単一の仕様・決定・承認済みASM・実装確認・探索成果物から、後の別workflowでも使える中立な観察事実を抽出し、範囲確定済みのcontext-signal-batchとして記録する。既存batchの再利用・一次情報で確認した抽出誤りの訂正も扱う。横断的な候補裁定、仕様Authority、正式risk、質問発行、広域検索は担当しない。
+description: 単一の一次sourceから得る観察事実・環境条件を後続workflowで再利用する価値があり、有効な既存batchで足りない場合に補助分析として使用する。通常の資料参照、既存batchの再利用、横断法則の分析は対象外。明示要求・訂正batchにも対応し、利用者の無効指定を尊重する。機能/source inventoryの抽出網羅率や分母はfeature-analysisへ渡し、テスト条件、Coverage Item、仕様Authority、正式Risk、質問発行は担当ownerへ渡す。
 ---
 
 # Context Signal Audit
 
 一つのsourceから、将来の別機能・別workflowで使える観察事実と差異条件を切り出します。事実を候補ruleや正式仕様へ昇格させず、sourceごとの不変batchに保存します。
+
+## 起動と保存
+
+通常の資料を読むだけなら起動しません。未指定時は、再利用価値のある中立signalが必要で、有効な既存batch・Knowledgeで足りない場合だけ補助として起動します。利用者が無効化した場合は起動せず、非保存指定では新規batchを永続化しません。許可された一時分析は可能ですが、正式保存が必須ならそのscopeを未完了にします。必須/補助、対象、rangeの明示指定は優先します。
 
 ## 実行手順
 
@@ -26,7 +30,7 @@ description: 単一の仕様・決定・承認済みASM・実装確認・探索�
 - 未承認回答は短いsanitized要約とQ/ref/revision/scope/未承認状態のみを保持し、回答本文を保存しません。
 - 完全な取得・抽出と保存本文の初回`scan_completeness`は別の概念です。保存済みpartial batchも、現在のsource hashと要求範囲を照合したときに限り狭い要求へ再利用できます。複数batchの和集合は同じsource/hash/条件のactive batchだけで証明し、訂正対象の過去readbackを欠く場合や競合訂正がある場合は未完了にします。
 - 広いbatchの再利用では`execution_range`を今回の要求のうち当該batchが担当する範囲として記録します。`actual_inspected_range`と完全一致させず、owner verifierでbatchの範囲包含と全要求の和集合を確認します。
-- Aの試行結果はqa-workflowの既存state providerへ`context_workflow_state.py`から保存し、再開時はreadbackします。attemptは元の必須要求と実batch ref群を保持し、後続の再試行は同じ要求の最新結果として扱いながら過去履歴を残します。保存・列挙・履歴・条件付き更新は指定root上で行い、認可が必要な共有更新や外部操作はそれぞれの既存owner境界に従います。
+- Aの試行結果はqa-workflowの既存workflow state JSONへ`context_workflow_state.py`から保存し、再開時は現在の記録を読みます。attemptは元の必須要求と実batch ref群を保持します。訂正batchは別refの通常JSONとして保存し、旧batchを上書きしません。workflow stateは今回の要求・実結果・未完了の復元に必要な範囲で保持し、全revision履歴を要求しません。認可が必要な共有更新や外部操作はそれぞれの既存owner境界に従います。
 - 同一ホストのnative conditional updateが利用できないfilesystemでは更新を行いません。fixture成功は実運用のroot許可・保存・readbackを証明しません。
 
 ## リソース

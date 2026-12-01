@@ -1,6 +1,6 @@
 # QAテスト分析・設計・コンテキスト抽出・UI/UX評価・WCAG・Regression・Exploration・知識管理・E2Eワークフロー Agent Skills
 
-設計・開発の共通前提：[QA Skill設計・開発の共通原則](docs/reference/qa-skill-design-principles.md)。Skillは専門QAに集中し、不要な作り込み・過剰防衛・管理責務を削減します。
+設計・開発の共通前提：[QA Skill設計・開発の共通原則](docs/reference/qa-skill-design-principles.md)。Skillは専門QAに集中し、不要な作り込み・過剰防衛・管理責務を削減します。コード・Skill・文書は有効な正本に同期し、不要な旧実装・旧記述を残しません。
 
 新規・変更機能のQA成果物作成を中心に、workflowをまたぐ中立signalの蓄積と仮説候補の再利用、UI/UX評価、live usability inspection、WCAG-EM 2.0適合性評価、Regression baseline / Run履歴、Charterに沿った探索・Investigation、QA knowledge lifecycle、要求されたPlaywright E2E実装・実行・分析・報告を成果物ベースで扱うAgent Skills群です。
 
@@ -84,7 +84,7 @@ skills/
 
 変更前に、既存機能で解決できるか、リポジトリ内の処理を再利用できるか、言語標準、browser / platform / framework / SDK、導入済みライブラリ、信頼できる既存ライブラリの順で確認します。それでも現在の要件を満たせない場合だけ、満たせない具体的な契約を説明したうえで必要最小限の独自実装を追加します。同等以上の正確性、安全性、互換性、保守性、検証可能性を保ち、取得できない情報を推測値で埋めず、完了条件に必要な情報が不足するときは未確定・未完了として扱います。
 
-既存ライブラリの導入は自動的に選ばず、必要機能との適合、重複、ライセンス、保守状況、互換性、セキュリティ、CI / 実行環境への影響を確認します。独自実装を避けること自体は目的にしません。テスト技法、成果物ID / traceability、revision / CAS / reservation、state transition、schema validation、WCAG procedure / applicability、WCAG-EM sampling、EARL変換、security boundary、data protection、regression testなど、プロジェクト固有の決定論的契約は、代替ツールがあるだけでは削除しません。
+既存ライブラリの導入は自動的に選ばず、必要機能との適合、重複、ライセンス、保守状況、互換性、セキュリティ、CI / 実行環境への影響を確認します。独自実装を避けること自体は目的にしません。テスト技法、成果物ID / traceability、実際に必要な更新競合・副作用保護、state transition、schema validation、WCAG procedure / applicability、WCAG-EM sampling、EARL変換、security boundary、data protection、regression testなど、プロジェクト固有の決定論的契約は、代替ツールがあるだけでは削除しません。通常のMarkdown/JSON保存へ一律にprovider CAS・予約・認証処理を要求しません。
 
 <!-- dprint-ignore -->
 | Skill                         | 責務                                                                                           |
@@ -130,6 +130,14 @@ skills/
 | `wcag-conformance-evaluation` | WCAG-EM 2.0に沿ったWCAG 2.0 / 2.1 / 2.2のformal evaluation、sampling、report、claim、EARL      |
 
 PR #40ではこの2 Skill構成を維持します。導入前・1 Skill・2 Skillの正式比較による最終構成選定は、本格利用後に実測して行うため、現在の登録を最適構成の選定結果とはみなしません。
+
+## QA運用・利用者向けガイド
+
+通常のQA成果物は、指定がなければ許可済み作業先へMarkdown/JSONとして保存します。workflow stateは必要な継続・再開に限り、実際の共有副作用には担当ownerの排他・権限条件を適用します。[実装Plan](docs/plans/2026-11-27_111830_qa-operating-improvements_00_index.md)と[利用者向けガイド](docs/reference/qa-workflow-user-guide.md)に現行の範囲と契約を記載しています。
+
+- [共通運用契約](docs/reference/qa-workflow-operating-contract.md): 質問・承認・保存・再開・完了の責務とタイミング。
+- [Skill別成果物マトリクス](docs/reference/qa-workflow-artifact-matrix.md): QA Skillの開始条件、成果物、保存・引継ぎ、利用者対応。
+- [利用者マニュアル](docs/reference/qa-workflow-user-guide.md): 依頼、回答、承認、編集、再開と結果確認。
 
 ## テスト分析・設計フロー
 

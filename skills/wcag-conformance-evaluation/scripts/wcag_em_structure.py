@@ -1320,6 +1320,61 @@ def materialize_conformance_requirement_results(
                 else "required current conformance evidence is incomplete or not satisfied",
             }
         )
+    non_interference_failed_criteria = (
+        non_interference if non_interference_result == "not-satisfied" else set()
+    )
+    nonconforming_sample_refs = {
+        sample_ref
+        for sample_ref, result in sample_level.items()
+        if result == "not-satisfied"
+    }
+    partial_statement_findings = []
+    for row in sample_results:
+        if (
+            row["result"] != "not-satisfied"
+            or row["freshness_status"] != "current"
+            or not (
+                row["sample_ref"] in nonconforming_sample_refs
+                or row["requirement_ref"] in non_interference_failed_criteria
+            )
+        ):
+            continue
+        partial_statement_findings.append(
+            {
+                "finding_ref": row["criterion_evaluation_ref"],
+                "finding_kind": "success-criterion",
+                "requirement_ref": row["requirement_ref"],
+                "sample_ref": row["sample_ref"],
+                "variation_ref": row["variation_ref"],
+                "process_ref": row["process_ref"],
+                "evidence_refs": sorted(
+                    set(row["evidence_refs"]) | set(row["unmet_example_refs"])
+                ),
+                "support_gap_refs": [],
+            }
+        )
+    if baseline_result == "not-satisfied":
+        support_gaps = sorted(
+            set(baseline["required_usage_refs"]) - set(baseline["supported_usage_refs"])
+        )
+        accessibility_result = next(
+            row
+            for row in result_rows
+            if row["requirement_ref"] == "accessibility-supported-ways"
+        )
+        partial_statement_findings.append(
+            {
+                "finding_ref": accessibility_result["conformance_result_ref"],
+                "finding_kind": "accessibility-support",
+                "requirement_ref": "accessibility-supported-ways",
+                "sample_ref": None,
+                "variation_ref": None,
+                "process_ref": None,
+                "evidence_refs": sorted(set(baseline_evidence)),
+                "support_gap_refs": support_gaps,
+            }
+        )
+    partial_statement_findings.sort(key=lambda row: row["finding_ref"])
     return {
         "status": "ready"
         if all(row["result"] in {"satisfied", "not-satisfied"} for row in result_rows)
@@ -1344,6 +1399,7 @@ def materialize_conformance_requirement_results(
             for ref in sorted(sample_level)
         ],
         "results": result_rows,
+        "partial_statement_findings": partial_statement_findings,
     }
 
 
@@ -1460,11 +1516,20 @@ def evaluation_statement(
             "reason": "full-statement-requires-current-conformance-for-every-sample",
         }
     if status == "partial" and nonconforming_areas is not None:
-        if (
-            all_samples_conform
-            or all_current_samples_conform
-            or all_current_requirements_conform
+        if all_samples_conform != all_current_samples_conform:
+            return {
+                "status": "blocked",
+                "reason": "partial-statement-sample-conformance-mismatch",
+            }
+        if any(
+            row["result"] not in {"satisfied", "not-satisfied"}
+            for row in [*sample_results, *requirement_results]
         ):
+            return {
+                "status": "blocked",
+                "reason": "partial-statement-requires-conclusive-current-results",
+            }
+        if all_current_requirements_conform:
             return {
                 "status": "blocked",
                 "reason": "partial-statement-requires-current-nonconforming-results",
@@ -1474,8 +1539,83 @@ def evaluation_statement(
                 "status": "blocked",
                 "reason": "partial-statement-requires-nonconforming-areas",
             }
+        findings = formal_conformance_results.get("partial_statement_findings")
+        if not isinstance(findings, list) or not findings:
+            return {
+                "status": "blocked",
+                "reason": "partial-statement-saved-failure-findings-required",
+            }
+        finding_fields = {
+            "finding_ref",
+            "finding_kind",
+            "requirement_ref",
+            "sample_ref",
+            "variation_ref",
+            "process_ref",
+            "evidence_refs",
+            "support_gap_refs",
+        }
+        findings_by_ref = {}
+        for finding in findings:
+            if (
+                not isinstance(finding, dict)
+                or set(finding) != finding_fields
+                or finding.get("finding_kind")
+                not in {"success-criterion", "accessibility-support"}
+                or not isinstance(finding.get("finding_ref"), str)
+                or not finding["finding_ref"].strip()
+                or not isinstance(finding.get("requirement_ref"), str)
+                or not finding["requirement_ref"].strip()
+                or not _nonempty_refs(finding.get("evidence_refs"))
+                or not isinstance(finding.get("support_gap_refs"), list)
+                or any(
+                    not isinstance(ref, str) or not ref.strip()
+                    for ref in finding["support_gap_refs"]
+                )
+                or finding["finding_ref"] in findings_by_ref
+            ):
+                return {
+                    "status": "blocked",
+                    "reason": "partial-statement-saved-failure-findings-invalid",
+                }
+            if finding["finding_kind"] == "success-criterion" and (
+                finding["finding_ref"]
+                not in formal_conformance_results["criterion_evaluation_refs"]
+                or finding["requirement_ref"] == "accessibility-supported-ways"
+            ):
+                return {
+                    "status": "blocked",
+                    "reason": "partial-statement-saved-failure-finding-identity-invalid",
+                }
+            if finding["finding_kind"] == "accessibility-support" and (
+                finding["requirement_ref"] != "accessibility-supported-ways"
+                or finding["finding_ref"]
+                not in {
+                    row["conformance_result_ref"]
+                    for row in requirement_results
+                    if row.get("requirement_ref") == "accessibility-supported-ways"
+                }
+                or not finding["support_gap_refs"]
+            ):
+                return {
+                    "status": "blocked",
+                    "reason": "partial-statement-saved-failure-finding-identity-invalid",
+                }
+            findings_by_ref[finding["finding_ref"]] = finding
+        not_satisfied_evidence_refs = formal_conformance_results.get(
+            "not_satisfied_evidence_refs"
+        )
+        expected_failure_evidence = sorted(
+            {ref for finding in findings for ref in finding["evidence_refs"]}
+        )
+        if not_satisfied_evidence_refs != expected_failure_evidence:
+            return {
+                "status": "blocked",
+                "reason": "partial-statement-failure-evidence-mismatch",
+            }
         normalized = []
         seen = set()
+        covered_findings: set[str] = set()
         for row in nonconforming_areas:
             common_fields = {
                 "area_ref",
@@ -1483,6 +1623,7 @@ def evaluation_statement(
                 "reason",
                 "evidence_refs",
                 "rest_conforms",
+                "nonconforming_result_refs",
             }
             if not isinstance(row, dict) or not common_fields <= set(row):
                 return {"status": "blocked", "reason": "partial-area-schema-invalid"}
@@ -1503,6 +1644,35 @@ def evaluation_statement(
             if row["area_ref"] in seen:
                 return {"status": "blocked", "reason": "duplicate-partial-area"}
             seen.add(row["area_ref"])
+            failure_refs = row["nonconforming_result_refs"]
+            if (
+                not isinstance(failure_refs, list)
+                or not failure_refs
+                or any(
+                    not isinstance(ref, str) or not ref.strip() for ref in failure_refs
+                )
+                or len(failure_refs) != len(set(failure_refs))
+                or any(ref not in findings_by_ref for ref in failure_refs)
+                or covered_findings.intersection(failure_refs)
+            ):
+                return {
+                    "status": "blocked",
+                    "reason": "partial-statement-failure-coverage-invalid",
+                }
+            covered_findings.update(failure_refs)
+            mapped_findings = [findings_by_ref[ref] for ref in failure_refs]
+            expected_kind = (
+                "success-criterion"
+                if row["reason"] == "third-party-content"
+                else "accessibility-support"
+            )
+            if any(
+                finding["finding_kind"] != expected_kind for finding in mapped_findings
+            ):
+                return {
+                    "status": "blocked",
+                    "reason": "partial-statement-failure-reason-mismatch",
+                }
             refs = row["evidence_refs"]
             if (
                 not isinstance(refs, list)
@@ -1511,6 +1681,25 @@ def evaluation_statement(
                 or len(refs) != len(set(refs))
             ):
                 return {"status": "blocked", "reason": "partial-area-evidence-required"}
+            mapped_evidence = {
+                ref for finding in mapped_findings for ref in finding["evidence_refs"]
+            }
+            if not set(refs) <= mapped_evidence or any(
+                not set(refs).intersection(finding["evidence_refs"])
+                for finding in mapped_findings
+            ):
+                return {
+                    "status": "blocked",
+                    "reason": "partial-area-evidence-not-in-direct-failure",
+                }
+            normalized_area = {
+                "area_ref": row["area_ref"],
+                "description": row["description"],
+                "reason": row["reason"],
+                "evidence_refs": sorted(set(refs)),
+                "rest_conforms": row["rest_conforms"],
+                "nonconforming_result_refs": sorted(failure_refs),
+            }
             if row["reason"] == "third-party-content":
                 if (
                     row.get("outside_author_control") is not True
@@ -1521,17 +1710,10 @@ def evaluation_statement(
                         "reason": "third-party-partial-statement-identification-guard",
                     }
                 normalized.append(
-                    {
+                    normalized_area
+                    | {
                         key: row[key]
-                        for key in (
-                            "area_ref",
-                            "description",
-                            "reason",
-                            "evidence_refs",
-                            "rest_conforms",
-                            "outside_author_control",
-                            "user_identifiable",
-                        )
+                        for key in ("outside_author_control", "user_identifiable")
                     }
                 )
             else:
@@ -1552,27 +1734,33 @@ def evaluation_statement(
                     or any(
                         not isinstance(x, str) or not x.strip() for x in support_refs
                     )
+                    or len(support_refs) != len(set(support_refs))
+                    or set(support_refs)
+                    != {
+                        ref
+                        for finding in mapped_findings
+                        for ref in finding["support_gap_refs"]
+                    }
                 ):
                     return {
                         "status": "blocked",
                         "reason": "language-partial-statement-requires-support-gap-evidence",
                     }
                 normalized.append(
-                    {
-                        key: row[key]
-                        for key in (
-                            "area_ref",
-                            "description",
-                            "reason",
-                            "evidence_refs",
-                            "rest_conforms",
-                        )
-                    }
+                    normalized_area
                     | {
                         "language_refs": sorted(set(languages)),
                         "support_gap_refs": sorted(set(support_refs)),
                     }
                 )
+        if covered_findings != set(findings_by_ref):
+            return {
+                "status": "blocked",
+                "reason": "partial-statement-failure-coverage-incomplete",
+                "uncovered_result_refs": sorted(
+                    set(findings_by_ref) - covered_findings
+                ),
+            }
         return {
             "status": "generated",
             "statement_type": "partial",
@@ -1590,6 +1778,7 @@ def _statement_evaluation_evidence_is_current(
         or report_closure.get("status") != "complete"
         or not isinstance(formal_results, dict)
         or formal_results.get("status") != "ready"
+        or report_closure.get("formal_conformance_results") != formal_results
     ):
         return False
     evaluation_ref = report_closure.get("evaluation_ref")
@@ -1609,12 +1798,19 @@ def _statement_evaluation_evidence_is_current(
         return False
     plan_refs = report_closure.get("criterion_evaluation_refs")
     result_refs = formal_results.get("criterion_evaluation_refs")
+    expected_sample_refs = report_closure.get("selected_sample_refs")
     if (
         not isinstance(plan_refs, list)
         or not plan_refs
         or any(not isinstance(ref, str) or not ref.strip() for ref in plan_refs)
         or len(plan_refs) != len(set(plan_refs))
         or result_refs != plan_refs
+        or not isinstance(expected_sample_refs, list)
+        or not expected_sample_refs
+        or any(
+            not isinstance(ref, str) or not ref.strip() for ref in expected_sample_refs
+        )
+        or expected_sample_refs != sorted(set(expected_sample_refs))
     ):
         return False
     expected_count = formal_results.get("expected_sample_criterion_rows")
@@ -1634,8 +1830,11 @@ def _statement_evaluation_evidence_is_current(
         or not samples
         or not isinstance(requirements, list)
         or not requirements
+        or len(samples) != len(expected_sample_refs)
         or any(
             not isinstance(row, dict)
+            or set(row) != {"sample_ref", "result"}
+            or row.get("sample_ref") not in expected_sample_refs
             or row.get("result") not in {"satisfied", "not-satisfied"}
             for row in samples
         )
@@ -1649,6 +1848,51 @@ def _statement_evaluation_evidence_is_current(
         return False
     requirement_refs = [row.get("requirement_ref") for row in requirements]
     if any(not isinstance(ref, str) or not ref.strip() for ref in requirement_refs):
+        return False
+    if len({row["sample_ref"] for row in samples}) != len(expected_sample_refs):
+        return False
+    findings = formal_results.get("partial_statement_findings")
+    failure_evidence = formal_results.get("not_satisfied_evidence_refs")
+    if (
+        not isinstance(findings, list)
+        or not isinstance(failure_evidence, list)
+        or any(not isinstance(ref, str) or not ref.strip() for ref in failure_evidence)
+        or failure_evidence != sorted(set(failure_evidence))
+    ):
+        return False
+    finding_refs = []
+    derived_evidence = set()
+    expected_finding_fields = {
+        "finding_ref",
+        "finding_kind",
+        "requirement_ref",
+        "sample_ref",
+        "variation_ref",
+        "process_ref",
+        "evidence_refs",
+        "support_gap_refs",
+    }
+    for finding in findings:
+        if (
+            not isinstance(finding, dict)
+            or set(finding) != expected_finding_fields
+            or finding.get("finding_kind")
+            not in {"success-criterion", "accessibility-support"}
+            or not isinstance(finding.get("finding_ref"), str)
+            or not finding["finding_ref"].strip()
+            or not _nonempty_refs(finding.get("evidence_refs"))
+            or not isinstance(finding.get("support_gap_refs"), list)
+            or any(
+                not isinstance(ref, str) or not ref.strip()
+                for ref in finding["support_gap_refs"]
+            )
+        ):
+            return False
+        finding_refs.append(finding["finding_ref"])
+        derived_evidence.update(finding["evidence_refs"])
+    if len(finding_refs) != len(set(finding_refs)) or failure_evidence != sorted(
+        derived_evidence
+    ):
         return False
     required_requirement_refs = {
         row["requirement_key"]
@@ -2063,6 +2307,7 @@ def close_report(
     canonical_criterion_plan: dict[str, Any] | None = None,
     all_occurrence_requirements: dict[str, list[str]] | None = None,
     accessible_output_closure: dict[str, bool] | None = None,
+    formal_conformance_inputs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if (
         not isinstance(required_steps, list)
@@ -2247,7 +2492,7 @@ def close_report(
         and not missing_occurrences
         and not accessible_missing
     )
-    return {
+    closure = {
         "status": "complete" if complete else "blocked",
         "missing_step_outcomes": missing_steps,
         "open_steps": open_steps,
@@ -2266,6 +2511,18 @@ def close_report(
         if canonical_plan_error is None and canonical_criterion_plan
         else None,
         "criterion_evaluation_refs": sorted(expected_refs),
+        "selected_sample_refs": sorted(canonical_samples_by_ref),
+        "presentation_variation_refs": sorted(
+            {
+                row["variation_ref"]
+                for row in canonical_criterion_plan.get("plan_basis", {}).get(
+                    "variations", []
+                )
+                if isinstance(row, dict) and isinstance(row.get("variation_ref"), str)
+            }
+        )
+        if canonical_plan_error is None and canonical_criterion_plan
+        else [],
         "missing_sample_result_refs": missing_sample_result_refs,
         "unexpected_sample_result_refs": unexpected_sample_result_refs,
         "not_satisfied_requirements_without_example": missing_examples,
@@ -2276,6 +2533,124 @@ def close_report(
         else None,
         "aggregated_score": None,
     }
+    if formal_conformance_inputs is not None:
+        closure["formal_conformance_inputs_fingerprint"] = fingerprint(
+            formal_conformance_inputs
+        )
+        formal_results = {
+            "status": "unresolved",
+            "reason": "formal_conformance_evidence_invalid",
+        }
+        required_formal_input_fields = {
+            "variations",
+            "complete_processes",
+            "process_inventory_complete",
+            "process_inventory_evidence_refs",
+            "accessibility_support_baseline",
+            "baseline_revision",
+            "baseline_source_revision",
+            "formal_evidence_environment_refs",
+            "diagnostic_only_environment_refs",
+            "alternate_version_results",
+        }
+        try:
+            if (
+                not isinstance(formal_conformance_inputs, dict)
+                or set(formal_conformance_inputs) != required_formal_input_fields
+                or canonical_criterion_plan is None
+                or evaluation_ref is None
+                or evaluation_revision is None
+            ):
+                raise EvaluationStructureError(
+                    "formal conformance inputs are incomplete"
+                )
+            baseline_revision = formal_conformance_inputs["baseline_revision"]
+            baseline_source_revision = formal_conformance_inputs[
+                "baseline_source_revision"
+            ]
+            formal_environments = formal_conformance_inputs[
+                "formal_evidence_environment_refs"
+            ]
+            diagnostic_environments = formal_conformance_inputs[
+                "diagnostic_only_environment_refs"
+            ]
+            baseline = formal_conformance_inputs["accessibility_support_baseline"]
+            if (
+                isinstance(baseline_revision, bool)
+                or not isinstance(baseline_revision, int)
+                or baseline_revision < 1
+                or not isinstance(baseline_source_revision, str)
+                or not baseline_source_revision.strip()
+                or not isinstance(formal_environments, list)
+                or any(
+                    not isinstance(ref, str) or not ref.strip()
+                    for ref in formal_environments
+                )
+                or len(formal_environments) != len(set(formal_environments))
+                or not isinstance(diagnostic_environments, list)
+                or any(
+                    not isinstance(ref, str) or not ref.strip()
+                    for ref in diagnostic_environments
+                )
+                or len(diagnostic_environments) != len(set(diagnostic_environments))
+                or set(formal_environments) & set(diagnostic_environments)
+                or not isinstance(baseline, dict)
+                or set(diagnostic_environments) & set(baseline.get("evidence_refs", []))
+            ):
+                raise EvaluationStructureError(
+                    "formal accessibility baseline inputs are invalid"
+                )
+            plan_basis = canonical_criterion_plan["plan_basis"]
+            selected_samples = [
+                {
+                    "sample_ref": row["sample_ref"],
+                    "sample_kind": row["sample_kind"],
+                }
+                for row in plan_basis["samples"]
+            ]
+            formal_results = materialize_conformance_requirement_results(
+                version=canonical_criterion_plan["wcag_version"],
+                level=canonical_criterion_plan["level"],
+                samples=selected_samples,
+                variations=formal_conformance_inputs["variations"],
+                sample_results=sample_results,
+                complete_processes=formal_conformance_inputs["complete_processes"],
+                process_inventory_complete=formal_conformance_inputs[
+                    "process_inventory_complete"
+                ],
+                process_inventory_evidence_refs=formal_conformance_inputs[
+                    "process_inventory_evidence_refs"
+                ],
+                accessibility_support_baseline=baseline,
+                alternate_version_results=formal_conformance_inputs[
+                    "alternate_version_results"
+                ],
+                evaluation_ref=evaluation_ref,
+                evaluation_revision=evaluation_revision,
+            )
+            not_satisfied_evidence_refs = {
+                ref
+                for finding in formal_results.get("partial_statement_findings", [])
+                for ref in finding.get("evidence_refs", [])
+            }
+            formal_results["not_satisfied_evidence_refs"] = sorted(
+                not_satisfied_evidence_refs
+            )
+            formal_results["baseline_revision"] = baseline_revision
+            formal_results["baseline_source_revision"] = baseline_source_revision
+            formal_results["formal_evidence_environment_refs"] = sorted(
+                formal_environments
+            )
+        except (
+            AttributeError,
+            EvaluationStructureError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ):
+            pass
+        closure["formal_conformance_results"] = formal_results
+    return closure
 
 
 def validate_accessible_markdown(markdown: str) -> dict[str, Any]:
@@ -2861,7 +3236,7 @@ def render_machine_owned_report(data: dict[str, Any]) -> dict[str, Any]:
                     "Handoff / operation",
                     "Origin revision",
                     "Expected / returned evidence",
-                    "CAS / reservation / cleanup",
+                    "Owner start/release / cleanup",
                     "Resume status",
                 ],
                 data["handoffs"],

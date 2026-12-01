@@ -28,13 +28,13 @@
     {
       "id": "KN-SEM-005",
       "title": "Same identity updateとreplacement",
-      "description": "same identityのrevalidationは同一entry refを維持し、identity変更時だけreplacementを使い、same-entry CAS conflictを自動mergeしていないか。",
+      "description": "same identityのrevalidationは同一entry refを維持し、identity変更時だけreplacementを使い、保存内容を読み直して現在の意味を確認しているか。",
       "critical": true
     },
     {
       "id": "KN-SEM-006",
-      "title": "Atomic create / update concurrency",
-      "description": "same semantic identityをcanonical create targetへ収束させ、incomplete root / missing native atomic conditionでは保存をblockし、別entry更新だけで無関係entryをstaleにしていないか。",
+      "title": "Canonical entry update and interrupted replacement",
+      "description": "same semantic identityをcanonical entry pathへ収束させ、root listingがincompleteなら作成を止め、複数entryを更新するreplacementの中断後に現在内容から未完了stepだけ再開し、無関係entryをstaleにしていないか。",
       "critical": true
     }
   ]

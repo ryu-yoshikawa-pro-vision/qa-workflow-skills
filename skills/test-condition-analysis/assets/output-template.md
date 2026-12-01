@@ -11,7 +11,7 @@
 | Authority refs / revisions              |                 |
 | Confirmed source boundary               |                 |
 | Candidate model fingerprint             |                 |
-| Provider revision / readback            | 未保存 / 未確認 |
+| 保存・現行本文の再読込                  | 未保存 / 未確認 |
 
 ## Condition candidates
 
@@ -48,4 +48,4 @@
 
 ## Handoff
 
-Provide stable `COND-*` refs, candidate fingerprint, source/Authority refs and revisions, history, explicit advisory pairs, unrepresented feature candidates, unknowns, and provider persistence status to E. Formal applicability remains pending E.
+Provide stable `COND-*` refs, candidate fingerprint, source/Authority refs and revisions, history, explicit advisory pairs, unrepresented feature candidates, and unknowns to E. Formal applicability remains pending E.

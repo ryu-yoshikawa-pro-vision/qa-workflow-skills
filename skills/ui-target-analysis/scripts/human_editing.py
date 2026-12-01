@@ -3,7 +3,8 @@
 This helper extracts a proposed change from a valid saved package and an
 isolated worktree copy. It never writes the package. The caller must run the
 returned request through spec-analysis/scripts/ui_target_package.py and then
-perform an independent readback. Approval references are carried as evidence;
+perform an independent readback. Review decisions and source evidence are
+carried with the prepared request;
 this helper does not authenticate people or storage providers.
 """
 
@@ -506,10 +507,10 @@ def _review(
 ) -> dict[str, Any]:
     review = request.get("review")
     if not isinstance(review, dict):
-        _fail("review_required", "ownerの意味確認と配置合意参照が必要です")
+        _fail("review_required", "ownerの意味確認を入力してください")
     if review.get("decision") != "approved":
         _fail("review_required", "未承認の編集差分は正式更新へ渡せません")
-    for key in ("review_ref", "placement_agreement_ref", "change_summary"):
+    for key in ("change_summary",):
         value = review.get(key)
         if not isinstance(value, str) or not value.strip() or len(value) > 1000:
             _fail("review_required", f"review.{key}が必要です")
@@ -578,8 +579,9 @@ def _review(
         ):
             _fail("evidence_required", f"廃止根拠のrefがありません: {stable_id}")
     return {
-        "review_ref": review["review_ref"],
-        "placement_agreement_ref": review["placement_agreement_ref"],
+        "decision": review["decision"],
+        "change_summary": review["change_summary"],
+        "approved_change_keys": sorted(expected_keys),
         "evidence_refs": evidence,
         "retirement_evidence_refs": retirement_evidence,
         "retirements": retirement_map,
@@ -915,8 +917,9 @@ def _retired_versions(writer: Any, model: Any) -> dict[str, str]:
 def _previous_model(writer: Any, current: Any, value: Any):
     """Validate an earlier snapshot of the current package.
 
-    The package keeps no cumulative history, so lineage beyond version order
-    cannot be proven here; the provider revision history owns that proof.
+    The package keeps its own versioned CHANGELOG and current snapshot. This
+    helper validates package content and version order without requiring an
+    external storage-provider history service.
     """
     root = _root(value, "previous_package_root")
     inspected = _run_inspect(root)

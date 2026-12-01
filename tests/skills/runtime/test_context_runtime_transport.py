@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import sys
@@ -32,7 +33,7 @@ def owner_scope(content: str, *, skill: str = "context-rule-synthesis") -> dict:
             "owner_verification": {
                 "stored_content": content,
                 "readback": {"content": content},
-                "provider_readbacks": [
+                "artifact_readbacks": [
                     {
                         "artifact_ref": "context-rule-candidate/" + "b" * 64 + ".json",
                         "revision": "r1",
@@ -184,31 +185,8 @@ def _sized_run(
             "effective_authority_fingerprint": None,
         },
     ]
-    operation = {
-        "candidate_identity": candidate["candidate_identity"],
-        "candidate_ref": candidate["artifact_ref"],
-        "action": "reuse",
-        "base_content_hash": candidate_readback["sha256"],
-        "expected_revision": candidate_readback["revision"],
-        "related_preconditions": [],
-        "operation_id": f"reuse-{candidate['candidate_identity']}",
-        "planned_content_hash": candidate_readback["sha256"],
-        "planned_payload": None,
-        "write_request_meta": {
-            "source_ref": candidate["artifact_ref"],
-            "source_revision": candidate_readback["revision"],
-            "approval_ref": "no-change",
-            "approval_revision": "no-change",
-            "change_reason": "verified unchanged candidate",
-        },
-        "confirmed_result": {
-            "artifact_ref": candidate["artifact_ref"],
-            "storage_revision": candidate_readback["revision"],
-            "content_hash": candidate_readback["sha256"],
-        },
-    }
     run["triage_plan"]["target_batch_refs"] = [signal_batch["artifact_ref"]]
-    run["triage_plan"]["planned_candidate_ops"] = [operation]
+    run["triage_plan"]["candidate_refs"] = [candidate["artifact_ref"]]
     run["result_summary"] = {
         "status": "completed_zero_changes",
         "zero_change_reason": "no_related_candidates",
@@ -299,7 +277,7 @@ def _run_scope(
         "readback": run_readback,
         "expected_revision": run_readback["revision"],
         "root_binding": root_binding,
-        "provider_readbacks": [
+        "artifact_readbacks": [
             candidate_readback,
             signal_batch_readback,
             run_readback,
@@ -481,7 +459,6 @@ class ContextRuntimeTransportTests(unittest.TestCase):
                 }
             )
             self.assertEqual(initialized["status"], "created")
-            state_revision = initialized["state_revision"]
             for index, (target_bytes, item) in enumerate(
                 zip(sizes, prepared, strict=True), start=1
             ):
@@ -500,7 +477,6 @@ class ContextRuntimeTransportTests(unittest.TestCase):
                         "operation": "record-signal-attempt",
                         "workflow_state_root": workflow_state_root,
                         "workflow_ref": workflow_ref,
-                        "expected_revision": state_revision,
                         "artifact_root": str(root),
                         "record": {
                             "attempt_id": hashlib.sha256(
@@ -537,7 +513,6 @@ class ContextRuntimeTransportTests(unittest.TestCase):
                     }
                 )
                 self.assertEqual(signal_state["status"], "written", signal_state)
-                state_revision = signal_state["state_revision"]
                 scopes.append(
                     _signal_scope(
                         batch,
@@ -575,7 +550,6 @@ class ContextRuntimeTransportTests(unittest.TestCase):
                         "operation": "record-synthesis-run",
                         "workflow_state_root": workflow_state_root,
                         "workflow_ref": workflow_ref,
-                        "expected_revision": state_revision,
                         "artifact_root": str(root),
                         "run_ref": run["artifact_ref"],
                         "run_revision": run_readback["revision"],
@@ -585,7 +559,6 @@ class ContextRuntimeTransportTests(unittest.TestCase):
                     }
                 )
                 self.assertEqual(state_result["status"], "written", state_result)
-                state_revision = state_result["state_revision"]
                 scopes.append(
                     _run_scope(
                         run,
@@ -660,6 +633,62 @@ class ContextRuntimeTransportTests(unittest.TestCase):
                 }
             )
             self.assertTrue(resumed["valid"], resumed)
+
+            # Context-only workflows use persisted context state as the independent
+            # start set and intentionally omit started_requested_scopes. Frozen
+            # resume must still read that state instead of trusting the old result.
+            self.assertNotIn("started_requested_scopes", value)
+            stale_input = copy.deepcopy(value)
+            missing_state_root = str(Path(root) / "missing-workflow-state")
+            stale_input["context_workflow_state_root"] = missing_state_root
+            for scope in stale_input["workflow_scopes"]:
+                scope["normalized_input"]["context_workflow_state"][
+                    "workflow_state_root"
+                ] = missing_state_root
+            stale_result = copy.deepcopy(result)
+            input_fp = downstream_state.input_fingerprint(
+                "qa-workflow",
+                metadata["runtime_unit_key"],
+                metadata["input_mode"],
+                stale_input,
+                metadata["authority_refs"],
+                metadata["reference_refs"],
+                metadata["selection_source"],
+            )
+            model_fp = downstream_state.model_fingerprint(metadata, input_fp)
+            upstream = downstream_state.upstream_entity_fingerprints(
+                downstream_state.validate_upstream_entities(metadata)
+            )
+            stale_result["input_fingerprint"] = input_fp
+            stale_result["model_fingerprint"] = model_fp
+            stale_result["upstream_entity_fingerprints"] = upstream
+            stale_result["generation_fingerprint"] = (
+                downstream_state.generation_fingerprint(
+                    generator="workflow_runtime",
+                    input_fp=input_fp,
+                    model_fp=model_fp,
+                    runtime_contract_version="runtime-v2",
+                    generator_contract_version=metadata["generator_contract_version"],
+                    runtime_impl_fp=stale_result["runtime_implementation_fingerprint"],
+                    generator_impl_fp=stale_result[
+                        "generator_implementation_fingerprint"
+                    ],
+                    upstream=upstream,
+                    static_data_versions=metadata["static_data_versions"],
+                )
+            )
+            stale_markdown = (
+                f"### Machine Runtime Input: {root_id}\n\n```json\n"
+                + json.dumps(
+                    {"metadata": metadata, "input": stale_input},
+                    ensure_ascii=False,
+                )
+                + f"\n```\n\n### Machine Runtime Result: {root_id}\n\n```json\n"
+                + json.dumps(stale_result, ensure_ascii=False)
+                + "\n```\n"
+            )
+            with self.assertRaises(downstream_state.InvalidInput):
+                downstream_state._validate_frozen_pair(stale_markdown, workflow_ref)
 
     def test_all_skill_runtime_contract_copies_are_synchronized(self) -> None:
         copies = sorted((ROOT / "skills").glob("*/scripts/runtime_contract.py"))

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
 import os
@@ -10,11 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 import unittest
 import unittest.mock
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -142,7 +138,6 @@ class KnowledgeIdentityInvariantTests(unittest.TestCase):
                         Path(temp) / "knowledge",
                         entry,
                         complete_root_snapshot=True,
-                        atomic_create_if_absent_available=True,
                         current_dependencies=DEPENDENCIES,
                     )
                     self.assertEqual(created["status"], "blocked")
@@ -165,8 +160,6 @@ class KnowledgeIdentityInvariantTests(unittest.TestCase):
                 )
 
                 plan = knowledge.plan_update(
-                    expected_entry_revision="sha256:stored",
-                    native_atomic_conditional_write=True,
                     current_entry=make_entry(),
                     updated_entry=entry,
                 )
@@ -184,26 +177,15 @@ class KnowledgeIdentityInvariantTests(unittest.TestCase):
         current = make_entry()
         renamed = make_entry(subject="other")
         plan = knowledge.plan_update(
-            expected_entry_revision="sha256:stored",
-            native_atomic_conditional_write=True,
             current_entry=current,
             updated_entry=renamed,
         )
         self.assertEqual(plan["status"], "replacement_required")
         same = knowledge.plan_update(
-            expected_entry_revision="sha256:stored",
-            native_atomic_conditional_write=True,
             current_entry=current,
             updated_entry={**current, "content": "revised"},
         )
-        self.assertEqual(same["status"], "conditional_write_required")
-        no_cas = knowledge.plan_update(
-            expected_entry_revision="sha256:stored",
-            native_atomic_conditional_write=False,
-            current_entry=current,
-            updated_entry=current,
-        )
-        self.assertEqual(no_cas["reason"], "atomic_conditional_write_unavailable")
+        self.assertEqual(same["status"], "same_entry_update_ready")
 
     def test_replacement_validates_the_new_entry_identity(self):
         cases, _ = mismatched_entries()
@@ -212,7 +194,6 @@ class KnowledgeIdentityInvariantTests(unittest.TestCase):
         blocked = knowledge.plan_replacement(
             old_entry_ref=base["entry_ref"],
             new_entry_ref=bad["entry_ref"],
-            native_atomic_multi_entry_update=True,
             old_entry=base,
             new_entry=bad,
         )
@@ -221,11 +202,10 @@ class KnowledgeIdentityInvariantTests(unittest.TestCase):
         ok = knowledge.plan_replacement(
             old_entry_ref=base["entry_ref"],
             new_entry_ref=new["entry_ref"],
-            native_atomic_multi_entry_update=True,
             old_entry=base,
             new_entry=new,
         )
-        self.assertEqual(ok["status"], "conditional_multi_entry_update_required")
+        self.assertEqual(ok["status"], "replacement_steps_required")
 
     def test_conflicting_existing_target_is_not_accepted_as_same_identity(self):
         entry = make_entry()
@@ -239,7 +219,6 @@ class KnowledgeIdentityInvariantTests(unittest.TestCase):
                 root,
                 entry,
                 complete_root_snapshot=True,
-                atomic_create_if_absent_available=True,
                 current_dependencies=DEPENDENCIES,
             )
             self.assertEqual(result["status"], "blocked")
@@ -280,7 +259,6 @@ class KnowledgeIdentityInvariantTests(unittest.TestCase):
                 root,
                 with_revision(entry, "sha256:invented"),
                 complete_root_snapshot=True,
-                atomic_create_if_absent_available=True,
                 current_dependencies=DEPENDENCIES,
             )
             self.assertEqual(polluted["reason"], "entry_revision_must_not_be_in_body")
@@ -288,7 +266,6 @@ class KnowledgeIdentityInvariantTests(unittest.TestCase):
                 root,
                 entry,
                 complete_root_snapshot=True,
-                atomic_create_if_absent_available=True,
                 current_dependencies=DEPENDENCIES,
             )
             self.assertEqual(created["status"], "created")
@@ -417,7 +394,6 @@ class KnowledgePartialLookupTests(unittest.TestCase):
                     root,
                     entry,
                     complete_root_snapshot=True,
-                    atomic_create_if_absent_available=True,
                     current_dependencies=DEPENDENCIES,
                 )
                 self.assertEqual(created["status"], "created")
@@ -460,14 +436,12 @@ class KnowledgeSessionResumeTests(unittest.TestCase):
                     root,
                     entry,
                     complete_root_snapshot=True,
-                    atomic_create_if_absent_available=True,
                     current_dependencies=DEPENDENCIES,
                 )
             # Session 2: only the stored revision crosses the boundary.
             stored = knowledge.read_entry(
                 root,
                 a["entry_ref"],
-                expected_revision=created[a["entry_ref"]]["entry_revision"],
             )
             self.assertEqual(stored["status"], "current")
             first = knowledge.lookup(
@@ -497,7 +471,7 @@ class KnowledgeSessionResumeTests(unittest.TestCase):
             )
             self.assertEqual(plan["unaffected_refs"], [a["entry_ref"]])
             self.assertEqual(
-                plan["targets"][0]["expected_entry_revision"],
+                plan["targets"][0]["current_entry_hash"],
                 created[b["entry_ref"]]["entry_revision"],
             )
             self.assertEqual(plan["targets"][0]["reason"], "dependency_changed")
@@ -529,33 +503,22 @@ class KnowledgeSessionResumeTests(unittest.TestCase):
             self.assertEqual(stale_b["entries"], [])
             self.assertEqual(stale_b["historical_excluded_refs"], [b["entry_ref"]])
 
-            # The update must be conditional on the revision read in this session.
+            # The current content hash is a review reference, not a write condition.
             update = knowledge.plan_update(
-                expected_entry_revision=plan["targets"][0]["expected_entry_revision"],
-                native_atomic_conditional_write=True,
                 current_entry=b,
                 updated_entry={
                     **b,
                     "currentness_dependencies": [{"ref": "config:b", "revision": "r2"}],
                 },
             )
-            self.assertEqual(update["status"], "conditional_write_required")
-            # A stale revision from an older session cannot be read back.
+            self.assertEqual(update["status"], "same_entry_update_ready")
+            # A later session reads the current file directly and does not pretend
+            # that an older file revision is still available.
             replaced_raw = knowledge.render_entry({**b, "content": "revised elsewhere"})
             (root / f"{b['entry_ref']}.md").write_bytes(replaced_raw)
-            old = knowledge.read_entry(
-                root,
-                b["entry_ref"],
-                expected_revision=created[b["entry_ref"]]["entry_revision"],
-            )
-            self.assertEqual(old["reason"], "historical_revision_unavailable")
-            self.assertEqual(
-                knowledge.handle_update_conflict(
-                    target_entry_revision_changed=True,
-                    different_entry_only_changed=False,
-                )["auto_merge"],
-                False,
-            )
+            current = knowledge.read_entry(root, b["entry_ref"])
+            self.assertEqual(current["status"], "current")
+            self.assertEqual(current["entry"]["content"], "revised elsewhere")
 
     def test_revalidation_ignores_other_scopes_and_rejects_broken_entries(self):
         a = with_revision(make_entry("project:a", "a", "config:a"))
@@ -617,15 +580,13 @@ class KnowledgeImprovementHandoffTests(unittest.TestCase):
             "improvement_ref": "IMP-1",
             "approval_ref": "APR-1",
             "source_refs": [{"ref": "evaluation:EV-1", "revision": "r4"}],
-            "expected_entry_revision": "sha256:stored",
         }
         ok = knowledge.plan_approved_improvement_update(
             request,
             current_entry=current,
             updated_entry=updated,
-            native_atomic_conditional_write=True,
         )
-        self.assertEqual(ok["status"], "conditional_write_required")
+        self.assertEqual(ok["status"], "same_entry_update_ready")
         self.assertIs(ok["improvement_completed"], False)
         for broken, reason in (
             ({**request, "approval_ref": ""}, "approved_improvement_required"),
@@ -640,40 +601,8 @@ class KnowledgeImprovementHandoffTests(unittest.TestCase):
                     broken,
                     current_entry=current,
                     updated_entry=updated,
-                    native_atomic_conditional_write=True,
                 )
                 self.assertEqual(result["reason"], reason)
-
-
-class LocalCasProvider:
-    """Test fixture standing in for a storage-native conditional write.
-
-    It is not evidence that a real provider offers CAS; it only lets the helper's
-    update / readback / conflict handling be exercised.
-    """
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self.calls = 0
-
-    def __call__(self, path, content, expected_revision):
-        with self._lock:
-            self.calls += 1
-            current = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
-            if current != expected_revision:
-                return {"status": "conflict"}
-            temporary = path.with_name(path.name + ".tmp")
-            temporary.write_bytes(content)
-            for attempt in range(50):
-                try:
-                    os.replace(temporary, path)
-                    break
-                except PermissionError:
-                    # Windows refuses to replace a file another thread is reading.
-                    if attempt == 49:
-                        return {"status": "blocked", "reason": "replace_denied"}
-                    time.sleep(0.01)
-            return {"status": "written"}
 
 
 class KnowledgeUpdateAndReadbackTests(unittest.TestCase):
@@ -682,23 +611,14 @@ class KnowledgeUpdateAndReadbackTests(unittest.TestCase):
             root,
             entry,
             complete_root_snapshot=True,
-            atomic_create_if_absent_available=True,
             current_dependencies=DEPENDENCIES,
         )
 
-    def test_update_and_replacement_plans_cannot_skip_identity_checks(self):
+    def test_update_and_replacement_plans_validate_both_entries(self):
         entry = make_entry()
-        for kwargs in (
-            {},
-            {"current_entry": entry},
-            {"updated_entry": entry},
-        ):
+        for kwargs in ({}, {"current_entry": entry}, {"updated_entry": entry}):
             with self.subTest(kwargs=sorted(kwargs)):
-                result = knowledge.plan_update(
-                    expected_entry_revision="sha256:stored",
-                    native_atomic_conditional_write=True,
-                    **kwargs,
-                )
+                result = knowledge.plan_update(**kwargs)
                 self.assertEqual(result["status"], "blocked")
                 self.assertEqual(result["reason"], "entry_identity_unverified")
         other = make_entry(subject="other")
@@ -707,7 +627,6 @@ class KnowledgeUpdateAndReadbackTests(unittest.TestCase):
                 result = knowledge.plan_replacement(
                     old_entry_ref=entry["entry_ref"],
                     new_entry_ref=other["entry_ref"],
-                    native_atomic_multi_entry_update=True,
                     **kwargs,
                 )
                 self.assertEqual(result["reason"], "entry_identity_unverified")
@@ -715,23 +634,17 @@ class KnowledgeUpdateAndReadbackTests(unittest.TestCase):
     def test_ref_mismatch_is_rejected_even_when_identity_fields_agree(self):
         entry = make_entry()
         forged = {**entry, "entry_ref": knowledge.canonical_entry_ref({"kind": "x"})}
-        plan = knowledge.plan_update(
-            expected_entry_revision="sha256:stored",
-            native_atomic_conditional_write=True,
-            current_entry=entry,
-            updated_entry=forged,
-        )
+        plan = knowledge.plan_update(current_entry=entry, updated_entry=forged)
         self.assertEqual(plan["reason"], "entry_ref_does_not_match_identity")
         replacement = knowledge.plan_replacement(
             old_entry_ref=entry["entry_ref"],
             new_entry_ref=forged["entry_ref"],
-            native_atomic_multi_entry_update=True,
             old_entry=entry,
             new_entry=forged,
         )
         self.assertEqual(replacement["status"], "blocked")
 
-    def test_create_returns_only_a_read_back_revision(self):
+    def test_create_returns_only_a_read_back_content_hash(self):
         entry = make_entry()
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "knowledge"
@@ -740,13 +653,14 @@ class KnowledgeUpdateAndReadbackTests(unittest.TestCase):
             self.assertIs(result["readback_verified"], True)
             stored = knowledge.read_entry(root, entry["entry_ref"])
             self.assertEqual(result["entry_revision"], stored["entry_revision"])
+            self.assertEqual(result["revision_kind"], "current_file_content_hash")
 
     def test_create_blocks_when_stored_bytes_do_not_read_back(self):
         entry = make_entry()
         original = knowledge.read_entry
 
-        def altered(root, entry_ref, **kwargs):
-            result = original(root, entry_ref, **kwargs)
+        def altered(root, entry_ref):
+            result = original(root, entry_ref)
             return {**result, "entry_revision": "sha256:other"}
 
         with tempfile.TemporaryDirectory() as temp:
@@ -758,18 +672,28 @@ class KnowledgeUpdateAndReadbackTests(unittest.TestCase):
         self.assertEqual(result["status"], "blocked")
         self.assertEqual(result["reason"], "created_entry_readback_mismatch")
 
+    def test_existing_canonical_entry_is_reused_and_never_forked(self):
+        entry = make_entry()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "knowledge"
+            first = self.created(root, entry)
+            second = self.created(root, {**entry, "content": "later candidate"})
+            self.assertEqual(first["status"], "created")
+            self.assertEqual(second["status"], "existing_identity")
+            self.assertEqual(second["entry_ref"], entry["entry_ref"])
+            self.assertEqual(second["existing_entry"], entry)
+            self.assertEqual(len(list(root.glob("*.md"))), 1)
+
     def test_create_read_lookup_update_lookup_across_sessions(self):
         a = make_entry("project:a", "a", "config:a")
         b = make_entry("project:b", "b", "config:b")
-        provider = LocalCasProvider()
         deps_r2 = {"config:a": "r2", "config:b": "r1"}
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "knowledge"
             created = {e["entry_ref"]: self.created(root, e) for e in (a, b)}
-            # Session 2: read, hand the stored revision to lookup.
             read = knowledge.read_entry(root, a["entry_ref"])
-            rev0 = read["entry_revision"]
-            self.assertEqual(rev0, created[a["entry_ref"]]["entry_revision"])
+            hash_before = read["entry_revision"]
+            self.assertEqual(hash_before, created[a["entry_ref"]]["entry_revision"])
             first = knowledge.lookup(
                 [knowledge.lookup_input(read)],
                 scope_refs={"project:a"},
@@ -779,8 +703,7 @@ class KnowledgeUpdateAndReadbackTests(unittest.TestCase):
                 current_dependencies=DEPENDENCIES,
                 listing_complete=True,
             )
-            self.assertEqual(first["entries"][0]["entry_revision"], rev0)
-            # Session 3: config:a changed; A is stale, B untouched.
+            self.assertEqual(first["entries"][0]["entry_revision"], hash_before)
             stale = knowledge.lookup_root(
                 root,
                 scope_refs={"project:a"},
@@ -790,7 +713,6 @@ class KnowledgeUpdateAndReadbackTests(unittest.TestCase):
                 current_dependencies=deps_r2,
             )
             self.assertEqual(stale["entries"], [])
-            self.assertEqual(stale["historical_excluded_refs"], [a["entry_ref"]])
             plan = knowledge.plan_revalidation(
                 knowledge.read_root_entries(root)["entries"],
                 current_dependencies=deps_r2,
@@ -798,8 +720,7 @@ class KnowledgeUpdateAndReadbackTests(unittest.TestCase):
             self.assertEqual(
                 [t["entry_ref"] for t in plan["targets"]], [a["entry_ref"]]
             )
-            self.assertEqual(plan["targets"][0]["expected_entry_revision"], rev0)
-            # Revalidate A with the revision read above; B is not rewritten.
+            self.assertEqual(plan["targets"][0]["current_entry_hash"], hash_before)
             b_before = (root / f"{b['entry_ref']}.md").read_bytes()
             revalidated = {
                 **read["entry"],
@@ -807,18 +728,13 @@ class KnowledgeUpdateAndReadbackTests(unittest.TestCase):
                 "last_verified": {"at": "2026-11-10", "condition": "staging/v1"},
             }
             updated = knowledge.update_entry(
-                root,
-                revalidated,
-                expected_entry_revision=rev0,
-                conditional_write=provider,
-                current_dependencies=deps_r2,
+                root, revalidated, current_dependencies=deps_r2
             )
             self.assertEqual(updated["status"], "updated")
             self.assertIs(updated["readback_verified"], True)
-            rev1 = updated["entry_revision"]
-            self.assertNotEqual(rev0, rev1)
+            hash_after = updated["entry_revision"]
+            self.assertNotEqual(hash_before, hash_after)
             self.assertEqual(b_before, (root / f"{b['entry_ref']}.md").read_bytes())
-            # Session 4: lookup serves A again with the new revision.
             after = knowledge.lookup_root(
                 root,
                 scope_refs={"project:a"},
@@ -829,81 +745,24 @@ class KnowledgeUpdateAndReadbackTests(unittest.TestCase):
             )
             self.assertEqual(
                 [(e["entry_ref"], e["entry_revision"]) for e in after["entries"]],
-                [(a["entry_ref"], rev1)],
+                [(a["entry_ref"], hash_after)],
             )
             self.assertNotIn(
                 "entry_revision",
                 (root / f"{a['entry_ref']}.md").read_text(encoding="utf-8"),
             )
-            old = knowledge.read_entry(root, a["entry_ref"], expected_revision=rev0)
-            self.assertEqual(old["reason"], "historical_revision_unavailable")
-            # A writer still holding rev0 is a conflict, never an auto-merge.
-            late = knowledge.update_entry(
-                root,
-                {**revalidated, "content": "late writer"},
-                expected_entry_revision=rev0,
-                conditional_write=provider,
-                current_dependencies=deps_r2,
-            )
-            self.assertEqual(late["status"], "conflict")
-            self.assertIs(late["auto_merge"], False)
-            self.assertEqual(
-                knowledge.read_entry(root, a["entry_ref"])["entry_revision"], rev1
-            )
 
-    def test_concurrent_updates_with_one_expected_revision_write_once(self):
+    def test_update_blocks_invalid_or_stale_content_without_replacing_current_entry(
+        self,
+    ):
         entry = make_entry()
-        provider = LocalCasProvider()
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "knowledge"
             created = self.created(root, entry)
-            revision = created["entry_revision"]
-            variants = [{**entry, "content": f"writer {n}"} for n in range(6)]
-            with ThreadPoolExecutor(max_workers=6) as executor:
-                results = list(
-                    executor.map(
-                        lambda e: knowledge.update_entry(
-                            root,
-                            e,
-                            expected_entry_revision=revision,
-                            conditional_write=provider,
-                            current_dependencies=DEPENDENCIES,
-                        ),
-                        variants,
-                    )
-                )
-            # Exactly one writer wins. Every other outcome is a conflict or a
-            # fail-closed block (e.g. a transient Windows read/replace denial);
-            # none may report success or merge.
-            winners = [r for r in results if r["status"] == "updated"]
-            self.assertEqual(len(winners), 1)
-            for loser in results:
-                if loser is not winners[0]:
-                    self.assertIn(loser["status"], {"conflict", "blocked"})
-                    self.assertIsNot(loser.get("auto_merge"), True)
-            winner = winners[0]
-            stored = knowledge.read_entry(root, entry["entry_ref"])
-            self.assertEqual(stored["entry_revision"], winner["entry_revision"])
-
-    def test_update_fails_closed_without_provider_or_with_bad_input(self):
-        entry = make_entry()
-        provider = LocalCasProvider()
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp) / "knowledge"
-            revision = self.created(root, entry)["entry_revision"]
-            common = {
-                "expected_entry_revision": revision,
-                "current_dependencies": DEPENDENCIES,
-            }
-            no_provider = knowledge.update_entry(
-                root, entry, conditional_write=None, **common
-            )
-            self.assertEqual(
-                no_provider["reason"], "atomic_conditional_write_unavailable"
-            )
+            current_bytes = (root / f"{entry['entry_ref']}.md").read_bytes()
             cases = {
                 "revision_in_body": (
-                    {**entry, "entry_revision": revision},
+                    {**entry, "entry_revision": created["entry_revision"]},
                     "entry_revision_must_not_be_in_body",
                 ),
                 "identity_kind": (
@@ -924,71 +783,69 @@ class KnowledgeUpdateAndReadbackTests(unittest.TestCase):
             for name, (updated, reason) in cases.items():
                 with self.subTest(case=name):
                     result = knowledge.update_entry(
-                        root, updated, conditional_write=provider, **common
+                        root, updated, current_dependencies=DEPENDENCIES
                     )
                     self.assertEqual(result["status"], "blocked")
                     self.assertEqual(result["reason"], reason)
-            self.assertEqual(provider.calls, 0)
-            self.assertEqual(
-                knowledge.read_entry(root, entry["entry_ref"])["entry_revision"],
-                revision,
-            )
-            missing = knowledge.update_entry(
-                root,
-                make_entry(subject="absent"),
-                conditional_write=provider,
-                **common,
-            )
-            self.assertEqual(missing["reason"], "stored_entry_unreadable")
+                    self.assertEqual(
+                        (root / f"{entry['entry_ref']}.md").read_bytes(),
+                        current_bytes,
+                    )
 
-    def test_update_does_not_trust_a_provider_that_does_not_confirm_or_read_back(self):
+    def test_identity_change_is_replacement_not_same_entry_update(self):
         entry = make_entry()
+        renamed = make_entry(subject="renamed")
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "knowledge"
-            revision = self.created(root, entry)["entry_revision"]
-            common = {
-                "expected_entry_revision": revision,
-                "current_dependencies": DEPENDENCIES,
-            }
-            revised = {**entry, "content": "revised"}
-            unconfirmed = knowledge.update_entry(
-                root,
-                revised,
-                conditional_write=lambda *_: {"status": "blocked", "reason": "no_cas"},
-                **common,
-            )
-            self.assertEqual(unconfirmed["reason"], "conditional_write_not_confirmed")
-            self.assertEqual(unconfirmed["provider_reason"], "no_cas")
-            lying = knowledge.update_entry(
-                root,
-                revised,
-                conditional_write=lambda *_: {"status": "written"},
-                **common,
-            )
-            self.assertEqual(lying["reason"], "updated_entry_readback_mismatch")
-            self.assertEqual(
-                knowledge.update_entry(
-                    root, revised, conditional_write=lambda *_: None, **common
-                )["reason"],
-                "conditional_write_not_confirmed",
-            )
-
-    def test_identity_change_is_not_an_update(self):
-        entry = make_entry()
-        provider = LocalCasProvider()
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp) / "knowledge"
-            revision = self.created(root, entry)["entry_revision"]
-            renamed = make_entry(subject="renamed")
+            self.created(root, entry)
             result = knowledge.update_entry(
+                root, renamed, current_dependencies=DEPENDENCIES
+            )
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["reason"], "stored_entry_unreadable")
+
+    def test_replacement_has_resumable_single_entry_steps(self):
+        old = make_entry(subject="old")
+        new = make_entry(subject="new")
+        plan = knowledge.plan_replacement(
+            old_entry_ref=old["entry_ref"],
+            new_entry_ref=new["entry_ref"],
+            old_entry=old,
+            new_entry=new,
+        )
+        self.assertEqual(plan["status"], "replacement_steps_required")
+        self.assertEqual(
+            [step["action"] for step in plan["steps"]],
+            ["mark_old_superseded", "create_or_reuse_new"],
+        )
+        self.assertEqual(
+            plan["resume_rule"],
+            "read_both_current_entries_and_continue_only_missing_steps",
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "knowledge"
+            self.created(root, old)
+            superseded = {
+                **old,
+                "state": "置換済み",
+                "replacement_ref": new["entry_ref"],
+            }
+            updated = knowledge.update_entry(
+                root, superseded, current_dependencies=DEPENDENCIES
+            )
+            self.assertEqual(updated["status"], "updated")
+            lookup = knowledge.lookup_root(
                 root,
-                renamed,
-                expected_entry_revision=revision,
-                conditional_write=provider,
+                scope_refs={"project:a"},
+                kind=None,
+                environment=None,
+                version=None,
                 current_dependencies=DEPENDENCIES,
             )
-            self.assertEqual(result["status"], "blocked")
-            self.assertEqual(provider.calls, 0)
+            self.assertEqual(lookup["entries"], [])
+            self.assertEqual(lookup["historical_excluded_refs"], [old["entry_ref"]])
+            created = self.created(root, new)
+            self.assertEqual(created["status"], "created")
 
 
 class KnowledgeHandoffStateTests(unittest.TestCase):
@@ -1018,7 +875,7 @@ class KnowledgeHandoffStateTests(unittest.TestCase):
         stale = self.reference(make_entry(), {"config:a": "r2"})
         self.assertEqual(stale["state"], "stale")
         self.assertEqual(stale["resume"]["action"], "revalidation")
-        self.assertEqual(stale["resume"]["expected_entry_revision"], "sha256:stored")
+        self.assertEqual(stale["resume"]["current_entry_hash"], "sha256:stored")
         self.assertEqual(stale["resume"]["changed_refs"], ["config:a"])
 
         unresolved = self.reference(make_entry(), {})
@@ -1051,13 +908,11 @@ class KnowledgeHandoffStateTests(unittest.TestCase):
             "improvement_ref": "IMP-1",
             "approval_ref": "APR-1",
             "source_refs": [{"ref": "evaluation:EV-1", "revision": "r4"}],
-            "expected_entry_revision": "sha256:stored",
         }
         result = knowledge.plan_approved_improvement_update(
             request,
             current_entry=current,
             updated_entry={**current, "content": "approved"},
-            native_atomic_conditional_write=True,
         )
         self.assertEqual(result["approval_ref"], "APR-1")
         self.assertEqual(result["improvement_ref"], "IMP-1")
@@ -1068,7 +923,6 @@ class KnowledgeHandoffStateTests(unittest.TestCase):
             request,
             current_entry=current,
             updated_entry={**current, "kind": "test_focus"},
-            native_atomic_conditional_write=True,
         )
         self.assertEqual(broken["reason"], "entry_identity_invalid")
 
@@ -1126,8 +980,7 @@ with tempfile.TemporaryDirectory() as root:
         root,
         entry,
         complete_root_snapshot=True,
-        atomic_create_if_absent_available=True,
-        current_dependencies=deps,
+                current_dependencies=deps,
     )
     assert created["status"] == "created" and created["readback_verified"]
     found = module.lookup_root(
@@ -1139,14 +992,12 @@ with tempfile.TemporaryDirectory() as root:
         current_dependencies=deps,
     )
     assert found["status"] == "complete" and len(found["entries"]) == 1
-    blocked = module.update_entry(
+    updated = module.update_entry(
         root,
-        entry,
-        expected_entry_revision=created["entry_revision"],
-        conditional_write=None,
+        {**entry, "content": "updated"},
         current_dependencies=deps,
     )
-    assert blocked["status"] == "blocked"
+    assert updated["status"] == "updated" and updated["readback_verified"]
 """
         self.run_copied("qa-knowledge", "knowledge_runtime.py", body)
 
@@ -1169,7 +1020,8 @@ class KnowledgeValidatorTests(unittest.TestCase):
                     "entry": entry,
                     "currentness_status": "current",
                     "storage": {
-                        "atomic_create_if_absent": True,
+                        "current_file_write_confirmed": True,
+                        "readback_matches": True,
                         "complete_root_snapshot": True,
                     },
                 },
@@ -1824,7 +1676,6 @@ class KnowledgeMalformedEntryTests(unittest.TestCase):
                         Path(temp) / "knowledge",
                         value,
                         complete_root_snapshot=True,
-                        atomic_create_if_absent_available=True,
                         current_dependencies=DEPENDENCIES,
                     )
                 self.assertEqual(created["status"], "blocked")
@@ -1856,14 +1707,12 @@ class KnowledgeMalformedEntryTests(unittest.TestCase):
         self,
     ):
         stored = make_entry()
-        provider = LocalCasProvider()
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "knowledge"
             created = knowledge.create_entry(
                 root,
                 stored,
                 complete_root_snapshot=True,
-                atomic_create_if_absent_available=True,
                 current_dependencies=DEPENDENCIES,
             )
             revision = created["entry_revision"]
@@ -1874,29 +1723,22 @@ class KnowledgeMalformedEntryTests(unittest.TestCase):
                         Path(temp) / "other",
                         entry,
                         complete_root_snapshot=True,
-                        atomic_create_if_absent_available=True,
                         current_dependencies=DEPENDENCIES,
                     )
                     self.assertEqual(new["status"], "blocked")
-                    update = knowledge.update_entry(
-                        root,
-                        entry,
-                        expected_entry_revision=revision,
-                        conditional_write=provider,
-                        current_dependencies=DEPENDENCIES,
-                    )
-                    self.assertEqual(update["status"], "blocked")
-                    # plan_update only judges identity; it must not raise either.
-                    knowledge.plan_update(
-                        expected_entry_revision=revision,
-                        native_atomic_conditional_write=True,
+                    result = knowledge.plan_update(
                         current_entry=stored,
                         updated_entry=entry,
                     )
+                    if knowledge.identity_issues(
+                        entry
+                    ) or not knowledge._ref_matches_identity(entry):
+                        self.assertEqual(result["status"], "blocked")
+                    else:
+                        self.assertEqual(result["status"], "same_entry_update_ready")
                     replacement = knowledge.plan_replacement(
                         old_entry_ref=stored["entry_ref"],
                         new_entry_ref="KN-" + "0" * 64,
-                        native_atomic_multi_entry_update=True,
                         old_entry=stored,
                         new_entry=entry,
                     )
@@ -1908,13 +1750,11 @@ class KnowledgeMalformedEntryTests(unittest.TestCase):
                     knowledge.improvement_reference(
                         with_revision(entry), current_dependencies=DEPENDENCIES
                     )
-                    # The invalid entry is neither repaired nor stored.
                     self.assertEqual(snapshot, json.dumps(entry, sort_keys=True))
             self.assertEqual(
                 knowledge.read_entry(root, stored["entry_ref"])["entry_revision"],
                 revision,
             )
-            self.assertEqual(provider.calls, 0)
 
     def test_stored_entry_with_malformed_identity_is_blocked_on_read(self):
         entry = make_entry()
@@ -1953,7 +1793,6 @@ class KnowledgeMalformedEntryTests(unittest.TestCase):
                 None,
                 current_entry=entry,
                 updated_entry=entry,
-                native_atomic_conditional_write=True,
             )["reason"],
             "approved_improvement_required",
         )
@@ -2068,7 +1907,7 @@ class KnowledgeRevalidationInputTests(unittest.TestCase):
             changed_refs={"config:a", "config:unrelated"},
         )
         self.assertEqual(
-            [(t["entry_ref"], t["expected_entry_revision"]) for t in scoped["targets"]],
+            [(t["entry_ref"], t["current_entry_hash"]) for t in scoped["targets"]],
             [(a["entry_ref"], "sha256:ra")],
         )
         self.assertEqual(scoped["unaffected_refs"], [])
@@ -2082,21 +1921,22 @@ class KnowledgeRevalidationInputTests(unittest.TestCase):
             unrelated["unaffected_refs"], sorted([a["entry_ref"], b["entry_ref"]])
         )
 
-    def test_update_plan_needs_a_string_revision(self):
+    def test_update_plan_requires_valid_current_and_updated_entries(self):
         entry = make_entry()
-        for revision in (None, "", 7, ["sha256:x"], {"a": 1}):
-            with self.subTest(revision=revision):
-                plan = knowledge.plan_update(
-                    expected_entry_revision=revision,
-                    native_atomic_conditional_write=True,
-                    current_entry=entry,
-                    updated_entry=entry,
+        for current, updated, reason in (
+            (None, entry, "entry_identity_unverified"),
+            (entry, None, "entry_identity_unverified"),
+            (entry, {**entry, "kind": "test_focus"}, "entry_identity_invalid"),
+        ):
+            with self.subTest(reason=reason):
+                result = knowledge.plan_update(
+                    current_entry=current,
+                    updated_entry=updated,
                 )
-                self.assertEqual(plan["reason"], "entry_revision_unavailable")
+                self.assertEqual(result["reason"], reason)
 
-    def test_planned_revision_is_the_conditional_update_condition(self):
+    def test_revalidation_hash_is_a_review_reference_not_a_write_condition(self):
         entry = make_entry("project:a", "a", "config:a")
-        provider = LocalCasProvider()
         stale = {"config:a": "r2"}
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "knowledge"
@@ -2104,7 +1944,6 @@ class KnowledgeRevalidationInputTests(unittest.TestCase):
                 root,
                 entry,
                 complete_root_snapshot=True,
-                atomic_create_if_absent_available=True,
                 current_dependencies=DEPENDENCIES,
             )
             plan = knowledge.plan_revalidation(
@@ -2114,9 +1953,7 @@ class KnowledgeRevalidationInputTests(unittest.TestCase):
             )
             self.assertEqual(plan["status"], "complete")
             target = plan["targets"][0]
-            self.assertEqual(
-                target["expected_entry_revision"], created["entry_revision"]
-            )
+            self.assertEqual(target["current_entry_hash"], created["entry_revision"])
             revalidated = {
                 **entry,
                 "currentness_dependencies": [{"ref": "config:a", "revision": "r2"}],
@@ -2124,8 +1961,6 @@ class KnowledgeRevalidationInputTests(unittest.TestCase):
             updated = knowledge.update_entry(
                 root,
                 revalidated,
-                expected_entry_revision=target["expected_entry_revision"],
-                conditional_write=provider,
                 current_dependencies=stale,
             )
             self.assertEqual(updated["status"], "updated")
@@ -2134,14 +1969,6 @@ class KnowledgeRevalidationInputTests(unittest.TestCase):
                 current_dependencies=stale,
             )
             self.assertEqual((after["targets"], after["status"]), ([], "complete"))
-            late = knowledge.update_entry(
-                root,
-                {**revalidated, "content": "late"},
-                expected_entry_revision=target["expected_entry_revision"],
-                conditional_write=provider,
-                current_dependencies=stale,
-            )
-            self.assertEqual(late["status"], "conflict")
 
 
 class ExploratoryMalformedInputTests(unittest.TestCase):
@@ -2526,7 +2353,6 @@ class KnowledgeRootSymlinkTests(unittest.TestCase):
             root,
             entry,
             complete_root_snapshot=True,
-            atomic_create_if_absent_available=True,
             current_dependencies=DEPENDENCIES,
         )
         self.assertEqual(created["status"], "created")

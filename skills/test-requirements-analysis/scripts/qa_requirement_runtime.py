@@ -213,6 +213,47 @@ def storage_content_sha256(artifact: dict[str, Any]) -> str:
     return hashlib.sha256(canonical_bytes(artifact)).hexdigest()
 
 
+def _semantic_value(value: Any) -> Any:
+    """Normalize presentation whitespace while preserving QA meaning and order."""
+    if isinstance(value, str):
+        return " ".join(value.split())
+    if isinstance(value, list):
+        return [_semantic_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _semantic_value(item) for key, item in value.items()}
+    return value
+
+
+def _requirement_semantic_fingerprints(packet: dict[str, Any]) -> list[dict[str, str]]:
+    """Owner-generated per-requirement meaning fingerprints for downstream approval."""
+    open_items = {row["requirement_id"]: row for row in packet["open_items"]}
+    rows = []
+    for requirement in sorted(
+        packet["requirements"], key=lambda row: row["requirement_id"]
+    ):
+        semantic_requirement = {
+            key: value for key, value in requirement.items() if key != "source_revision"
+        }
+        projection = _semantic_value(
+            {
+                "scope": packet["scope"],
+                "target_period": packet["target_period"],
+                "purpose": packet["purpose"],
+                "requirement": semantic_requirement,
+                "open_item": open_items.get(requirement["requirement_id"]),
+            }
+        )
+        rows.append(
+            {
+                "requirement_id": requirement["requirement_id"],
+                "semantic_fingerprint": hashlib.sha256(
+                    canonical_bytes(projection)
+                ).hexdigest(),
+            }
+        )
+    return rows
+
+
 def _issue(code: str, message: str, *, blocking: bool = True) -> dict[str, Any]:
     return {"code": code, "message": message, "blocking": blocking}
 
@@ -680,15 +721,8 @@ def _packet_issues(packet: dict[str, Any]) -> list[dict[str, Any]]:
             )
         if _blank(record["approver"]):
             add("approval_approver_missing", "approval record has no approver")
-        if _blank(record["role"]):
-            add("approval_role_missing", "approval record has no role")
         if _blank(record["evidence_ref"]):
             add("approval_evidence_ref_missing", "approval record has no evidence_ref")
-        if _blank(record["expiry_condition"]):
-            add(
-                "approval_expiry_condition_missing",
-                "approval record has no expiry condition",
-            )
     if packet["status"] == "承認済み" and state != "承認済み":
         add(
             "status_approval_mismatch",
@@ -736,23 +770,10 @@ def validate(request: dict[str, Any]) -> dict[str, Any]:
 
 
 def validate_readback(request: dict[str, Any]) -> dict[str, Any]:
-    if set(request) != {
-        "operation",
-        "candidate_artifact",
-        "readback",
-        "expected_revision",
-    }:
+    if set(request) != {"operation", "candidate_artifact", "readback"}:
         raise ContractError(
             "request_schema", "validate_readback request fields do not match v1"
         )
-    expected_raw = request["expected_revision"]
-    if expected_raw is None or (
-        isinstance(expected_raw, str) and not expected_raw.strip()
-    ):
-        raise ContractError(
-            "expected_revision_required", "expected_revision must be supplied"
-        )
-    expected = _revision_any(expected_raw, "expected_revision")
     packet = request["candidate_artifact"]
     _shape(packet)
     issues = _packet_issues(packet)
@@ -761,17 +782,15 @@ def validate_readback(request: dict[str, Any]) -> dict[str, Any]:
         "owner",
         "scope",
         "artifact_ref",
-        "revision",
         "content_hash",
     }:
-        raise ContractError("readback_schema", "provider readback fields do not match")
+        raise ContractError("readback_schema", "readback fields do not match")
     if not isinstance(readback["content_hash"], str) or not HEX_SHA256.fullmatch(
         readback["content_hash"]
     ):
         raise ContractError(
-            "readback_hash_invalid", "provider content_hash must be SHA-256 hex"
+            "readback_hash_invalid", "readback content_hash must be SHA-256 hex"
         )
-    readback_revision = _revision_any(readback["revision"], "readback.revision")
     storage_hash = storage_content_sha256(packet)
     if (
         readback["owner"] != OWNER
@@ -781,28 +800,14 @@ def validate_readback(request: dict[str, Any]) -> dict[str, Any]:
         issues.append(
             _issue(
                 "readback_identity_mismatch",
-                "provider readback owner, scope, or artifact_ref differs",
-            )
-        )
-    if readback_revision != packet["revision"]:
-        issues.append(
-            _issue(
-                "readback_revision_mismatch",
-                "provider readback revision differs from the packet",
-            )
-        )
-    if expected != packet["revision"]:
-        issues.append(
-            _issue(
-                "expected_revision_mismatch",
-                "expected_revision differs from the packet revision",
+                "readback owner, scope, or artifact_ref differs",
             )
         )
     if readback["content_hash"] != storage_hash:
         issues.append(
             _issue(
                 "readback_hash_mismatch",
-                "saved content hash does not match the canonical stored packet",
+                "readback content hash does not match the canonical packet bytes",
             )
         )
     blocking = _blocking(issues)
@@ -815,7 +820,7 @@ def validate_readback(request: dict[str, Any]) -> dict[str, Any]:
         scope=packet["scope"],
         storage_content_sha256=storage_hash,
         storage_content_encoding=STORAGE_CONTENT_ENCODING,
-        provider_authenticity=AUTHENTICITY,
+        readback_authenticity=AUTHENTICITY,
     )
 
 
@@ -844,6 +849,7 @@ def impact(request: dict[str, Any]) -> dict[str, Any]:
         unknown_source_refs=state["unknown_source_refs"],
         impacted_requirement_ids=state["impacted_requirement_ids"],
         unaffected_requirement_ids=state["unaffected_requirement_ids"],
+        requirement_semantic_fingerprints=_requirement_semantic_fingerprints(packet),
     )
 
 
@@ -933,6 +939,7 @@ def completion_check(request: dict[str, Any]) -> dict[str, Any]:
         revision=packet["revision"],
         approval_state=approval_state,
         source_currentness=state["status"],
+        requirement_semantic_fingerprints=_requirement_semantic_fingerprints(packet),
         **authenticity,
     )
 

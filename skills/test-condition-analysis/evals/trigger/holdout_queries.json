@@ -1,0 +1,10 @@
+[
+  {
+    "query": "現行の一つのschemaから他の画面にも再利用できる入力条件案を抽出し、適用不明点を残してください。",
+    "should_trigger": true
+  },
+  {
+    "query": "既存COND候補を正式な条件集合へ登録し、CI向けcoverage packageを作成してください。",
+    "should_trigger": false
+  }
+]

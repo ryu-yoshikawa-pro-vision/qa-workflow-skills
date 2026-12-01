@@ -1,0 +1,10 @@
+[
+  {
+    "query": "既存のITEMをAPI v2とbatch処理へ分割します。旧identityの扱い、新しいID、親子関係の履歴を整理してください。",
+    "should_trigger": true
+  },
+  {
+    "query": "リリースで変わった画面・APIのfeature inventoryとsource差分を更新してください。",
+    "should_trigger": false
+  }
+]

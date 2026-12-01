@@ -30,7 +30,18 @@ class TriggerDatasetTests(unittest.TestCase):
                         / "validation_queries.json"
                     ).read_text(encoding="utf-8")
                 )
-                for rows in (train, validation):
+                holdout_path = (
+                    SKILLS_ROOT / skill / "evals" / "trigger" / "holdout_queries.json"
+                )
+                holdout = (
+                    json.loads(holdout_path.read_text(encoding="utf-8"))
+                    if holdout_path.exists()
+                    else None
+                )
+                datasets = (train, validation) + (
+                    (holdout,) if holdout is not None else ()
+                )
+                for rows in datasets:
                     self.assertTrue(rows)
                     self.assertTrue(
                         all(
@@ -56,6 +67,12 @@ class TriggerDatasetTests(unittest.TestCase):
                         {row["query"] for row in validation}
                     )
                 )
+                if holdout is not None:
+                    self.assertTrue(
+                        {row["query"] for row in holdout}.isdisjoint(
+                            {row["query"] for row in train + validation}
+                        )
+                    )
                 total += len(train) + len(validation)
         self.assertGreater(total, 0)
 

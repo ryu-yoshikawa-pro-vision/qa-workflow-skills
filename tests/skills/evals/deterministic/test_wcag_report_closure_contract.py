@@ -219,13 +219,11 @@ class WcagStatementAndClaimTests(unittest.TestCase):
         self.assertEqual(structure.evaluation_statement(**args)["status"], "blocked")
         report_args = WcagReportClosureTests().closure_inputs()
         report_args["sample_results"] = [
-            {**row, "result": "satisfied"} for row in report_args["sample_results"]
+            {**row, "result": "satisfied", "unmet_example_refs": []}
+            for row in report_args["sample_results"]
         ]
         closure = structure.close_report(**report_args)
-        result_fixture = WcagConformanceRequirementTests().fixture(level="AA")
-        formal_results = structure.materialize_conformance_requirement_results(
-            **result_fixture
-        )
+        formal_results = closure["formal_conformance_results"]
         full = structure.evaluation_statement(
             **args, report_closure=closure, formal_conformance_results=formal_results
         )
@@ -257,21 +255,20 @@ class WcagStatementAndClaimTests(unittest.TestCase):
             structure.evaluation_statement(**{**args, "version": "2.1"})["status"],
             "not-generated",
         )
-        failing_fixture = WcagConformanceRequirementTests().fixture(
-            level="AA", fail_criterion="1.1.1"
-        )
-        partial_results = structure.materialize_conformance_requirement_results(
-            **failing_fixture
-        )
         partial_report_args = WcagReportClosureTests().closure_inputs()
         partial_report_args["sample_results"][0]["result"] = "not-satisfied"
         partial_report_args["sample_results"][0]["unmet_example_refs"] = ["EX-1"]
         partial_report_args["example_coverage"] = {"1.1.1": ["EX-1"]}
         partial_closure = structure.close_report(**partial_report_args)
+        partial_failure_refs = [
+            row["criterion_evaluation_ref"]
+            for row in partial_report_args["sample_results"]
+            if row["result"] == "not-satisfied"
+        ]
         partial = structure.evaluation_statement(
             **{**args, "status": "partial", "all_samples_conform": False},
             report_closure=partial_closure,
-            formal_conformance_results=partial_results,
+            formal_conformance_results=partial_closure["formal_conformance_results"],
             nonconforming_areas=[
                 {
                     "area_ref": "AREA-1",
@@ -280,7 +277,8 @@ class WcagStatementAndClaimTests(unittest.TestCase):
                     "outside_author_control": True,
                     "user_identifiable": True,
                     "rest_conforms": True,
-                    "evidence_refs": ["E-AREA"],
+                    "evidence_refs": ["EX-1"],
+                    "nonconforming_result_refs": partial_failure_refs,
                 }
             ],
         )
@@ -288,7 +286,7 @@ class WcagStatementAndClaimTests(unittest.TestCase):
         unsafe = structure.evaluation_statement(
             **{**args, "status": "partial", "all_samples_conform": False},
             report_closure=partial_closure,
-            formal_conformance_results=partial_results,
+            formal_conformance_results=partial_closure["formal_conformance_results"],
             nonconforming_areas=[
                 {
                     "area_ref": "AREA-1",
@@ -297,11 +295,136 @@ class WcagStatementAndClaimTests(unittest.TestCase):
                     "outside_author_control": False,
                     "user_identifiable": True,
                     "rest_conforms": True,
-                    "evidence_refs": ["E-AREA"],
+                    "evidence_refs": ["EX-1"],
+                    "nonconforming_result_refs": partial_failure_refs,
                 }
             ],
         )
         self.assertEqual(unsafe["status"], "blocked")
+
+    def test_partial_statement_requires_all_saved_failure_findings_and_direct_evidence(
+        self,
+    ):
+        report_args = WcagReportClosureTests().closure_inputs()
+        report_args["sample_results"] = [
+            {**row, "result": "satisfied", "unmet_example_refs": []}
+            for row in report_args["sample_results"]
+        ]
+        failed = report_args["sample_results"][:2]
+        for index, row in enumerate(failed, 1):
+            row["result"] = "not-satisfied"
+            row["evidence_refs"] = [f"E-FAIL-{index}"]
+            row["unmet_example_refs"] = [f"EX-FAIL-{index}"]
+        report_args["example_coverage"] = {
+            failed[0]["requirement_ref"]: failed[0]["unmet_example_refs"],
+            failed[1]["requirement_ref"]: failed[1]["unmet_example_refs"],
+        }
+        closure = structure.close_report(**report_args)
+        findings = closure["formal_conformance_results"]["partial_statement_findings"]
+        self.assertEqual(len(findings), 2)
+        statement_args = {
+            "version": "2.2",
+            "status": "partial",
+            "all_methodology_complete": True,
+            "all_samples_conform": False,
+            "owner_commitment_ref": "OWNER-COMMIT",
+            "product_scope": "scope-ref",
+            "technologies": ["HTML", "CSS"],
+            "baseline_ref": "BASELINE-1",
+            "issued_date": "2026-09-28",
+            "level": "AA",
+            "scope_ref": "SCOPE-1",
+            "report_closure": closure,
+            "formal_conformance_results": closure["formal_conformance_results"],
+        }
+        only_first_failure = structure.evaluation_statement(
+            **statement_args,
+            nonconforming_areas=[
+                {
+                    "area_ref": "AREA-1",
+                    "description": "uncontrolled comments",
+                    "reason": "third-party-content",
+                    "outside_author_control": True,
+                    "user_identifiable": True,
+                    "rest_conforms": True,
+                    "evidence_refs": ["EX-FAIL-1"],
+                    "nonconforming_result_refs": [findings[0]["finding_ref"]],
+                }
+            ],
+        )
+        self.assertEqual(only_first_failure["status"], "blocked")
+
+        all_failures_unrelated_evidence = structure.evaluation_statement(
+            **statement_args,
+            nonconforming_areas=[
+                {
+                    "area_ref": "AREA-1",
+                    "description": "uncontrolled comments",
+                    "reason": "third-party-content",
+                    "outside_author_control": True,
+                    "user_identifiable": True,
+                    "rest_conforms": True,
+                    "evidence_refs": ["E-003"],
+                    "nonconforming_result_refs": [
+                        finding["finding_ref"] for finding in findings
+                    ],
+                }
+            ],
+        )
+        self.assertEqual(all_failures_unrelated_evidence["status"], "blocked")
+
+    def test_language_support_only_partial_statement_uses_saved_baseline_failure(self):
+        report_args = WcagReportClosureTests().closure_inputs()
+        report_args["sample_results"] = [
+            {**row, "result": "satisfied", "unmet_example_refs": []}
+            for row in report_args["sample_results"]
+        ]
+        report_args["example_coverage"] = {}
+        baseline = report_args["formal_conformance_inputs"][
+            "accessibility_support_baseline"
+        ]
+        baseline["supported_usage_refs"] = []
+        closure = structure.close_report(**report_args)
+        formal = closure["formal_conformance_results"]
+        self.assertTrue(
+            all(
+                row["result"] == "satisfied"
+                for row in formal["sample_conformance_results"]
+            )
+        )
+        language_finding = next(
+            row
+            for row in formal["partial_statement_findings"]
+            if row["finding_kind"] == "accessibility-support"
+        )
+        result = structure.evaluation_statement(
+            version="2.2",
+            status="partial",
+            all_methodology_complete=True,
+            all_samples_conform=True,
+            owner_commitment_ref="OWNER-COMMIT",
+            product_scope="scope-ref",
+            technologies=["HTML", "CSS"],
+            baseline_ref="BASELINE-1",
+            issued_date="2026-09-28",
+            level="AA",
+            scope_ref="SCOPE-1",
+            report_closure=closure,
+            formal_conformance_results=formal,
+            nonconforming_areas=[
+                {
+                    "area_ref": "LANG-JA",
+                    "description": "Japanese language content",
+                    "reason": "lack-of-accessibility-support-for-languages",
+                    "rest_conforms": True,
+                    "evidence_refs": ["E-BASELINE"],
+                    "language_refs": ["LANG-JA"],
+                    "support_gap_refs": ["USAGE-HTML"],
+                    "nonconforming_result_refs": [language_finding["finding_ref"]],
+                }
+            ],
+        )
+        self.assertEqual(result["status"], "generated")
 
     def test_evaluation_statement_requires_exact_catalog_conformance_requirement_set(
         self,
@@ -321,12 +444,11 @@ class WcagStatementAndClaimTests(unittest.TestCase):
         }
         report_args = WcagReportClosureTests().closure_inputs()
         report_args["sample_results"] = [
-            {**row, "result": "satisfied"} for row in report_args["sample_results"]
+            {**row, "result": "satisfied", "unmet_example_refs": []}
+            for row in report_args["sample_results"]
         ]
         closure = structure.close_report(**report_args)
-        formal_results = structure.materialize_conformance_requirement_results(
-            **WcagConformanceRequirementTests().fixture(level="AA")
-        )
+        formal_results = closure["formal_conformance_results"]
         required_refs = {
             row["requirement_key"]
             for row in load_catalog("2.2")["conformance_requirements"]
@@ -842,6 +964,13 @@ class WcagReportClosureTests(unittest.TestCase):
                 if row["criterion_ref"] == "1.1.1"
                 else "satisfied",
                 "freshness_status": "current",
+                "observation_refs": [],
+                "test_rule_result_refs": [],
+                "evidence_refs": [f"E-{index:03d}"],
+                "unmet_example_refs": ["EXAMPLE-1"]
+                if row["criterion_ref"] == "1.1.1"
+                else [],
+                "limitation": None,
             }
             for index, row in enumerate(plan["criteria"], 1)
         ]
@@ -857,6 +986,38 @@ class WcagReportClosureTests(unittest.TestCase):
             "canonical_criterion_plan": plan,
             "example_coverage": {"1.1.1": ["EXAMPLE-1"]},
             "accessible_output_closure": accessible,
+            "formal_conformance_inputs": {
+                "variations": [
+                    {
+                        "sample_ref": "SAMPLE-001",
+                        "variation_ref": "VAR-001",
+                        "required": True,
+                        "completeness": "complete",
+                        "coverage_status": "required",
+                        "identity_fingerprint": "sha256:" + "b" * 64,
+                        "evidence_refs": ["E-VARIATION"],
+                    }
+                ],
+                "complete_processes": (
+                    [{"process_ref": process_ref, "sample_refs": ["SAMPLE-001"]}]
+                    if process_ref
+                    else []
+                ),
+                "process_inventory_complete": True,
+                "process_inventory_evidence_refs": ["E-PROCESS-INVENTORY"],
+                "accessibility_support_baseline": {
+                    "baseline_ref": "BASELINE-1",
+                    "status": "complete",
+                    "required_usage_refs": ["USAGE-HTML"],
+                    "supported_usage_refs": ["USAGE-HTML"],
+                    "evidence_refs": ["E-BASELINE"],
+                },
+                "baseline_revision": 1,
+                "baseline_source_revision": "baseline-r1",
+                "formal_evidence_environment_refs": ["ENV-FORMAL-1"],
+                "diagnostic_only_environment_refs": ["ENV-DIAGNOSTIC-1"],
+                "alternate_version_results": [],
+            },
         }
 
     def closure(self):

@@ -11,7 +11,7 @@
 | Authority refs / revisions              | AUTH-001 / spec-r1                                                                               |
 | Confirmed source boundary               | complete                                                                                         |
 | Candidate model fingerprint             | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb                                 |
-| Provider revision / readback            | 未保存 / 未確認                                                                                  |
+| 保存・現行本文の再読込                  | 未保存 / 未確認                                                                                  |
 
 ## Condition candidates
 
@@ -47,10 +47,10 @@
 | ------------ | ------- | ----------------------------------------- | --------------------- | ---------------- |
 | COND-001     | created | common authentication condition candidate | none                  | AUTH-001@spec-r1 |
 
-| Scope              | State   | Missing evidence or blocker         | Resume owner / condition                 |
-| ------------------ | ------- | ----------------------------------- | ---------------------------------------- |
-| condition artifact | blocked | provider CAS/readback not connected | A / select provider and confirm revision |
+| Scope | State | Missing evidence or blocker                                              | Resume owner / condition |
+| ----- | ----- | ------------------------------------------------------------------------ | ------------------------ |
+| none  | —     | Candidate summary is ready; no persistent save was requested or claimed. | —                        |
 
 ## Handoff
 
-Send COND-001 and its Authority/source refs to E. It is a reusable candidate, not an adopted TCN, CI, expected result, or execution instruction.
+Send COND-001 and its Authority/source refs to E. It is a reusable candidate, not an adopted TCN, CI, expected result, or execution instruction. Save a persistent candidate with ordinary JSON file operations only when requested and an authorized root is available; this response does not claim a save or readback.

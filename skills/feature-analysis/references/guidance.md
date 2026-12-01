@@ -1,43 +1,25 @@
 # 情報源・機能階層・変更の判断
 
-許可された案件root・source境界だけを調べます。Issue・仕様・設計・製品実装・既存テスト・PR差分のrevision、対象範囲、pagination、権限拒否、解析不能な場所をsource別に保持します。情報源取得完全性と製品全機能の発見完全性を混同しません。
+許可された案件rootとsource境界だけを調べます。Issue、仕様、設計、実装、既存テスト、PR差分についてrevision、scope、pagination、拒否、解析不能範囲を保持します。情報源の取得完全性と製品機能の発見完全性を混同しません。
 
-初回には全対象候補を根拠付きで列挙し、PR更新・rebase・merge・release・資料改版の際には前回正本と現時点のsource revisionを比較します。変更ファイル件数は機能件数ではありません。
+製品→領域→機能→sub-functionのうち必要な階層を持ち、UI、API、batch、認可、data処理、外部連携を含めます。複数の実装要素が一機能を構成できます。path移動や名称変更ではsemantic identityを維持します。split、merge、retireは既存IDとfrom/to履歴を保ちます。
 
-製品→領域→機能→サブ機能の必要な階層を持ち、UI・API・バッチ・認可・データ処理・外部連携を含めます。複数の実装要素が一機能を構成できます。semantic identityを変更しないpath移動では同じ機能IDを使用します。分割・統合・廃止では元IDを残し、履歴のfrom_ids/to_idsで旧機能との対応を保持します。
+差分は実証拠に基づいて`impact`、`no_impact`、`out_of_scope`、`unclassified`、`unresolved`へ分類します。正式な無影響・対象外への分類には人間の意味判断とその根拠を記録します。実装の観測事実を仕様期待へ昇格しません。承認refは根拠の参照であり、本人性や組織認可の証明ではありません。
 
-差分は根拠に基づいてimpact / no_impact / out_of_scope / unclassified / unresolvedを判定します。対象外とするなら承認refを持たせますが、その文字列の実認証は承認ownerの責務です。specificationの期待動作は実装の観測事実から推測して確定しません。
+## Git情報源
 
-実providerのnative create-if-absent／CAS・過去revision・readbackが未確認なら、更新案と分析結果だけを残します。同じoperation_idの再受付、旧HEAD、競合、停止再開は上流正本を再読込し、無条件再書込みを避けます。
+- `git_source_inventory.py`へ許可された同一checkout rootを指定し、full commit SHAでtreeと変更pathを取得します。初回にbaseがない場合はtreeだけを確認し、変更差分を取得済みとしません。
+- `reconcile_git_coverage.py`で全Git変更pathと台帳のDIFをsource ID・旧/新revisionごとに照合します。renameはbefore/after pathを保持します。path網羅を機能・hunk・Issue・仕様の網羅とみなしません。
+- 各sourceのHEADを独立して確認します。PR更新・rebaseではbase→headとprevious-head→headの差分基準を分けます。merge/releaseでは各sourceの保存済みrevisionから今回のcommitまでを確認します。
+- gitlink/submodule内の内容は未取得として扱い、子sourceを取得・検証するまでcompleteにしません。Git以外のsourceが未接続、未取得、pagination未完了ならpartial/unavailableを維持します。
+- 保存直前のGit lockやCASは要求しません。分析で使用したfull SHAと実tree/diff証拠を記録し、下流が利用する前に現在sourceとの一致を再検証します。
 
-## Git情報源の取得
+## 継続分析と保存
 
-`scripts/git_source_inventory.py`に許可されたcheckout rootをrepository_root・authorized_rootとして同一の正本pathで渡し、base_sha／head_shaは完全なcommit SHAで指定します。初回はbase_sha=nullです。Gitファイル一覧とrename/moveのbefore/after pathを証拠として受取り、各ファイルを自動的に別機能と数えません。Gitの出力が大きすぎる・権限不足・HEAD不一致ならcompleteとせず再取得します。Git以外のIssue／仕様・設計情報源は権限のある提供経路で列挙し、未接続ならpartial／unavailableを保持します。
+前回snapshotと現在のsource revisionを比較し、保存済みDIFの旧revision、分類、根拠を上書きしません。再分類・統合は新DIF ID、`supersedes_id(s)`、独立根拠、理由、正式判断の参照を追加し、旧行を残します。今回の変更impact指標には今回有効なDIFだけを集計し、履歴は別に保持します。
 
-Git code sourceを取得した場合は、`git_source_inventory.py`のbase→head一覧と`reconcile_git_coverage.py`による変更path照合を記録します。機能対応率だけでGit差分の全件登録を推定しません。変更ファイル内の複数振る舞いや外部資料差分の分類は別途確認します。
+複数repositoryではsource ID別にroot、HEAD、baseを確認します。`snapshot.source_revision`は主イベントrevision、`sources[].revision`はrepository別HEADです。同じSHAだけでrepository identityを決めません。`event_basis.primary_source_id`が必要な場合は明示します。
 
-イベント別の現在性は`event_basis`で検証します。rebaseは前回と今回のbaseを区別し、mergeはPR headではなくmerge commitをsource revisionとします。releaseはbuild refと対象commitを固定します。外部資料改版では同じ文書refの旧版と新版が前後snapshotに存在することを確認します。通知や取得の実行方式はSkill外で、入力のrevision文字列を権限確認済みsourceの代わりに扱いません。
+成果物依頼は既存JSON正本を更新します。初回作成は許可されたQA root内の`features/feature-registry.json`を標準pathとし、既存root・固定名・命名規則があれば優先します。更新前は実ファイルと候補を比較してID・履歴・source refを確認し、通常ファイルとして保存します。保存後は実JSONを再読込し、構造、stable ID、履歴、source revision、hash、現在性を検証します。前回ファイルを失った後に置換前検証まで済んだと主張しません。
 
-Gitのgitlink／submoduleは親repositoryのtreeに現れていても、その内部内容は未確認として`unretrieved`へ記録し、別情報源として取得・確認するまでcompleteにしません。新しいDIFは根拠sourceの現revisionとafter_revisionを一致させます。過去のDIFは元revisionの履歴を維持します。
-
-code sourceを含む機能台帳を正式保存するときは、信頼済み呼出し元が各source IDのGit rootとbase/head SHAを`git_inventory_requests`に指定し、`persist_snapshot`が実Gitの全tree／変更一覧を再取得・照合した後にCAS保存します。PR更新・rebase時は前回headを別の差分基準として明示します。merge／releaseでは前回保存済みsnapshotのcode source IDごとのrevisionをGit差分のbase SHAとし、そこからmerge／release commitまで全変更を列挙します。中間コミットや現在HEADをbaseにした短い差分は保存時に拒否します。保存前にcheckoutの`HEAD`が指定したhead SHAから進んだ場合は`git_head_changed`として拒否し、最新revisionで再分析します。前回取得したJSONだけを再使用した場合や、未確認のGit pathが残る場合には保存をblockします。provider／権限の選定は呼出し元の責務です。
-
-継続PRで機能DIFを追記するときは前回のDIF行を残し、新しいbase→headと前回head→headの差分に対応するDIF IDを追加します。過去のDIFのrevision・分類・根拠を直接書き換えません。分類見直し時は新しいID、`supersedes_id`、別の根拠、承認ref／revisionで履歴をつなぎ、保存前に認可callbackで検証します。
-
-複数Git repositoryはsource ID別に各HEAD・前回HEAD・baseを確認します。主イベントの`snapshot.source_revision`が全code sourceのHEADであるという前提は使用しません。保存前のGit列挙・差分照合を省略した旧入力だけではcurrentを確定しません。
-
-継続PRの影響抽出では、DIFの履歴保存と今回の変更影響を分けます。旧DIFを別IDで再分類しても、`supersedes_id`付きの過去revisionの行をPR更新・merge・release等の今回影響に混入させません。同一revisionの`analysis_update`だけは現行revisionの再分類を当該分析へ反映します。CIと下流へ渡す変更分類率・影響機能・承認対象は**今回の差分**だけを対象とし、前回PRのDIFを再計上しません。同一のsource／旧revision／新revision／locatorに矛盾する有効なDIFがあればblockedとします。
-
-再分類時は`supersedes_id`で保存済みDIFを指定し、承認側に旧・新の機能ID、sourceの参照とscope、旧・新revision、locator、証拠と承認revisionを提示します。承認済みの対象範囲と異なる新しい機能IDへの切替は保存不可とします。
-
-複数repositoryが同一HEADを共有するPRイベントでは`event_basis.primary_source_id`で主sourceを指定します。主sourceの選択はSHAだけに頼らずsource IDで照合します。
-
-## 継続分析とGit参照の競合防止
-
-過去DIFの分類・機能範囲の訂正は新IDとsupersedes_idを使います。同じ分類への訂正も承認と別の根拠が必要です。既存の重複DIFはsupersedes_idsに全旧IDを明示して履歴を維持し、統合します。新規重複は許容しません。
-
-analysis_updateはすべてのsource revisionを前回snapshotと比較し、前回の有効なGit差分基準を再取得します。PR更新後はbase→HEADと前回HEAD→HEADをともに確認します。PR更新中の新規副次repositoryは別source IDで初回tree／差分を取得します。
-
-Gitlinkは親sourceのgitlink_sourcesで子source IDと明示的に対応付けます。現在HEADだけでなく削除・置換前の旧SHAも含み、未取得なら保存しません。
-
-保存時はGit HEADとbranch refのロックを保持して通常のGit更新との競合を防ぎます。ロック取得失敗やHEADの変更時は保存を拒否し、理由を残します。
+同一分析を再実行する場合は同一入力と既存正本を再利用し、意味・source revisionに変更がなければ不要な書換えをしません。保存結果不明では実際の対象を読んでから続行し、盲目的に再試行しません。旧版が必要な実装・実行・過去検証だけ、既存履歴または必要な保存版を保持します。

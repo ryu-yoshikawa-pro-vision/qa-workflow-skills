@@ -1,6 +1,6 @@
 ---
 name: test-analysis
-description: 新規機能・変更機能・指定対象機能について、変更影響、プロダクトリスク、テスト重点、テストレベル、観測方法、適用テスト技法を決めるSkill。何をなぜどの深さでテストするかを整理し、テスト要求設計の入力を作るときに使用する。
+description: 現行仕様・製品差分・利用profileからProduct Riskと回帰影響を整理し、何をなぜどの深さでテストするか、test case作成前の技法採否とtest strategyを決めるときに使用する。作成済みtest-analysis成果物自体のCold Reviewや重大欠陥の批判的レビューだけならadversarial-reviewへ渡す。技法名が指定された採否相談も扱い、Boundary Value Analysis/State Transition、登録・更新・削除の整合性に対するCRUD Testing、入力頻度差に応じたRandom Testing、仕様で変換関係が定義された場合のMetamorphic Testing、DSL/文法のSyntax-Based Testingを問題構造に照らして判断する。選択済み技法からの具体条件/Coverageはtest-condition-design、曖昧な観点を操作・観測結果の揃う個別caseにする作業はtest-case-design、全体level/type/approach/environmentはtest-architecture-designへ渡す。
 ---
 
 # テスト分析
@@ -33,6 +33,8 @@ description: 新規機能・変更機能・指定対象機能について、変�
 `analysis_entities.py`へ渡すtest-analysis contextでは、本文の引用ではなく、判断で実際に参照したEntity identityを`authority_refs[]`（Authorityの`entity_ref`）と`risk_refs[]`（Product Riskの`risk_id`）へ明示します。配列は重複なし・canonical順にし、`residual_risks[]`等の自然言語fieldから参照を推測せず、fingerprintを入力しません。artifact modeではAuthorityをcurrent Machine Entityへ解決します。direct modeでも各Authority refを渡されたcurrent Machine Entityへ解決し、存在しないAuthority Entityを生成・推測しません。Riskは同一invocationで生成されたEntityへ解決されます。unknown refは正常完了にしません。
 
 `selection_key`は正規化済み入力から決まり、callerが期待runtime unit配列やfingerprintを注入してはいけません。`support_status`、`runtime_status`、`result_status`、`freshness_status`、`deterministic_generated`を保持し、partial / unsupported / stale / legacyを完全結果として扱いません。
+
+`analysis_entities.py`は、生成したMachine Entityのidentityと意味内容からowner生成`semantic_fingerprint`を返します。表示空白だけの差は正規化し、entityの意味変更は指紋へ反映します。test-architecture-designへsourceとして渡す場合は、保存済みsourceと現在refの双方にこの出力を使い、revision/hashのcurrentness情報とは分けて扱います。
 
 ### 最終runtime evidence gate
 

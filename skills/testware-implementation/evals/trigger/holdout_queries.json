@@ -1,0 +1,10 @@
+[
+  {
+    "query": "合意済みTCをもとにAPI batch validationの自動テスト差分を実装し、fixture設定も更新してください。",
+    "should_trigger": true
+  },
+  {
+    "query": "利用者が画面を操作するbrowser E2Eを新規作成し、CIで動くようにしてください。",
+    "should_trigger": false
+  }
+]

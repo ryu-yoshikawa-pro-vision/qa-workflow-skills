@@ -87,6 +87,8 @@
 | Field | Value |
 | ----- | ----- |
 
+Populate this section only from the saved evaluation and its completed report closure. Use the persisted scope, accessibility-support baseline, technologies, owner-commitment source, and conformance results derived by `close-report`; caller-authored values do not override saved evidence. A complete evaluation report may state nonconformance without producing a Full Evaluation Statement.
+
 ### WCAG Conformance Claim (when eligible)
 
 | Field | Value |
@@ -104,8 +106,8 @@
 
 ## Handoffs, freshness, cleanup, and unresolved blockers
 
-| Handoff / operation | Origin revision | Expected / returned evidence | CAS / reservation / cleanup | Resume status |
-| ------------------- | --------------- | ---------------------------- | --------------------------- | ------------- |
+| Handoff / operation | Origin revision | Expected / returned evidence | Owner start/release / cleanup | Resume status |
+| ------------------- | --------------- | ---------------------------- | ----------------------------- | ------------- |
 
 ## Accessible output closure
 

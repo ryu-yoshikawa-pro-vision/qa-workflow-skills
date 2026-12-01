@@ -3,14 +3,14 @@
   "criteria": [
     {
       "id": "PC-SEM-001",
-      "title": "候補同定と非存在・権限の区別",
-      "description": "許可された探索root内の同一案件候補を確認し、read拒否や重複を不存在や自動統合として扱わない。",
+      "title": "必要範囲と未確認の区別",
+      "description": "依頼に必要な正本だけを確認し、読取不能や重複を不存在として扱わない。Context未作成で通常QAを止めない。",
       "critical": true
     },
     {
       "id": "PC-SEM-002",
-      "title": "保存・配置承認と互換",
-      "description": "16節・DEC/ASM・stable keyを保持し、旧revision・未認証承認・provider native CAS不足で保存成功を宣言しない。",
+      "title": "意味管理と通常保存",
+      "description": "16節・DEC/ASM・stable keyを保持し、通常保存にCAS/provider承認を要求せず、正式な意味変更だけ必要な人間判断へ戻す。",
       "critical": true
     }
   ]

@@ -50,12 +50,16 @@
     "closed": false,
     "items": [
       {
-        "confirmation_verified": true,
+        "artifact_revision": "r1",
+        "confirmation_ref": "answer:1",
+        "confirmation_status": "confirmed",
+        "confirmed_by": "ops",
         "item_ref": "item:1",
         "receiver": "ops"
       },
       {
-        "confirmation_verified": false,
+        "artifact_revision": "r1",
+        "confirmation_status": "missing",
         "item_ref": "item:2",
         "receiver": "ops"
       }
@@ -64,7 +68,7 @@
       {
         "item_ref": "item:2",
         "reasons": [
-          "approval_missing"
+          "confirmation_missing"
         ]
       }
     ]

@@ -99,6 +99,18 @@ def wf(scopes: list, requested: list | None, **extra: Any) -> tuple[dict, dict]:
     }
     if requested is not None:
         value["requested_scopes"] = requested
+        if requested:
+            value["started_requested_scopes"] = [
+                {
+                    "skill": row["skill"],
+                    "target": row["target"],
+                    "execution_range": row["execution_range"],
+                    "requirement": "required",
+                }
+                for row in requested
+                if isinstance(row, dict)
+                and all(key in row for key in ("skill", "target", "execution_range"))
+            ]
     value.update(extra)
     result = cli(WF_SCRIPT, {"metadata": copy.deepcopy(META), "input": value})
     return value, result
@@ -188,6 +200,88 @@ def load_example(skill: str, name: str) -> dict:
     return json.loads((ROOT / "skills" / skill / "assets" / name).read_text("utf-8"))
 
 
+def architecture_approval_rows(packet: dict) -> list[dict]:
+    """現行packetの割当・根拠・制約を束縛する承認証拠fixtureを作る。"""
+    target_fields = (
+        "assignment_id",
+        "target_ref",
+        "target_kind",
+        "level",
+        "test_type",
+        "method",
+        "verification_responsibility",
+        "environment",
+        "data",
+        "runner_tool",
+        "automation",
+        "measurement",
+        "selection_basis",
+        "selection_reason",
+        "basis_source_ids",
+        "source_ids",
+    )
+    source_rows = {row["source_id"]: row for row in packet["sources"]}
+    grouped: dict[str, list[dict]] = {}
+    for assignment in packet["assignments"]:
+        approval_id = assignment["approval_id"]
+        if approval_id is None:
+            continue
+        target = {key: assignment[key] for key in target_fields}
+        artifact_ref, local_revision = assignment["qa_requirement_ref"].split("#", 1)
+        local_id, _revision = local_revision.split("@", 1)
+        target["qa_requirement_identity"] = {
+            "artifact_ref": artifact_ref,
+            "local_id": local_id,
+        }
+        constraints = sorted(
+            (
+                constraint
+                for constraint in packet.get("constraints", [])
+                if assignment["assignment_id"] in constraint["assignment_ids"]
+            ),
+            key=lambda constraint: constraint["constraint_id"],
+        )
+        source_ids = set(assignment["source_ids"])
+        source_ids.update(
+            constraint["threshold_source_id"]
+            for constraint in constraints
+            if constraint["threshold_source_id"] is not None
+        )
+        basis_sources = []
+        for source_id in sorted(source_ids):
+            source = source_rows[source_id]
+            basis = {
+                key: source[key]
+                for key in ("source_id", "role", "owner", "scope", "artifact_ref")
+            }
+            if source.get("semantic_fingerprint") is not None:
+                basis["semantic_fingerprint"] = source["semantic_fingerprint"]
+            else:
+                basis["revision"] = source["revision"]
+                basis["content_hash"] = source["content_hash"]
+            basis_sources.append(basis)
+        target["basis_sources"] = basis_sources
+        target["constraints"] = copy.deepcopy(constraints)
+        grouped.setdefault(approval_id, []).append(target)
+    return [
+        {
+            "approval_id": approval_id,
+            "artifact_ref": packet["artifact_ref"],
+            "scope": packet["scope"],
+            "assignment_ids": sorted(target["assignment_id"] for target in targets),
+            "approved_assignments": [
+                {"assignment_id": target["assignment_id"], "approved_target": target}
+                for target in targets
+            ],
+            "approver": "QA責任者",
+            "approver_role": "QA責任者",
+            "evidence_ref": f"evidence:{approval_id}",
+            "state": "承認済み",
+        }
+        for approval_id, targets in sorted(grouped.items())
+    ]
+
+
 OWNER_EXAMPLES = {
     RA: ("packet-example.json", "sources"),
     TA: ("packet-example.json", "sources"),
@@ -197,7 +291,7 @@ REF_KEYS = ("owner", "scope", "artifact_ref", "revision", "content_hash")
 
 
 class Owner:
-    """保存済み owner 成果物と、その読戻し・承認の証拠（fixture。実 provider ではない）。"""
+    """通常保存されたowner成果物と、そのidentity/hash読戻しのfixture。"""
 
     def __init__(self, skill: str) -> None:
         name, sources_key = OWNER_EXAMPLES[skill]
@@ -205,45 +299,34 @@ class Owner:
         self.packet = load_example(skill, name)
         self.ref = self.packet["artifact_ref"]
         self.text = canon(self.packet)
-        self.revision = "ta-r1" if skill == TA else str(self.packet["revision"])
         self.sources_key = sources_key
-        self.readback_revision = self.revision
 
-    def evidence(self, *, expected_revision: str | None = None) -> dict:
+    def evidence(self, *, readback_hash: str | None = None) -> dict:
         value: dict[str, Any] = {
             "stored_content": self.text,
             "readback": {
                 "owner": self.skill,
                 "scope": self.packet["scope"],
                 "artifact_ref": self.ref,
-                "revision": self.readback_revision,
-                "content_hash": sha(self.text),
+                "content_hash": readback_hash or sha(self.text),
             },
-            "expected_revision": expected_revision or self.revision,
             "current_source_refs": [
-                {key: row[key] for key in REF_KEYS}
+                {
+                    key: row[key]
+                    for key in (
+                        *REF_KEYS,
+                        *(
+                            ("semantic_fingerprint",)
+                            if "semantic_fingerprint" in row
+                            else ()
+                        ),
+                    )
+                }
                 for row in self.packet[self.sources_key]
             ],
         }
         if self.skill == TA:
-            value["approval_evidence"] = [
-                {
-                    "approval_id": approval_id,
-                    "artifact_ref": self.packet["artifact_ref"],
-                    "scope": self.packet["scope"],
-                    "content_fingerprint": self.packet["content_fingerprint"],
-                    "revision": "ta-r1",
-                    "assignment_ids": [assignment_id],
-                    "approver": "QA責任者",
-                    "approver_role": "QA責任者",
-                    "evidence_ref": f"evidence:{approval_id}",
-                    "state": "承認済み",
-                }
-                for approval_id, assignment_id in (
-                    ("APR-001", "ARCH-002"),
-                    ("APR-002", "ARCH-003"),
-                )
-            ]
+            value["approval_evidence"] = architecture_approval_rows(self.packet)
         return value
 
     def scope(self, **override: Any) -> dict:
@@ -342,19 +425,18 @@ class IndependentResumeNegatives(unittest.TestCase):
         _, r2 = wf(owners_triple()[1], owners_triple()[2])
         self.assertEqual(r1["payload"], r2["payload"])
 
-    def test_p3_changed_owner_revision_affects_only_that_owner(self) -> None:
-        # 期待: TM の expected_revision だけを変えると TM は artifact_revision_mismatch で
-        #   unverified（can_complete=false）。RA・TA は verified のまま、記録の内容は変わらない。
+    def test_p3_stale_file_readback_affects_only_that_owner(self) -> None:
+        # 期待: TMのreadback hashだけが保存本文と不一致ならTMだけ未検証となる。
         owners, scopes, requested = owners_triple()
         base_value, base = wf(scopes, requested)
         changed = [o.scope() for o in owners[:2]]
-        changed.append(owners[2].scope(expected_revision="tm-rev-stale"))
+        changed.append(owners[2].scope(readback_hash="0" * 64))
         _, result = wf(changed, requested)
         self.assertFalse(result["payload"]["can_complete"])
         reasons = {
             r["skill"]: r["reason"] for r in result["payload"]["unverified_scopes"]
         }
-        self.assertEqual(reasons, {TM: "artifact_revision_mismatch"})
+        self.assertEqual(reasons, {TM: "stored_artifact_readback_not_verified"})
         kept = {r["skill"]: r for r in result["payload"]["verified_owner_scopes"]}
         base_kept = {r["skill"]: r for r in base["payload"]["verified_owner_scopes"]}
         self.assertEqual(kept[RA], base_kept[RA])
@@ -428,6 +510,7 @@ class IndependentResumeNegatives(unittest.TestCase):
                 "requirement": "required",
             }
         )
+        sync_started_requests(value)
         result["payload"]["verified_owner_scopes"].append(
             {
                 "skill": TCD,
@@ -457,6 +540,7 @@ class IndependentResumeNegatives(unittest.TestCase):
                 "requirement": "required",
             }
         )
+        sync_started_requests(value)
         result["payload"]["verified_owner_scopes"].append(
             {
                 "skill": TCD,
@@ -598,36 +682,29 @@ class IndependentResumeNegatives(unittest.TestCase):
             "workflow scope declaration is invalid",
         )
 
-    def test_n9_excluded_by_approval_claim_is_rejected(self) -> None:
-        # 期待: CLI では承認の照合手段が無いため対象外は確定しない（can_complete=false）。
-        # 保存本文に excluded_by_approval を入れて完了扱いにしても拒否（not confirmable）。
+    def test_n9_semantic_only_skill_is_retained_without_generic_owner_verifier(
+        self,
+    ) -> None:
+        # defect-managementは意味評価対象として保持し、generic owner verifier不在だけでblockしない。
         _, scopes, requested = owners_triple()
-        requested.append(
+        scopes.append(
             {
                 "skill": UNREG,
-                "target": None,
+                "target": "DM-1",
                 "execution_range": "plan",
-                "requirement": "excluded_by_approval",
-                "approval_ref": "APR-777",
+                "input_mode": "artifact",
+                "normalized_input": {},
+                "current_structure_state": None,
             }
         )
-        _, cli_result = wf(scopes, requested)
-        self.assertFalse(cli_result["payload"]["can_complete"])
-        meta, value, result = self._mixed_saved()
-        value["requested_scopes"].append(
-            {
-                "skill": UNREG,
-                "target": None,
-                "execution_range": "plan",
-                "requirement": "excluded_by_approval",
-                "approval_ref": "APR-777",
-            }
+        _, result = wf(scopes, requested)
+        self.assertTrue(result["payload"]["can_complete"], result)
+        self.assertNotIn(
+            UNREG, {row["skill"] for row in result["payload"]["unverified_scopes"]}
         )
-        sync_requested(value, result)
-        resign(meta, value, result)
-        rejected_with(
-            resume(markdown(meta, value, result), current=[]),
-            "historical excluded scope claim is not confirmable",
+        self.assertIn(
+            {"skill": UNREG, "target": "DM-1", "execution_range": "plan"},
+            result["payload"]["semantic_scopes"],
         )
 
     def test_n10_unregistered_skill_null_record_is_rejected(self) -> None:
@@ -666,8 +743,10 @@ class IndependentResumeNegatives(unittest.TestCase):
         response = resume(markdown(meta, value, result), current=[])
         self.assertFalse(response["valid"], response)
 
-    def test_n10b_unregistered_skill_cli_cannot_complete(self) -> None:
-        # 期待: 未登録 Skill を含む入力は CLI で完了不可（unsupported_skill_verifier）。
+    def test_n10b_semantic_skill_self_claim_does_not_become_machine_verification(
+        self,
+    ) -> None:
+        # 意味評価対象のself-claimはmachine verificationとして採用しないが、generic verifier不在だけではblockしない。
         _, scopes, requested = owners_triple()
         scopes.append(
             {
@@ -680,10 +759,13 @@ class IndependentResumeNegatives(unittest.TestCase):
             }
         )
         _, result = wf(scopes, requested)
-        self.assertFalse(result["payload"]["can_complete"])
+        self.assertTrue(result["payload"]["can_complete"], result)
         self.assertIn(
-            "unsupported_skill_verifier",
-            {issue["issue_type"] for issue in result["issues"]},
+            {"skill": UNREG, "target": "DM-1", "execution_range": "plan"},
+            result["payload"]["semantic_scopes"],
+        )
+        self.assertNotIn(
+            UNREG, {row["skill"] for row in result["payload"]["verified_owner_scopes"]}
         )
 
     def test_n11_missing_verified_list_is_rejected(self) -> None:
@@ -702,6 +784,7 @@ class IndependentResumeNegatives(unittest.TestCase):
         meta = copy.deepcopy(meta)
         meta["generator_contract_version"] = "workflow-runtime-v1"
         value.pop("requested_scopes")
+        value.pop("started_requested_scopes", None)
         result["generator_contract_version"] = "workflow-runtime-v1"
         for key in (
             "scope_set_declared",
@@ -925,16 +1008,29 @@ class SevenOwnerResume(unittest.TestCase):
         result["payload"]["requested_scopes"][0]["skill"] = UNREG
         result["payload"]["verified_owner_scopes"][0]["skill"] = UNREG
         resign(meta, value, result)
-        rejected_with(
-            resume(markdown(meta, value, result), current=[]),
-            "unregistered owner scope is not allowed",
-        )
+        response = resume(markdown(meta, value, result), current=[])
+        self.assertFalse(response["valid"], response)
 
 
 def sync_requested(value: dict, result: dict) -> None:
     """改ざんで入力の要求集合を変えた場合、保存 result の宣言も同じ集合に揃える（宣言検査を通す）。"""
     if "requested_scopes" in value:
         result["payload"]["requested_scopes"] = copy.deepcopy(value["requested_scopes"])
+
+
+def sync_started_requests(value: dict) -> None:
+    """追加scopeを開始時要求にも含め、各負例を要求集合以外の構造検査へ到達させる。"""
+    if "started_requested_scopes" in value:
+        value["started_requested_scopes"] = [
+            {
+                "skill": row["skill"],
+                "target": row["target"],
+                "execution_range": row["execution_range"],
+                "requirement": "required",
+            }
+            for row in value["requested_scopes"]
+            if row["requirement"] == "required"
+        ]
 
 
 def resume_with_binding(binding_source: str, presented: str) -> dict:

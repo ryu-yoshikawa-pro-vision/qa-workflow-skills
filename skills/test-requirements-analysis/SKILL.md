@@ -1,6 +1,6 @@
 ---
 name: test-requirements-analysis
-description: QA活動の目的・品質目標・要求元・対象範囲・制約・合意状態を定義し、テストアーキテクチャや計画の根拠を整える。「QA活動の目的・品質目標・QA要求・対象外範囲の整理や改版」を求められたら、自分で整理する前に必ずこのSkillを読み込む。製品の個別テスト要求（TR）設計には使用しない。
+description: QA活動の目的・品質目標・要求元・対象scopeと対象外理由・制約・承認revision・合意状態を定義・改版するときに使用する。QA目標sourceが取得不能な場合の影響scope、未確定要求、停止・resume条件も整理する。製品の個別Test Requirement（TR）設計には使用しない。
 ---
 
 # QA要求分析
@@ -13,7 +13,7 @@ description: QA活動の目的・品質目標・要求元・対象範囲・制�
 4. 明示された要求、提案、未回答、対象外、承認済みを区別します。LLMの記述やPR／Issue本文だけを認証済み承認として扱いません。
 5. 仕様の不明・競合は`question-analysis`または`spec-analysis`へ、Product Riskの新規評価は`test-analysis`へ返します。読み取り可能な範囲の作業は継続し、影響範囲だけをblockedにします。
 6. 既存のcurrent QA要求からarchitecture・計画を直接開始できます。不要な再分析、Product requirementやTRの複製、workflow stateの管理を行いません。
-7. QA要求の変更では、source revisionと旧版との差を確認し、影響する要求だけを要再確認にします。無関係なcurrent成果物を一括stale化しません。
+7. QA要求の変更では、source revisionと旧正本との差を確認し、影響する要求だけを要再確認にします。無関係なcurrent成果物を一括stale化しません。
 8. 最終出力前に入力・状態・成果物を`references/guidance.md`の品質ゲートで確認します。領域判断を要する不足は補わず、未解決の制約と担当・再開条件を明示します。
 
 ## 入出力
@@ -24,14 +24,14 @@ description: QA活動の目的・品質目標・要求元・対象範囲・制�
 
 ## 正規出力
 
-`assets/output-template.md`の形式を使います。安定IDは当該artifactとscope内だけで一意とし、保存先から発行されたartifact ref・revisionと合わせて追跡します。保存・承認providerが未接続なら提案／草案のまま扱い、正式保存・認証済み承認を宣言しません。
+`assets/output-template.md`の形式を使います。安定IDは当該artifactとscope内だけで一意とし、正本ref・意味上のrevisionと合わせて追跡します。人間向け要求整理だけなら通常Markdownを正本にし、機械検証・下流集計が必要な場合は既存JSON schemaを使います。通常保存は指定rootへのfilesystem操作です。内容承認は実際の利用者判断を正本へ結び付け、組織決裁や認証済み操作権限が必要な場合は別に確認します。
 
 ### 保存済み成果物の検証入口
 
-- 保存する正本は`references/data-contract.md`のJSON packet（`schema: test-requirements-analysis-v1`）で、Markdownは表示用に描画します。
-- `scripts/qa_requirement_runtime.py`は保存後の検証入口です。登録済みのowner verifierは、保存文字列のhash照合の後に`validate_readback`、`impact`（現在のsource refs）、`completion_check`の順で呼ぶ想定です。
-- validatorは記録の束縛と整合だけを確認します。承認主体・承認証拠・source取得の真正性は確認せず、結果の`not_established_by_this_validator`をそのまま扱います。
-- owner verifierとして`scripts/owner_verifiers.py`に登録済みです（fixture検証のみ）。完了判定に使うのは、登録済みownerの本番CLIが保存済み成果物を検証した場合だけです。実providerのreadbackと承認の真正性は未確立で、このscriptの成功を承認済みや認証済みの証拠として扱いません。
+- `test-requirements-analysis-v1` JSONは機械処理を必要とする場合の既存schemaです。人間向け要求整理はMarkdownを正本にできます。旧JSONを読み、意味上のrevisionと必要な正式決裁証拠を維持します。Markdown正本から機械処理用JSONを作る場合は、実際に利用する下流処理のsnapshotとして別途参照します。
+- `scripts/qa_requirement_runtime.py`は構造、readback identity・本文hash、source impact、completionを検証します。readbackにprovider revisionや`expected_revision`は要求しません。
+- validatorは呼出し側が渡した承認record・readback・current source refsの束縛と整合を確認します。承認主体やsource owner取得の真正性は確立しません。
+- owner verifierは保存済みcanonical JSONを読み、owner validatorとcurrent source checkを実行します。通常Markdownの編集や保存だけにowner verifierを要求しません。
 
 ## 次の担当
 
