@@ -18,7 +18,7 @@
 
 signalは`signal_identity`, `signal_content_hash`, `observation_locator`, `evidence_type`, `fact_summary`, `independence_group`, `cross_cutting_attributes`, `environment_and_versions`を持ちます。`evidence_type`は`spec|decision|approved_asm|unapproved_user_response|impl_observation|exploratory_finding`です。未承認回答では`unapproved_response_meta`（responder role、Q ref/revision、scope、`approval_status=unapproved`）を保持し、回答全文を含めません。
 
-訂正batchでは`correction`に`original_batch_identity`、`corrected_batch_targets[]`、`reason`、sort済みunique `source_evidence_refs[]`を記録します。各訂正対象は`batch_identity`, `artifact_ref`, 保存`revision`, `content_hash`, `source_artifact_ref`, `source_content_hash`, `actual_inspected_range`, `observation_condition`を持ちます。対象のrevision/hashは信頼済み保存境界が履歴から独立readbackします。対象間のsource/range/conditionが一つでも異なる、元通常batchが含まれない、親batchのreadbackが得られない、一次情報で誤りを確かめられない場合は訂正しません。
+訂正batchでは`correction`に`original_batch_identity`、`corrected_batch_targets[]`、`reason`、sort済みunique `source_evidence_refs[]`を記録します。各訂正対象は`batch_identity`, `artifact_ref`, 保存`revision`, `content_hash`, `source_artifact_ref`, `source_content_hash`, `actual_inspected_range`, `observation_condition`を持ちます。対象のrevision/hashは、指定rootに保存された各不変batchを独立readbackして照合します。対象間のsource/range/conditionが一つでも異なる、元通常batchが含まれない、親batchのreadbackが得られない、一次情報で誤りを確かめられない場合は訂正しません。
 
 `corrected_batch_identity = SHA256(canonical({original_batch_identity, corrected_batch_targets, corrected_signals_hash}))`です。`corrected_batch_targets`は`artifact_ref`順のunique集合、`corrected_signals_hash`は訂正版signals配列のcanonical hashです。旧batchはimmutableです。通常抽出batch identityは変更しません。
 
@@ -28,4 +28,4 @@ helperは`identity`, `validate`, `project`, `select_batch_signals`, `batch_cover
 
 初回保存本文の`scan_completeness`だけでは今回の要求完了を表しません。ownerは現在のsource ref/hash、今回requested range、観測条件、保存batchの実range、正常抽出、独立readbackを照合します。source revision番号が変化してもref/hash/Authorityが同一ならbatchを再利用できます。partial batchも今回の狭い要求を包含すれば再利用できます。複数batchの和集合はsource/hash/condition一致を確認したactive batchだけで照合します。root bindingとreadbackはcanonical batch本文の外で受け渡し、Skillやartifactに案件IDを記録しません。単体scopeの`execution_range`はそのbatchが今回要求のために担当する`assigned_range`のcanonical JSON文字列です。`normalized_input.context_request`はworkflow ref、current source ref/revision/hash、元のrequested range、assigned range、観測条件を保持します。ownerはselected batchがassigned rangeを満たし、証拠batch集合の和集合が元requested range全域を満たすことを独立readbackで確認します。
 
-指定rootの`write`は`context_artifact_store.py`でcreate-if-absentを行い、保存後の独立`read`で同じrevision/hash/contentを検証します。訂正対象は`history`とexact revision readbackで再取得します。許可済みroot内の通常保存に専用認証hostは必要ありません。
+指定rootの`write`は`context_artifact_store.py`でcreate-if-absentを行い、保存後の独立`read`で同じrevision/hash/contentを検証します。訂正対象は別refで保持された不変batchを`read`で再取得し、記録されたrevision/hashと照合します。取得できないrevisionを現在内容で代用しません。`history`操作や全revision履歴は要求しません。許可済みroot内の通常保存に専用認証hostは必要ありません。

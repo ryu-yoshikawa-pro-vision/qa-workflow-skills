@@ -1,149 +1,97 @@
-# QAテスト分析・設計・コンテキスト抽出・UI/UX評価・WCAG・Regression・Exploration・知識管理・E2Eワークフロー Agent Skills
+# QA Workflow Skills
 
-設計・開発の共通前提：[QA Skill設計・開発の共通原則](docs/reference/qa-skill-design-principles.md)。Skillは専門QAに集中し、不要な作り込み・過剰防衛・管理責務を削減します。コード・Skill・文書は有効な正本に同期し、不要な旧実装・旧記述を残しません。
+ソフトウェアQA活動を支援する39のAgent Skillsを収録したリポジトリです。QA要求の分析、テスト計画・設計・実行、結果分析、欠陥管理、品質評価、継続的改善まで、必要な工程を組み合わせて利用できます。
 
-新規・変更機能のQA成果物作成を中心に、workflowをまたぐ中立signalの蓄積と仮説候補の再利用、UI/UX評価、live usability inspection、WCAG-EM 2.0適合性評価、Regression baseline / Run履歴、Charterに沿った探索・Investigation、QA knowledge lifecycle、要求されたPlaywright E2E実装・実行・分析・報告を成果物ベースで扱うAgent Skills群です。
+各Skillは専門責務を持ち、担当範囲の依頼に直接利用できます。複数工程にまたがる依頼では`qa-workflow`が必要なSkillの選択、成果物の再利用、変更影響の確認、作業の再開・完了判定を担当します。
 
-## Formatter / lintとCodex開発ハーネス
+## 主な対応範囲
 
-Pythonのformatter/lint・決定論的評価ツールをローカルで使う場合は、次のコマンドで検証依存関係を導入します。
+- QA要求分析、テスト方式設計、テスト計画・管理
+- 機能・仕様・プロダクトリスク分析、テスト要求・条件・ケース設計
+- カバレッジ分析、独立レビュー、テスト実装・実行・結果分析・報告
+- Playwright E2E、リグレッションテスト、探索的テスト
+- UI/UX評価、実画面のユーザビリティ調査、WCAG適合性評価
+- 横断コンテキスト分析、QA知識管理、欠陥管理、QA活動の評価・改善
 
-```bash
-python -m pip install -r requirements-dev-lint.txt -r requirements-dev-evals.txt
-```
+## 特徴
 
-Ruffのversion pinは`requirements-dev-lint.txt`を唯一の正本とし、version表示を含む通常のlint / import整理 / formatは`scripts/format_tracked.py`から実行します。`ruff-version`はCLI versionを照合して表示します。各Ruff処理もtracked Python fileへ操作を行う直前に、requirements内の唯一の空でない`ruff==` pinとCLIの`ruff --version`出力全体を照合します。Ruff処理の対象となるtracked Python fileがない場合はCLI version照合を行いません。この保証は共通scriptが起動するRuffに対するもので、専用仮想環境の強制や、script外でのRuff直接実行を禁止・防止するものではありません。dprintは`0.55.2`を使用します。
+- 依頼内容と有効な既存成果物に応じて、必要な工程だけを実施します。
+- 成果物は用途に合った形式で保存し、更新・再利用・別セッションからの再開に活用します。
+- AIによる意味判断と、決定論的な生成・検証を分離し、仕様根拠、テスト成果物、実行結果の追跡性を維持します。
+- 上流の変更時は影響範囲を特定し、必要な分析・検証を行います。
+- 通常保存に不要な質問・承認・専用管理機構を要求せず、正式な判断・外部操作に必要な認可や安全条件は維持します。
 
-```bash
-dprint --version
-python scripts/format_tracked.py ruff-version
-python scripts/format_tracked.py ruff-check
-python scripts/format_tracked.py import-fix
-python scripts/format_tracked.py format
-python scripts/format_tracked.py check
-```
+## 利用方法
 
-Pythonの開発・CI依存関係は`requirements-dev-lint.txt`と`requirements-dev-evals.txt`で管理します。Dependabotの`weekly`は通常のversion updatesに対するチェックscheduleです。両ecosystemの`open-pull-requests-limit: 0`で通常のversion-update PRは作成しません。security updatesは脆弱性advisoryに起因するDependabot alertで起動し、このweekly scheduleでは周期を定めません。security update PRもreviewとCIを通してからmergeします。GitHub側でDependabot security updatesが有効であることを確認してください。presetの対象範囲は[CI依存関係の調査文書](docs/reference/ci-dependency-security-management.md)に記録しています。
+Agent Skillsに対応し、必要なSkillを読み込めるAgent環境を使用します。特定のAgentハーネスは必須ではありません。QAの対象、目的、情報源、成果物、保存先や実行権限など、依頼に必要な条件を自然言語で伝えます。
 
-Codex開発ハーネスとexecpolicyは特定のCodex CLI versionに固定していません。Codex Harness CIはnpmの`latest` stable tagからCLIを導入し、使用versionを記録したうえで実CLIの機能と安全contractを検証します。静的contractは次で確認できます。実runtime受入の条件と保証範囲は[`docs/reference/codex-safety-harness.md`](docs/reference/codex-safety-harness.md)を参照してください。
+リポジトリ全体を利用する場合は、`skills/`配下のSkill、共通スクリプト、参照文書を元の相対配置で参照できるようにします。Skillを個別に利用する場合は、対象の`SKILL.md`と同梱資産に加え、参照先や実行に必要な共通Helper・関連Skillを利用できるようにしてください。導入方法は使用するAgent環境のSkill登録手順に従います。
 
-```bash
-codex --version
-python -m unittest discover -s tests/codex -p 'test_*.py' -v
-node --check .codex/hooks/pre_tool_use_policy.mjs
-```
+依頼例（CLIコマンドではありません）：
+
+- 「機能Aの仕様を分析し、既存成果物を再利用して詳細テストケースまで作成して。」
+- 「PR #123の変更差分を仕様・既存テストと照合し、影響範囲だけ再分析して。」
+- 「既存のPlaywrightテストを許可された環境で実行し、結果とcleanupを報告して。」
+- 「前回の成果物を参照し、未解決事項から再開して。」
+
+対象と観測事実が確定している単一工程の依頼では、担当Skillを直接利用できます。複合依頼や開始工程の判断が必要な依頼では、`qa-workflow`を利用します。すべてのSkillを順番に実行する必要はありません。
+
+進行は原則`continuous`です。利用者が明示的に指定した場合、または有効な利用者承認済み規則がある場合は`gated`を適用します。利用者による判断・許可が必要な範囲のみ停止し、独立して進められる作業は継続します。
+
+詳細は[利用者マニュアル](docs/reference/qa-workflow-user-guide.md)を参照してください。PRやリリースの監視、定期起動には呼び出し側の仕組みが必要です。Skill自体は監視を開始しません。
 
 ## Skill構成
 
-```text
-skills/
-├── qa-workflow/
-├── project-context/
-├── context-signal-audit/
-├── context-rule-synthesis/
-├── feature-analysis/
-├── spec-analysis/
-├── ui-target-analysis/
-├── question-analysis/
-├── agent-answer-form/
-├── test-requirements-analysis/
-├── test-architecture-design/
-├── test-management/
-├── test-analysis/
-├── test-item-analysis/
-├── test-condition-analysis/
-├── test-requirement-design/
-├── test-condition-design/
-├── test-case-design/
-├── e2e-test-selection/
-├── coverage-analysis/
-├── adversarial-review/
-├── e2e-test-inspection/
-├── e2e-test-implementation/
-├── e2e-test-execution/
-├── e2e-test-result-analysis/
-├── e2e-test-reporting/
-├── test-target-inspection/
-├── test-execution/
-├── testware-implementation/
-├── testware-execution/
-├── regression-testing/
-├── exploratory-testing/
-├── qa-knowledge/
-├── defect-management/
-├── test-reporting/
-├── test-evaluation/
-├── usability-evaluation/
-├── usability-inspection/
-└── wcag-conformance-evaluation/
-```
-
-各Skillは`skills/<skill-name>/SKILL.md`を持つ独立Skillです。`qa-workflow`も1 Skillとして扱います。
-
-## 開発原則: 既存ツールと標準機能を優先
-
-変更前に、既存機能で解決できるか、リポジトリ内の処理を再利用できるか、言語標準、browser / platform / framework / SDK、導入済みライブラリ、信頼できる既存ライブラリの順で確認します。それでも現在の要件を満たせない場合だけ、満たせない具体的な契約を説明したうえで必要最小限の独自実装を追加します。同等以上の正確性、安全性、互換性、保守性、検証可能性を保ち、取得できない情報を推測値で埋めず、完了条件に必要な情報が不足するときは未確定・未完了として扱います。
-
-既存ライブラリの導入は自動的に選ばず、必要機能との適合、重複、ライセンス、保守状況、互換性、セキュリティ、CI / 実行環境への影響を確認します。独自実装を避けること自体は目的にしません。テスト技法、成果物ID / traceability、実際に必要な更新競合・副作用保護、state transition、schema validation、WCAG procedure / applicability、WCAG-EM sampling、EARL変換、security boundary、data protection、regression testなど、プロジェクト固有の決定論的契約は、代替ツールがあるだけでは削除しません。通常のMarkdown/JSON保存へ一律にprovider CAS・予約・認証処理を要求しません。
+各Skillの定義は`skills/<skill-name>/SKILL.md`にあります。工程固有の判断・成果物・検証方法は担当Skillを正本とし、`qa-workflow`やレビューSkillへ詳細アルゴリズムを複製しません。
 
 <!-- dprint-ignore -->
-| Skill                         | 責務                                                                                           |
-| ----------------------------- | ---------------------------------------------------------------------------------------------- |
-| `qa-workflow`                 | 開始点、再利用、ルーティング、ブロック中、再開、変更伝播、完了                                 |
-| `project-context`             | 案件Project Contextの既存正本の発見・差分更新候補、DEC/ASM ID・配置契約                    |
-| `context-signal-audit`        | 単一sourceから中立signalを抽出し、訂正可能な不変batchとして保存・再利用                   |
-| `context-rule-synthesis`      | 複数workflowのsignal・候補・Authorityを横断し、独立仮説・差異条件・再評価runを管理          |
-| `feature-analysis`            | 製品機能の安定IDと階層、情報源母集団・Git差分分類・履歴の正本                                   |
-| `spec-analysis`               | 期待仕様 / Authority / US / UC / Behavior / AC / UNKNOWN lifecycle                              |
-| `ui-target-analysis`          | UI構造・操作・状態・遷移、ui-target-v1 packageとhuman editing / history                         |
-| `question-analysis`           | 未解決事項分類 / 仮定 / 回答正規化                                                             |
-| `agent-answer-form`           | JSONからの回答用HTML生成・Markdown回答回収（分類・正規化はしない）                             |
-| `test-requirements-analysis`  | QA活動の目的・品質目標・要求元・対象 / 制約・合意状態（製品TRは扱わない）                      |
-| `test-architecture-design`    | テストレベル / タイプ・方式・環境・データの全体設計と検証分担                                  |
-| `test-management`             | QA計画、開始 / 終了基準、予定source・実行母集団、進捗・差異、プロジェクトリスク、是正処置      |
-| `test-analysis`               | プロダクトリスク / 重点 / 深度                                                                 |
-| `test-item-analysis`          | テストアイテム候補の分析                                                                       |
-| `test-condition-analysis`     | テスト条件候補の分析                                                                           |
-| `test-requirement-design`     | テスト要求としての検証責務                                                                     |
-| `test-condition-design`       | テスト条件 / カバレッジ基準 / カバレッジ項目                                                   |
-| `test-case-design`            | 詳細テストケース / 期待結果の根拠の具体化                                                      |
-| `e2e-test-selection`          | 技術非依存のE2E自動化対象の選定・理由・履歴                                                    |
-| `coverage-analysis`           | カバレッジ / 閉鎖性 / ギャップ                                                                 |
-| `adversarial-review`          | 独立レビュー / 重大度                                                                          |
-| `e2e-test-inspection`         | E2E対象、repo / 実対象の事実、実装可能性、安全条件                                             |
-| `e2e-test-implementation`     | 確認済み対象のPlaywright E2E実装と静的 / 軽量検証                                              |
-| `e2e-test-execution`          | 実行安全確認、準備、Playwright実行、構造化結果、cleanup                                        |
-| `e2e-test-result-analysis`    | 実行事実の原因分析、追加証拠、修正routing                                                      |
-| `e2e-test-reporting`          | 検証済み実行・分析結果の人間向け報告                                                           |
-| `test-target-inspection`      | 生きた実対象のUI情報・ふるまい確認とテスト対象資料管理                                         |
-| `test-execution`              | 詳細TCの今回run、観測・比較、構造化結果とcleanup                                               |
-| `testware-implementation`     | 非E2E testwareの実装と静的 / 軽量検証                                                         |
-| `testware-execution`          | 非E2E testwareの安全確認、runner実行、構造化結果とcleanup                                      |
-| `regression-testing`          | Regression baseline / membership / Run selection / Activity / history                          |
-| `exploratory-testing`         | Charterベースのexplorationとowner不明hypothesisのinvestigation                                 |
-| `qa-knowledge`                | QA knowledge candidate triage / entry lifecycle / lookup                                       |
-| `defect-management`           | 欠陥候補、外部Issueの参照・重複照合・認可済み更新、修正確認の再実行依頼                        |
-| `test-reporting`              | 計画母集団と取得完全性に基づく複数方式の読取専用統合報告snapshot                              |
-| `test-evaluation`             | QA活動の5軸評価、改善の採用・正本改版・効果測定・引継ぎの追跡                                  |
-| `usability-evaluation`        | 保存済みevidence・画面資料をreferenceと照合する意味上のUI/UX評価。browserを操作しない          |
-| `usability-inspection`        | 既存Playwright経路でlive Web UIを観測し、fixed probe・measurement・general accessibilityを扱う |
-| `wcag-conformance-evaluation` | WCAG-EM 2.0に沿ったWCAG 2.0 / 2.1 / 2.2のformal evaluation、sampling、report、claim、EARL      |
+| Skill | 責務 |
+| --- | --- |
+| `qa-workflow` | 必要なSkillの選択・順序、成果物の再利用、変更影響、局所停止・再開・完了判定 |
+| `project-context` | 案件のQA目的・用語・決定・仮定と既存正本の発見・更新候補、DEC/ASM ID・配置契約 |
+| `context-signal-audit` | 単一の情報源から中立的な観察情報（signal）を抽出し、訂正可能な不変batchとして保存・再利用 |
+| `context-rule-synthesis` | 複数workflowのsignal・候補・Authorityを横断し、仮説候補、適用条件・差異・反例を分析・再評価 |
+| `feature-analysis` | 製品機能の安定ID・階層、情報源の母集団、Git差分分類・履歴 |
+| `spec-analysis` | 期待仕様、Authority、US / UC / Behavior / AC、UNKNOWNの管理 |
+| `ui-target-analysis` | UI構造・操作・状態・遷移、`ui-target-v1` packageの人間編集・履歴 |
+| `question-analysis` | 不明点・矛盾・仮定の整理、質問と回答の正規化 |
+| `agent-answer-form` | JSONから回答用HTMLを生成し、回答Markdownを回収（分類・正規化は行わない） |
+| `test-requirements-analysis` | QA活動の目的・品質目標・要求元・対象範囲・制約・合意状態（製品のテスト要求とは別） |
+| `test-architecture-design` | テストレベル・タイプ・方式・環境・データの全体設計、検証分担 |
+| `test-management` | QA計画、開始・終了基準、予定・実行母集団、進捗・差異、プロジェクトリスク、是正処置 |
+| `test-analysis` | プロダクトリスク、テストの重点・深度の分析 |
+| `test-item-analysis` | テストアイテム候補の分析 |
+| `test-condition-analysis` | テスト条件候補の分析 |
+| `test-requirement-design` | テスト要求としての検証責務の定義 |
+| `test-condition-design` | テスト条件、カバレッジ基準・項目、テスト技法 |
+| `test-case-design` | 詳細テストケース、前提条件・手順・期待結果の根拠 |
+| `e2e-test-selection` | 技術に依存しないE2E自動化対象の選定・理由・履歴 |
+| `coverage-analysis` | カバレッジ、追跡性、閉鎖性、ギャップの確認 |
+| `adversarial-review` | 独立した反証レビュー、指摘と重大度の判定 |
+| `e2e-test-inspection` | E2E対象、リポジトリ・実対象の事実、実装可能性・安全条件の確認 |
+| `e2e-test-implementation` | 確認済み対象のPlaywright E2E実装・静的検証・軽量検証 |
+| `e2e-test-execution` | 安全確認、準備、Playwright実行、構造化結果の記録、cleanup |
+| `e2e-test-result-analysis` | 実行事実の原因分析、追加証拠、修正・再実行先の判断 |
+| `e2e-test-reporting` | 検証済み実行結果・分析結果の人間向け報告 |
+| `test-target-inspection` | 実際のテスト対象のUI情報・ふるまいの確認、テスト対象資料の管理 |
+| `test-execution` | 詳細テストケースの今回の実行、観測・期待結果比較、構造化結果、cleanup |
+| `testware-implementation` | 非E2Eのtestware実装・静的検証・軽量検証 |
+| `testware-execution` | 非E2Eのtestware実行、安全確認、構造化結果、cleanup |
+| `regression-testing` | リグレッションの基準・構成、実行対象の選択、活動・実行履歴 |
+| `exploratory-testing` | Charterに沿った探索、担当が未確定の仮説についての実対象調査 |
+| `qa-knowledge` | QA知識候補の分類・評価、知識の登録・更新・検索・再利用 |
+| `defect-management` | 欠陥候補、外部Issueの参照・重複照合・認可済み更新、修正確認の再実行依頼 |
+| `test-reporting` | 計画母集団・取得の完全性に基づく複数方式の読取専用統合報告 |
+| `test-evaluation` | QA活動の5軸評価、改善の採用・正本改版・効果測定・引継ぎ |
+| `usability-evaluation` | 保存済み証拠・画面資料に基づくUI/UXの意味評価（ブラウザ操作は行わない） |
+| `usability-inspection` | 既存Playwright経路での実Web UI観測、固定probe・測定・一般的なアクセシビリティ確認 |
+| `wcag-conformance-evaluation` | WCAG-EM 2.0に沿ったWCAG 2.0 / 2.1 / 2.2の正式評価、サンプリング、報告、適合主張、EARL |
 
-PR #40ではこの2 Skill構成を維持します。導入前・1 Skill・2 Skillの正式比較による最終構成選定は、本格利用後に実測して行うため、現在の登録を最適構成の選定結果とはみなしません。
-
-## QA運用・利用者向けガイド
-
-通常のQA成果物は、指定がなければ許可済み作業先へMarkdown/JSONとして保存します。workflow stateは必要な継続・再開に限り、実際の共有副作用には担当ownerの排他・権限条件を適用します。[実装Plan](docs/plans/2026-11-27_111830_qa-operating-improvements_00_index.md)と[利用者向けガイド](docs/reference/qa-workflow-user-guide.md)に現行の範囲と契約を記載しています。
-
-- [共通運用契約](docs/reference/qa-workflow-operating-contract.md): 質問・承認・保存・再開・完了の責務とタイミング。
-- [Skill別成果物マトリクス](docs/reference/qa-workflow-artifact-matrix.md): QA Skillの開始条件、成果物、保存・引継ぎ、利用者対応。
-- [利用者マニュアル](docs/reference/qa-workflow-user-guide.md): 依頼、回答、承認、編集、再開と結果確認。
+`usability-evaluation`と`usability-inspection`は、保存済み資料の意味評価と実画面の観測を分担する現行の2 Skill構成です。構成の優劣は正式な比較評価で実証していません。
 
 ## テスト分析・設計フロー
 
-以下は、このSkill群が扱う全体ワークフローの代表経路です。実際には要求成果物と有効な既存成果物に応じて開始工程を決め、途中工程からの開始、既存成果物の再利用、不要工程の省略を行います。
-
-基本フローを主経路とし、ブロック中、修正ルーティング、上流変更による`要再検証`は下段の制御フローへ分離しています。不明点・矛盾はどの工程からでも`question-analysis`へルーティングでき、解消後は影響する再開先工程へ戻ります。
+以下は代表的なテスト分析・設計の経路です。実際の開始工程・終了工程は、依頼された成果物と有効な既存成果物に応じて決めます。不明点や矛盾は各工程から`question-analysis`へ渡し、回答後は影響する工程へ戻ります。
 
 ```mermaid
 flowchart TB
@@ -193,17 +141,17 @@ flowchart TB
     CONTROL -->|必要範囲の対応後| MAIN
 ```
 
-修正が必要な場合は最も早い責任工程へ、ブロック解除後は回答に応じた再開先工程へルーティングします。上流変更時は影響する範囲だけを担当工程へ戻します。
+修正は原因を担当する最も早い工程へ戻し、上流変更時は影響する範囲だけを再分析・再検証します。
 
-UI構造、画面・操作・状態・遷移を分析して継続利用する`ui-target-v1` packageを作成・更新する場合は、`ui-target-analysis`を使います。既存writer、validator、runtime、共通helperを再利用し、単一writer、履歴、migration、既存`ui-target-v1`互換性を維持します。期待仕様、Authority、US / UC / Behavior / AC、UNKNOWNは引き続き`spec-analysis`の責務です。実装や観測で得たUI構造を期待仕様のAuthorityへ昇格しません。不明点への回答は`question-analysis`を経て`spec-analysis`へ戻します。current live UIの観測、保存済み画面資料のUI/UX評価、live usability inspection、formal WCAG評価は、それぞれ既存の`test-target-inspection`、`usability-evaluation`、`usability-inspection`、`wcag-conformance-evaluation`が担当します。
+案件の文脈・機能IDは`project-context`と`feature-analysis`、QA活動の目的・方式・計画は`test-requirements-analysis`、`test-architecture-design`、`test-management`が担当します。製品の期待仕様、プロダクトリスク、正式なテスト設計の代わりにはなりません。
+
+UI構造や操作対象の継続管理は`ui-target-analysis`が担当します。`ui-target-v1` packageの編集・履歴・既存の移行契約は担当Skillに従います。実装や観測から得たUI情報を期待仕様のAuthorityへ自動昇格せず、期待仕様やUNKNOWNの判断は`spec-analysis`へ戻します。実対象の観測、保存済み資料のUI/UX評価、実画面のユーザビリティ調査、正式WCAG評価は、それぞれの担当Skillを利用します。
 
 ### testware / E2E要求時の条件分岐
 
-すべてのSkillを常に通すわけではありません。要求成果物と有効な既存成果物に応じ、必要な依存だけを実行します。
+`test-item-analysis`と`test-condition-analysis`は候補分析を担当します。正式なテスト要求・条件の設計には`test-requirement-design`と`test-condition-design`を利用します。非E2Eのtestware実装・runner実行は`testware-implementation`と`testware-execution`、詳細テストケースをAgentが今回実行する依頼は`test-execution`が担当します。
 
-`test-item-analysis`と`test-condition-analysis`は候補分析を担当し、正式なテスト要求・テスト条件の設計を置き換えません。正式設計は`test-requirement-design`と`test-condition-design`へ進みます。非E2Eのtestware実装・runner実行は`testware-implementation`と`testware-execution`が担当し、詳細TCをAIが今回runとして実行する要求は`test-execution`へ進めます。repoへ残すPlaywright E2Eのinspection・実装・既存runner実行は既存の`e2e-test-inspection`、`e2e-test-implementation`、`e2e-test-execution`が担当します。
-
-案件の配置・編集方針と製品機能IDは`project-context`と`feature-analysis`、QA活動の目的・全体方式・計画は`test-requirements-analysis`→`test-architecture-design`→`test-management`が担当します。これらは製品の期待仕様（`spec-analysis`）、Product Risk（`test-analysis`）、正式TR / TCN / CI / TC（既存設計Skill）を置き換えません。E2E自動化の価値で対象を選ぶ要求は`e2e-test-selection`から開始し、選定結果を`e2e-test-inspection`以降へ渡します。既存E2Eの実行やTC直接指定のE2E実装は選定を経由しません。実行・探索・静的レビューで得たFAIL / Finding / Observationの欠陥候補化と外部Issue引継ぎは`defect-management`、計画母集団に照らした横断集計は`test-reporting`、QA活動の評価と改善の効果測定は`test-evaluation`が担当します。いずれも元の実行結果・PASS / FAIL・計画を書き換えず、再実行は元の実行Skillへ戻します。`qa-workflow`はこれらをrouting・停止・再開の対象にしますが、owner verifierを登録していないscopeは`unverified_scopes`に残し、完了とは判定しません。
+E2E自動化対象の選定が必要な場合は`e2e-test-selection`から開始します。選定済みの対象や既存E2Eを指定した依頼では、必要のない選定やテストケース設計を繰り返しません。
 
 ```text
 詳細TC / 明示E2E対象 / 既存E2E参照
@@ -223,30 +171,9 @@ e2e-test-execution
                                       ↓ 必要ならe2e-test-reporting
 ```
 
-既存E2Eの実行だけなら`e2e-test-execution`から開始できます。TCなしの明示E2E対象・既存E2E更新では、対象選定自体が要求されない限り`test-analysis`を必須にせず、TC作成のためだけに`test-case-design`へ戻しません。`qa-workflow`はオーケストレーションだけを担当し、Playwright固有の実装・実行・原因分析・報告再解釈は各E2E Skillへ閉じます。
+既存E2Eの実行だけなら`e2e-test-execution`から開始できます。対象リポジトリの既存の実行入口、環境、安全条件を確認し、Playwrightの実行方式やブラウザ操作方式を共通契約として固定しません。本リポジトリは対象製品のCIにE2E実行基盤を新設するものではありません。
 
-この拡張はSkillの責務・成果物・評価契約を対象とし、対象プロダクトのCIへE2E実行基盤を新設するものではありません。browser projectや実行方式は対象repoの既存入口を確認して扱い、特定のブラウザ操作方式を共通契約として固定しません。
-
-ワークフロー完了と全E2EテストPASSは別です。FAILでも、要求された実行・分析・報告、cleanup確認、必要な再検証が完了し、未処理のブロッカーがなければワークフローは完了できます。
-
-全体ワークフローは、要求成果物が必要な品質条件を満たし、必要なカバレッジ分析 / 反証レビューが完了し、対象スコープ内にブロック中・`要再検証`・利用停止が必要な未処置指摘が残っていないときに完了します。詳細な完了条件、修正ルーティング、再開先の判断は`qa-workflow`を正本とします。
-
-### 各工程の役割
-
-`qa-workflow`は独立した前後工程ではなく、開始工程の決定から既存成果物の再利用、ブロック中・再開・ルーティング・変更伝播・`要再検証`・修正ルーティング・完了判定までワークフロー全体を横断して管理します。
-
-| #  | 工程                       | 実際にやること                                                                                                                                           | 主な成果物                                           | 対応Skill                 |
-| -- | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- | ------------------------- |
-| 1  | 対象・スコープ確認         | 対象とする機能・挙動・範囲を確認し、要求成果物と利用可能な既存成果物から必要な開始工程を決める                                                           | 対象範囲の確認結果、開始 / 再開先、ワークフロー状態  | `qa-workflow`             |
-| 2  | 仕様整理・仕様分析         | Figma、要件書、Q&A、リポジトリ、リリース資料などを確認し、現在有効な仕様と根拠を整理する                                                                 | 現在有効な仕様根拠、仕様分析                         | `spec-analysis`           |
-| 3  | 不明点・矛盾整理           | 仕様やQA成果物の不足・矛盾・曖昧さを整理し、ブロック中範囲、継続可否、回答後の再開先を決める                                                             | ブロッカー、要確認、仮定可能事項、再開先             | `question-analysis`       |
-| 4  | テスト分析                 | 変更影響とプロダクトリスクを分析し、何をなぜどの深さでテストするかを決める                                                                               | プロダクトリスク、テスト重点、テストレベル、観測方法 | `test-analysis`           |
-| 5  | テスト要求設計             | 現在有効な仕様根拠とプロダクトリスクから、何を検証・保証すべきかを定義する                                                                               | テスト要求                                           | `test-requirement-design` |
-| 6  | テスト観点・条件設計       | テスト要求を、どの条件・観点・組合せで検証するかへ展開する                                                                                               | テスト条件、カバレッジ基準、カバレッジ項目           | `test-condition-design`   |
-| 7  | テストケース設計           | 第三者が単独で実施し、PASS / FAILを判断できる具体的な前提条件・手順・期待結果へ落とし込む                                                                | 詳細テストケース                                     | `test-case-design`        |
-| 8  | 網羅性・追跡性確認         | 仕様根拠からテストケースまでの意味上のつながり、カバレッジ基準充足、未カバー・重複・根拠不足を確認する                                                   | カバレッジ分析、ギャップ、残存リスク                 | `coverage-analysis`       |
-| 9  | 反証レビュー               | 成果物を独立レビューし、誤り・抜け・過剰・根拠不足・追跡性欠陥を重大度付きで検出する                                                                     | 反証レビュー結果                                     | `adversarial-review`      |
-| 10 | 修正ルーティング・完了判断 | 指摘を最も早い責任工程へルーティングし、影響範囲だけが担当Skillで修正・再検証されるよう制御し、ブロック中 / 要再検証を含むワークフロー全体状態を判定する | 完了 / 部分完了（ブロック中あり） / ブロック中       | `qa-workflow`             |
+実行・探索・レビューから得られた欠陥候補は`defect-management`、計画母集団に対する集計は`test-reporting`、QA活動の評価と改善の効果測定は`test-evaluation`が担当します。元の実行結果・PASS / FAIL・計画を無断で変更せず、再実行は元の実行Skillへ戻します。
 
 ## 成果物チェーン
 
@@ -264,57 +191,31 @@ e2e-test-execution
 カバレッジ分析
 ```
 
-プロダクトリスクは深度・優先度の横断入力です。
+プロダクトリスクはテストの深度・優先度を決める横断入力です。仕様根拠と実際の観測、候補と正式判断を区別し、成果物間の追跡性を維持します。
 
-## 工程固有ロジックの正本
+## 成果物の保存・再利用・完了
 
-工程固有ルールは担当Skillを正本とし、`qa-workflow`やレビューSkillへ詳細アルゴリズムを複製しません。
+人間が扱う分析・設計・質問・報告は通常Markdownを優先し、機械処理用データにはJSONを利用します。利用者の指定・有効な既存規則を優先し、指定がなければ許可済み作業先と担当Skillの標準配置・形式を利用します。実行証跡・回答フォーム等は用途に応じた形式を使用します。
 
-| 工程固有ロジック                                            | 正本                         |
-| ----------------------------------------------------------- | ---------------------------- |
-| 案件Project Context / 成果物配置・編集方針の合意            | `project-context`            |
-| 製品機能ID / 情報源母集団 / 開発差分分類                    | `feature-analysis`           |
-| 現在有効な仕様根拠 / SPEC・DECISION・ASM                    | `spec-analysis`              |
-| UI構造・画面・操作・状態・遷移、human editing               | `ui-target-analysis`         |
-| 不明点 / 仮定                                               | `question-analysis`          |
-| QA要求 / 品質目標 / 合意状態                                | `test-requirements-analysis` |
-| テストレベル・タイプ・方式・環境の全体設計                  | `test-architecture-design`   |
-| QA計画 / 開始・終了基準 / 進捗・差異 / プロジェクトリスク   | `test-management`            |
-| プロダクトリスク                                            | `test-analysis`              |
-| テストアイテム候補                                          | `test-item-analysis`         |
-| テスト条件候補                                              | `test-condition-analysis`    |
-| テスト要求                                                  | `test-requirement-design`    |
-| カバレッジ基準 / カバレッジ項目 / テスト技法                | `test-condition-design`      |
-| 詳細テストケース / 期待結果の根拠                           | `test-case-design`           |
-| E2E自動化対象の選定・理由・履歴                             | `e2e-test-selection`         |
-| 生きたテスト対象のUI情報・ふるまい収集 / 管理               | `test-target-inspection`     |
-| AIによる詳細TC実行・期待結果比較・結果記録                  | `test-execution`             |
-| 非E2E testware実装・静的 / 軽量検証                         | `testware-implementation`    |
-| 非E2E testware runner・実行結果・cleanup                    | `testware-execution`         |
-| カバレッジ / ギャップ                                       | `coverage-analysis`          |
-| 独立レビュー / 重大度                                       | `adversarial-review`         |
-| E2E対象、repo / 実対象の事実、実装可能性、安全条件          | `e2e-test-inspection`        |
-| Playwright E2Eコード変更、静的 / 軽量検証                   | `e2e-test-implementation`    |
-| 実行安全確認、準備、Playwright実行、構造化結果、cleanup     | `e2e-test-execution`         |
-| 実行事実からの原因分析、追加証拠要求、修正routing           | `e2e-test-result-analysis`   |
-| 検証済み結果の人間向け報告                                  | `e2e-test-reporting`         |
-| Regression baseline / membership / Run selection / Activity | `regression-testing`         |
-| Charterに沿った探索・owner不明hypothesisの実対象調査        | `exploratory-testing`        |
-| QA knowledge candidate triage / entry lifecycle / lookup    | `qa-knowledge`               |
-| 欠陥候補 / 外部Issue引継ぎ / 修正確認依頼                   | `defect-management`          |
-| 計画母集団に基づく統合報告snapshot                          | `test-reporting`             |
-| QA活動の評価・改善の効果測定                                | `test-evaluation`            |
-| ルーティング / ブロック中 / 再開 / ワークフロー完了         | `qa-workflow`                |
+成果物作成を目的とする依頼では必要な保存を行います。単発の相談・調査・レビューは原則対話回答とし、再利用価値のある知識は許可範囲で必要に応じて保存します。通常保存に専用providerやCAS、保存専用承認を一律に要求しません。正式な内容変更、実際の共有資源の更新、外部副作用には対象の承認・認可・競合回避・結果確認を適用します。
 
-## 段階的開示
+既存の有効な成果物・安定ID・必要な履歴を再利用します。workflow stateは継続・再開に必要な場合に使用します。旧Skillが生成した機械処理用成果物が現行形式に適合しない場合は、元資料・正式判断・実行証跡を保全し、必要な範囲だけ現行形式で再作成します。旧形式との一律な読込互換は保証しません。
 
-- `SKILL.md`: 常に必要な契約
-- `references/`: 条件付き / 詳細判断
-- `assets/`: 出力テンプレート / リソース
+`qa-workflow`は機械検証が必要なscopeと、通常相談・分析等の意味判断scopeを区別します。機械検証が必要なscopeはRuntimeまたはowner verifierで検証します。その他は担当Skillの実成果物・意味上の完了条件を元の依頼と照合します。汎用owner verifierへの未登録だけを理由に通常の意味判断を未完了にはしません。必要な検証が未実施のscopeは完了としません。
+
+成果物の完成、実行の完了、テストの合否、終了基準、リリース承認は別の判断です。FAILを含む場合でも、要求された実行・分析・報告、必要な再検証・cleanupが完了し、必須範囲に未処理のブロッカーがなければworkflowは完了できます。現在の採用可否は最新の根拠・Authority・依存関係に基づいて判断し、過去の完了記録とは区別します。
+
+## QA運用・利用者向けガイド
+
+- [利用者マニュアル](docs/reference/qa-workflow-user-guide.md)：依頼、回答、承認、編集、再開、結果確認。
+- [共通運用契約](docs/reference/qa-workflow-operating-contract.md)：質問・承認・保存・再開・完了の責務と条件。
+- [Skill別成果物マトリクス](docs/reference/qa-workflow-artifact-matrix.md)：各Skillの開始条件、成果物、保存・引継ぎ、利用者対応。
+- [QA Skill設計・開発の共通原則](docs/reference/qa-skill-design-principles.md)：QAの基本原則、設計・開発方針。
+- [運用改善の実装Plan・検証記録](docs/plans/2026-11-27_111830_qa-operating-improvements_00_index.md)：PR #42の改修範囲、判断、検証結果、残る受入条件。
 
 ## Agent Skills仕様と独自拡張
 
-Agent Skills仕様ベース:
+各SkillはAgent Skills Specificationに沿った構造を基本とします。
 
 ```text
 skills/<skill-name>/
@@ -324,7 +225,14 @@ skills/<skill-name>/
 └── scripts/      # 必要な場合
 ```
 
-このリポジトリ独自の開発・評価拡張:
+### 段階的開示
+
+- `SKILL.md`：選択条件、責務、基本手順、入出力契約。
+- `references/`：条件に応じて参照する詳細契約・判断基準。
+- `assets/`：出力テンプレート・リソース。
+- `scripts/`：必要な決定論的処理・検証。
+
+以下はこのリポジトリ独自の開発・評価用の構成です。`evals/`や評価プログラムはAgent Skills Specificationの必須機能ではありません。
 
 ```text
 EVALS.md
@@ -371,34 +279,33 @@ tests/skills/evals/
 └── trigger/
 ```
 
-Skill固有の発火評価データセット、出力フィクスチャ、決定論的validator、意味評価ルーブリック / フィクスチャは各Skillの`evals/`配下に置きます。
+Skill固有の発火評価データセット・出力フィクスチャ・validator・意味評価ルーブリックは各Skillの`evals/`配下に配置します。`scripts/skills/evals/`は共通評価ランタイム、同配下の`tests/`はランタイム自身のテスト、`tests/skills/evals/`はリポジトリ固有の評価構造・契約・CLI・移植性の検証を担当します。
 
-`scripts/skills/evals/deterministic/tests/`と`scripts/skills/evals/semantic/tests/`は共通ランタイム固有の移植可能な自己テストを保持します。`tests/skills/evals/`はこのリポジトリ固有のSkill構造、評価データセット、validator契約、CLI、移植性を検証します。
-
-Skillを利用するだけの場合は`skills/<skill-name>/`のみをコピーします。評価も含めてSkillを移植する場合は、`skills/<skill-name>/`（Skill Package）と`scripts/skills/evals/`（共通Skill評価ランタイム）をコピーします。`scripts/skills/evals/`はAgent Skills Specificationが要求する標準ディレクトリではなく、このリポジトリ独自の評価ランタイムです。
-
-`evals/`や評価プログラムはAgent Skills Specificationの必須標準機能ではありません。
+評価も含めてSkillを移植する場合は対象Skillと`scripts/skills/evals/`に加え、その評価やRuntimeが参照する依存資産を確認してください。個別Skillの直接利用は、関連ファイルを参照できることと区別します。例えば、`context-signal-audit`と`context-rule-synthesis`はリポジトリ直下の`scripts/context_artifacts.py`・`scripts/context_artifact_store.py`を利用します。必須Contextをworkflowとして扱う場合は`skills/qa-workflow/scripts/context_workflow_state.py`も利用します。
 
 ## 決定論的runtime
 
-runtime対応Skillは、LLMによる意味判断と、再現可能な機械処理を分離します。Skill-localの`runtime_contract.py`とgeneratorはPython 3.11標準ライブラリだけで動作し、stdinの厳格なJSON objectを受け、stdoutへ1つのruntime envelopeを返します。CLI引数・入力ファイル・環境変数による業務入力・外部ネットワーク・タイムアウト制御には依存しません。
+runtime対応Skillは、LLMによる意味判断と再現可能な機械処理を分離します。Skill-localの`runtime_contract.py`とgeneratorはPython 3.11標準ライブラリを使用し、stdinの厳格なJSON objectを受け、stdoutへ1つのruntime envelopeを返します。CLI引数・入力ファイル・環境変数による業務入力・外部ネットワーク・タイムアウト制御には依存しません。
 
-Machine Runtime Input / ResultとMachine Entityは、Skill、runtime unit、Model Key、stable ID、input / model / generation / implementation fingerprint、upstream dependency、support / runtime / result / freshness statusを保持します。保存済み結果の再利用は`current`かつfingerprint一致の場合だけ許可し、`stale` / `legacy` / `deleted` / `unsupported`を完全結果へ昇格しません。独立validatorは保存済み入力・Entity・Skill-local sourceから期待値を再計算し、actual出力から期待値を推測しません。
+Machine Runtime Input / ResultとMachine Entityは、Skill、runtime unit、Model Key、stable ID、input / model / generation / implementation fingerprint、上流依存、support / runtime / result / freshness statusを保持します。保存済み結果の再利用は`current`かつfingerprint一致を条件とします。`stale` / `legacy` / `deleted` / `unsupported`を完全結果へ昇格しません。
 
-runtimeのためにLLMの意味判断をPythonへ複製せず、unsupported subset、undetermined、semantic coverage不足は理由付き状態として保持します。Skill単体の移植では`skills/<skill-name>/`と、そのSkillに同梱された`scripts/runtime_contract.py`だけでruntimeが成立することを検証します。
+独立validatorは保存済み入力・Entity・Skill-local sourceから期待値を再計算し、actual出力から期待値を推測しません。意味判断をPythonへ複製せず、unsupported subset、undetermined、意味上のカバレッジ不足は理由付きで保持します。移植性は既存テストが対象とするRuntime・契約について検証します。
+
+### qa-workflowのランタイム前提
+
+同一のAgentクライアント上でリポジトリ内の全Skillを利用でき、Agentが必要なSkillを追加で読み込める環境を前提とします。Agent Skills Specificationが共通のSkill-to-Skill APIを保証するとは扱いません。
 
 ## 評価
 
+評価の詳細は[EVALS.md](EVALS.md)を正本とします。
+
 ### 発火評価
 
-repositoryにあるすべてのSkillの選択精度を評価します。正規モードは全Skill同時利用、単独・限定Skillは診断モードです。datasetの件数は各Skillのtrain / validationファイルから導出します。repo内データセット検証と実Agentクライアント上の実発火評価は別物です。
+Skillの選択精度を評価します。正規モードは全Skill同時利用、単独・限定Skillは診断モードです。datasetの件数は各Skillのtrain / validationファイルから導出します。リポジトリ内のdataset構造検証と実Agent上の発火評価は別です。
 
 ### 決定論的出力評価
 
-各Skillの正規出力について、責務に対応したID、参照整合、必須フィールド、closure、freshness、handoff、reportなど、意味解釈なしで判定できる契約を評価します。評価件数は各Skillのmanifestから導出します。
-
-- `known_*`: フィクスチャ側で既知の参照集合。Skill自身が出力内で生成するEntityの扱いは各Skill契約に従う。キー未指定なら対応する参照検査を行わない。
-- `required_*`: 出力に実際に存在しなければならないEntity / 値。
+ID、参照整合、必須フィールド、closure、freshness、handoff、reportなど、意味解釈なしで判定できる契約を評価します。評価件数は各Skillのmanifestから導出します。`known_*`は既知の参照集合（未指定時は対応する参照検査なし）、`required_*`は出力に必要なEntity・値です。Skillが生成するEntityの扱いは担当契約に従います。
 
 ```bash
 python scripts/skills/evals/deterministic/run.py \
@@ -409,7 +316,7 @@ python scripts/skills/evals/deterministic/run.py \
 
 ### 意味評価
 
-決定論的評価では確定できない意味的正しさ、妥当性、十分性、適切な抽象度、根拠整合、明瞭性を、Skill固有のルーブリックと意味評価フィクスチャに基づくLLM Judgeで評価します。Judgeは評価基準ごとの`rating`と根拠だけを返し、各評価基準の`status`と全体判定は共通ランタイムが算出します。
+決定論的評価で確定できない意味上の正しさ・妥当性・十分性・抽象度・根拠整合・明瞭性を、Skill固有のルーブリックとフィクスチャに基づいてLLM Judgeで評価します。Judgeは基準ごとの`rating`と根拠を返し、`status`と全体判定は共通ランタイムが算出します。
 
 ```bash
 python scripts/skills/evals/semantic/run.py \
@@ -419,16 +326,49 @@ python scripts/skills/evals/semantic/run.py \
   --judge-command python path/to/judge_adapter.py
 ```
 
-Agent実行と評価対象出力の生成は決定論的 / 意味評価ランタイムの責務外です。詳細な評価契約、評価データセット、CLI、Judge契約、決定論的評価 / 意味評価の境界は`EVALS.md`を正本とします。
-
-## qa-workflowのランタイム前提
-
-同一のAgentクライアント上でrepositoryの全Skillが利用可能で、Agentが必要なSkillを追加で読み込み / 利用できる環境を前提とします。Agent Skills Specificationが共通Skill-to-Skill APIを保証するとは扱いません。
+Agent実行と評価対象出力の生成は評価ランタイムの責務外です。CLI、Judgeの接続契約、検証の境界は[EVALS.md](EVALS.md)に従います。
 
 ## 検証
 
-CIで、公式`skills-ref validate`、発火評価データセット構造、決定論的出力評価、意味評価を分離して検証します。外部LLM APIはCIから呼ばず、意味評価Judgeの実行契約はテスト用Judgeで検証します。
+CIでは公式`skills-ref validate`、発火評価データセットの構造、決定論的出力評価、意味評価基盤、Runtime単体・統合テスト、開発用Codexハーネスの契約を検証します。外部LLM APIはCIから呼び出さず、Judgeの実行契約はテスト用Judgeで検証します。
+
+PR #42では実Agent評価を安全な独立環境が確認できなかったため開始前に停止しています。実Agent観測、正式効率比較、独立Judge、実務QA holdout、最終受入は未実施・未達です。CI成功は実際のQA活動の品質・効率改善を証明するものではありません。詳細は[運用改善の検証記録](docs/plans/2026-11-27_111830_qa-operating-improvements_05_qa-judgment-and-validation.md)を参照してください。
+
+## 開発原則: 既存ツールと標準機能を優先
+
+既存機能、リポジトリ内の処理、言語・プラットフォームの標準機能、導入済みライブラリ、信頼できる既存ライブラリの順で必要性を確認し、現行要件を満たせない場合に限って必要な独自実装を追加します。ライブラリの導入は機能適合、重複、ライセンス、保守・互換性、セキュリティ、CI・実行環境への影響から判断します。
+
+テスト技法、安定ID・追跡性、状態遷移・schema validation、WCAG手順・適用判断・sampling、EARL変換、必要な競合・副作用保護、セキュリティ境界、データ保護、回帰テストなどの固有契約は、代替ツールがあるだけでは削除しません。詳細は[共通原則](docs/reference/qa-skill-design-principles.md)と[開発時の作業契約](AGENTS.md)を参照してください。
+
+## Formatter / lintとCodex開発ハーネス
+
+ローカルでformatter、lint、決定論的評価を利用する場合は開発用依存関係を導入します。
+
+```bash
+python -m pip install -r requirements-dev-lint.txt -r requirements-dev-evals.txt
+```
+
+Ruffのバージョンは`requirements-dev-lint.txt`を正本とし、通常のlint・import整理・formatは`scripts/format_tracked.py`を使用します。`ruff-version`と各Ruff処理ではrequirementsの単一の`ruff==` pinとCLIのバージョン出力を照合します。各Ruff処理で対象のtracked Pythonファイルがない場合は照合しません。この保証は共通スクリプト経由のRuffに限り、専用仮想環境の強制や直接実行の禁止を意味しません。dprintは`0.55.2`を使用します。
+
+```bash
+dprint --version
+python scripts/format_tracked.py ruff-version
+python scripts/format_tracked.py ruff-check
+python scripts/format_tracked.py import-fix
+python scripts/format_tracked.py format
+python scripts/format_tracked.py check
+```
+
+Pythonの開発・CI依存関係は`requirements-dev-lint.txt`と`requirements-dev-evals.txt`で管理します。Dependabotの通常のバージョン更新は`weekly`で確認し、両ecosystemの`open-pull-requests-limit: 0`により通常のversion-update PRは作成しません。security updatesは脆弱性advisoryに起因するDependabot alertで起動し、この周期には依存しません。GitHub側でsecurity updatesが有効であることを確認し、更新PRはレビュー・CIを経てmergeします。詳細は[CI依存関係の調査文書](docs/reference/ci-dependency-security-management.md)を参照してください。
+
+開発用Codexハーネスとexecpolicyは特定のCodex CLIバージョンに固定していません。Codex Harness CIはnpmの`latest` stable tagからCLIを導入し、バージョンを記録して実CLIの機能と安全契約を検証します。静的契約は次のコマンドで確認できます。実runtime受入条件・保証範囲は[Codex開発ハーネスの安全契約](docs/reference/codex-safety-harness.md)を参照してください。
+
+```bash
+codex --version
+python -m unittest discover -s tests/codex -p 'test_*.py' -v
+node --check .codex/hooks/pre_tool_use_policy.mjs
+```
 
 ## 標準との関係
 
-ISTQB、IVEC、ISO/IEC/IEEE 29119等は、このワークフローの目的に必要な考え方だけをテーラリングして利用し、完全準拠やテストプロセス全体の再現は目的としません。
+ISTQB、IVEC、ISO/IEC/IEEE 29119等の考え方を目的に応じてテーラリングします。各標準の完全準拠やテストプロセス全体の再現を目的とするものではありません。
