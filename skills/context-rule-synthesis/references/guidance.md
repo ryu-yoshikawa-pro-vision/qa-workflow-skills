@@ -41,7 +41,7 @@ snapshotは直接参照したSPEC/DEC/ASM/Knowledge/回答/調査・実装証拠
 
 仕様UNKNOWNは既存`question_ids.py`の検証を経た正規UNKNOWNだけを参照します。candidate IDをUNKNOWNへ偽装しません。既存質問/回答を使う前に質問artifact、scope、revision、承認状態、現行Authorityを照合します。回答受領だけでは解決しません。
 
-質問・知識・defectの保存APIと並行作成一意性は現在のmainで一律に提供されていません。各ownerの実経路でlookup→重複確認→既存承認→native CAS/unique guarantee→独立readbackが確認できない操作は`blocked_unverifiable`です。read-only調査・ownerへの準備情報・他の独立候補は継続します。`question_ids.py`は同一質問artifact内の採番であり別artifact間のsemantic uniquenessではありません。defectのduplicate checkも外部並行create一意性を証明しません。
+質問・Knowledge・欠陥候補の通常のローカル保存は、各担当ownerの既存契約に従います。既存正本、同一identity・意味上の重複、必要な根拠を確認し、許可rootへ通常の成果物として保存してreadbackします。通常保存にnative CAS、並行作成の一意性保証、専用保存API、保存専用承認は一律に要求しません。正式仕様・判断・リスク受容の変更には担当ownerの意味上の承認を適用します。外部Issue作成や共有資源の更新には、対象操作に必要な認可、重複防止、競合回避、実結果確認を適用します。結果が確認できず安全な再実行もできない場合は、その外部操作だけを`blocked_unverifiable`とし、独立した調査・分析・通常保存を継続します。`question_ids.py`は同一質問artifact内の採番であり、別artifact間のsemantic uniquenessを保証しません。外部defectの重複確認も、並行した外部作成の一意性を証明しません。
 
 ## 5. State、freshness、merge/split
 

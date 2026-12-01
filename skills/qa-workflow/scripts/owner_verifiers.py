@@ -720,6 +720,47 @@ def _verify_context_artifact(kind: str) -> Callable[[dict[str, Any]], dict[str, 
                 raise VerificationFailed("run_artifact_readback_mismatch")
             if not matching_run_readbacks:
                 readbacks.append(readback)
+            normalized = scope.get("normalized_input")
+            context_workflow_state = (
+                normalized.get("context_workflow_state")
+                if isinstance(normalized, dict)
+                else None
+            )
+            if isinstance(context_workflow_state, dict):
+                persisted_completion = _run_owner(
+                    "qa-workflow/scripts/context_workflow_state.py",
+                    {
+                        "operation": "verify-synthesis-run-completion",
+                        "workflow_state_root": context_workflow_state.get(
+                            "workflow_state_root"
+                        ),
+                        "workflow_ref": context_request["workflow_ref"],
+                        "artifact_root": context_workflow_state.get("artifact_root"),
+                        "artifact_ref": target,
+                        "revision": expected_revision,
+                        "content_hash": digest,
+                        "operation_input": context_request["operation_input"],
+                        "requested_scope": context_request["requested_scope"],
+                        "target_batch_refs": context_request["target_batch_refs"],
+                        "execution_range": scope["execution_range"],
+                        "context_workflow_state": context_workflow_state,
+                    },
+                )
+                if persisted_completion.get("status") == "verified":
+                    if (
+                        persisted_completion.get("workflow_ref")
+                        != context_request["workflow_ref"]
+                        or persisted_completion.get("artifact_root_binding")
+                        != root_binding
+                        or persisted_completion.get("artifact_ref") != target
+                        or persisted_completion.get("revision") != expected_revision
+                        or persisted_completion.get("content_hash") != digest
+                        or persisted_completion.get("completion_verified") is not True
+                    ):
+                        raise VerificationFailed(
+                            "synthesis_run_completion_record_mismatch"
+                        )
+                    return _stored_identity(artifact, digest, expected_revision)
             completion = _run_owner(
                 "../scripts/context_artifacts.py",
                 {

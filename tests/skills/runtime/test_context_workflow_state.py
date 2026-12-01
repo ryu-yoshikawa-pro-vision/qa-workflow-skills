@@ -762,6 +762,131 @@ class ContextWorkflowStateTests(unittest.TestCase):
             "completed",
         )
 
+        # The final workflow Runtime must honor the persisted per-run completion
+        # records after the later run has replaced the shared candidate file.
+        # Run A deliberately has no old candidate readback available to this
+        # fresh-session invocation; run B has the current candidate readback.
+        def runtime_scope(
+            run_value: dict, run_value_readback: dict, refs: list[dict]
+        ) -> dict:
+            scope = self._runtime_context_scope(
+                run_value,
+                run_value_readback,
+                refs,
+                request_scope=contract["request_scope"],
+            )
+            scope_state = scope["normalized_input"]["context_workflow_state"]
+            scope_state["requested_operation_input"] = copy.deepcopy(operation)
+            scope_state["requested_scope"] = copy.deepcopy(full_scope)
+            scope["normalized_input"]["context_request"] = {
+                "workflow_ref": self.workflow_ref,
+                "operation_input": copy.deepcopy(run_value["operation_input"]),
+                "requested_scope": copy.deepcopy(run_value["requested_scope"]),
+                "target_batch_refs": copy.deepcopy(
+                    run_value["triage_plan"]["target_batch_refs"]
+                ),
+            }
+            owner_evidence = scope["normalized_input"]["owner_verification"]
+            owner_evidence.update(
+                {
+                    "stored_content": run_value_readback["content"],
+                    "expected_revision": run_value_readback["revision"],
+                    "root_binding": resumed_store.root_binding,
+                }
+            )
+            scope.update(
+                {
+                    "input_mode": "artifact",
+                    "current_structure_state": None,
+                }
+            )
+            return scope
+
+        first_final_scope = runtime_scope(run, run_readback, [source_readback])
+        second_final_scope = runtime_scope(
+            second_run,
+            second_run_readback,
+            [second_source_readback, second_candidate_readback],
+        )
+        final_scopes = [
+            {
+                "skill": scope["skill"],
+                "target": scope["target"],
+                "execution_range": scope["execution_range"],
+                "requirement": "required",
+            }
+            for scope in (first_final_scope, second_final_scope)
+        ]
+        final_result = workflow_runtime.handler(
+            {
+                "workflow_ref": self.workflow_ref,
+                "workflow_scopes": [first_final_scope, second_final_scope],
+                "requested_scopes": final_scopes,
+                "context_workflow_state_root": str(self.workflow_root),
+                "runtime_units": [],
+                "current_entities": [],
+                "current_runtime_units": [],
+                "unsupported_item_closures": [],
+            },
+            workflow_fixtures.metadata(),
+        )
+        self.assertTrue(final_result["payload"]["can_complete"], final_result)
+        self.assertEqual(final_result["result_status"], "ready")
+        self.assertEqual(final_result["payload"]["unverified_scopes"], [])
+        self.assertEqual(
+            {
+                row["verified_artifact"]["artifact_ref"]
+                for row in final_result["payload"]["verified_owner_scopes"]
+            },
+            {run["artifact_ref"], second_run["artifact_ref"]},
+        )
+        self.assertEqual(
+            final_result["payload"]["context_workflow_completions"],
+            [
+                {
+                    "workflow_ref": self.workflow_ref,
+                    "verified_request_count": 1,
+                    "verified_scope_count": 2,
+                }
+            ],
+        )
+
+        # A completion marker that is absent from persisted workflow state cannot
+        # bypass current verification for the replaced candidate revision.
+        unverified_state = copy.deepcopy(
+            artifact_graph.read_workflow_state(self.workflow_root, self.workflow_ref)[
+                "state"
+            ]
+        )
+        unverified_state["context_synthesis_run_refs"][0]["run_refs"][0][
+            "completion_verified"
+        ] = False
+        state_write = artifact_graph.write_workflow_state(
+            self.workflow_root, self.workflow_ref, unverified_state
+        )
+        self.assertEqual(state_write["status"], "written", state_write)
+        unverified_result = workflow_runtime.handler(
+            {
+                "workflow_ref": self.workflow_ref,
+                "workflow_scopes": [first_final_scope, second_final_scope],
+                "requested_scopes": final_scopes,
+                "context_workflow_state_root": str(self.workflow_root),
+                "runtime_units": [],
+                "current_entities": [],
+                "current_runtime_units": [],
+                "unsupported_item_closures": [],
+            },
+            workflow_fixtures.metadata(),
+        )
+        self.assertFalse(unverified_result["payload"]["can_complete"])
+        self.assertEqual(
+            [
+                row["target"]
+                for row in unverified_result["payload"]["unverified_scopes"]
+            ],
+            [run["artifact_ref"]],
+        )
+
     def test_start_candidate_input_requires_an_actual_initial_readback(self) -> None:
         candidate = fixtures.build_candidate()
         stored = self.store.write("context-rule-candidate", candidate)["readback"]
