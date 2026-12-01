@@ -19,7 +19,7 @@
 
 範囲は既存source識別子で表します。Markdownはsection IDや一意なheading/位置、codeはrepository相対path/stable symbol、PRは対象revisionと差分位置、UIはscreen/state/element ID、質問とQA成果物は既存Q ID/scope/stable IDを使います。`kind=all`はsource全体を実際に確認したときだけ使います。
 
-`actual_inspected_range`と`requested_range`は同じ範囲型です。helperで集合を正規化し、同一kind内だけ包含・和集合を計算します。異種kind、異なるsource hash、異なる観測条件を混ぜません。複数batchを使う場合は訂正対象historyと保存revision/hashを先に照合し、active batchだけを和集合に含めます。広いbatchを再利用する場合は今回range外のsignalを今回の完了根拠にしません。
+`actual_inspected_range`と`requested_range`は同じ範囲型です。helperで集合を正規化し、同一kind内だけ包含・和集合を計算します。異種kind、異なるsource hash、異なる観測条件を混ぜません。複数batchを使う場合は訂正対象の保存済み不変batchを`read`で取得してrevision/hashを先に照合し、active batchだけを和集合に含めます。広いbatchを再利用する場合は今回range外のsignalを今回の完了根拠にしません。
 
 同一source ref/hash/range/observation conditionの通常再送は元batchを再利用します。最初の保存時の`workflow_operation_id`、`requested_range`、`candidate_check`、`source_revision`はprovenanceとして変更しません。今回要求の充足はworkflow stateとscopeごとに再計算します。
 
@@ -27,9 +27,9 @@
 
 訂正を使うのは、一次情報の同一ref・content hash・実取得範囲・観測条件を再読し、抽出漏れまたは誤抽出を確認できた場合だけです。単なる表現差、候補評価の変化、再抽出ごとの揺れは訂正理由ではありません。
 
-旧batchは変更・削除しません。訂正版は同じkindに新しい決定論的identityで保存し、元の通常batch identity、訂正対象batchのref/revision/hashとsource/range/condition、理由、一次情報参照、訂正後signalsを保持します。訂正identityは元identity・ref順訂正対象集合・訂正後signals canonical hashから算出します。同一訂正の再送は同じroot-relative refをreadbackして再利用します。競合する異なる訂正版は時刻やref順で勝者を決めず、一次情報を再照合します。訂正対象historyが取得できなければ該当範囲を未確認とし、訂正前後の同じ観察を独立根拠として数えません。
+旧batchは変更・削除しません。訂正版は同じkindに新しい決定論的identityで保存し、元の通常batch identity、訂正対象batchのref/revision/hashとsource/range/condition、理由、一次情報参照、訂正後signalsを保持します。訂正identityは元identity・ref順訂正対象集合・訂正後signals canonical hashから算出します。同一訂正の再送は同じroot-relative refをreadbackして再利用します。競合する異なる訂正版は時刻やref順で勝者を決めず、一次情報を再照合します。訂正対象batchの実readbackができなければ該当範囲を未確認とし、訂正前後の同じ観察を独立根拠として数えません。
 
-訂正版が保存境界に保存されたとしても、旧版を含む現在有効な観察集合はownerが履歴と参照関係を照合して決めます。照合できなければ該当範囲だけを未確認にし、他のsourceは継続します。
+訂正版が保存境界に保存されたとしても、現在有効な観察集合はownerが保存済み不変batchと訂正関係を照合して決めます。照合できなければ該当範囲だけを未確認にし、他のsourceは継続します。
 
 ## 保存と秘密情報
 
