@@ -16,9 +16,11 @@ from scripts.skills.evals.deterministic.common import (
 from scripts.skills.evals.deterministic.markdown_parser import find_table, parse_tables
 from scripts.skills.evals.deterministic.result import EvalResult
 
-DISPOSITIONS = {"別テストレベル", "残存リスク", "対象外", "ブロック中"}
+DISPOSITIONS = {"別テストレベル", "残存リスク", "対象外", "ブロック中", "重複"}
 VAGUE_TERMS = ("正常", "正しく", "問題ない", "適切")
 DEPENDENCY_TERMS = ("実行後", "前ケース", "上記ケース", "前のケース")
+COVERED_BY_RE = re.compile(r"(?:カバー先|covered_by_entity)\s*[:：=]\s*([^\s,;，；]+)")
+STABLE_ENTITY_REF_RE = re.compile(r"^[A-Za-z][A-Za-z0-9:_-]*$")
 
 
 def _numbered_authority_mappings(value: str) -> dict[str, set[str]]:
@@ -187,6 +189,56 @@ def validate(text: str, expected: dict, eval_id: str) -> EvalResult:
 
     add_allowed_assertion(
         result, "TC-D008", (r.get("扱い", "") for r in disposed), DISPOSITIONS, "扱い"
+    )
+    known_disposition_targets = set(expected.get("known_disposition_targets", []))
+    duplicate_target_issues = []
+    for row in disposed:
+        if clean(row.get("扱い", "")) != "重複":
+            continue
+        upstream_id = clean(row.get("上流ID", ""))
+        targets = [
+            clean(match).strip("`")
+            for match in COVERED_BY_RE.findall(row.get("理由 / 根拠", ""))
+        ]
+        if len(targets) != 1:
+            duplicate_target_issues.append(
+                {
+                    "item": upstream_id,
+                    "reason": "duplicate disposition must identify one cover target",
+                }
+            )
+            continue
+        target = targets[0]
+        if not STABLE_ENTITY_REF_RE.fullmatch(target):
+            duplicate_target_issues.append(
+                {
+                    "item": upstream_id,
+                    "reason": "cover target must be a stable entity reference",
+                }
+            )
+        elif target == upstream_id:
+            duplicate_target_issues.append(
+                {
+                    "item": upstream_id,
+                    "reason": "duplicate disposition cannot cover itself",
+                }
+            )
+        elif (
+            "known_disposition_targets" in expected
+            and target not in known_disposition_targets
+        ):
+            duplicate_target_issues.append(
+                {
+                    "item": upstream_id,
+                    "reason": "cover target does not exist in the fixture",
+                    "target": target,
+                }
+            )
+    result.add(
+        "TC-D015",
+        not duplicate_target_issues,
+        "重複の扱いは既存の理由 / 根拠欄に安定したカバー先を1件示し、フィクスチャ指定時は現在のEntityを参照すること",
+        evidence=duplicate_target_issues or None,
     )
     no_reason = [
         clean(r.get("上流ID", ""))

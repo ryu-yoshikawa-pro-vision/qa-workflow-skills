@@ -61,6 +61,12 @@ PASS / FAIL判定に使用する各期待結果は、それを成立させる1�
 
 1つのテストケースが複数カバレッジ項目をカバーする場合は、すべてのカバレッジ項目IDを同じテストケースへ関連付けます。複数項目を1ケースでカバーできること自体を`重複`扱いにはしません。
 
+カバレッジ項目 / テスト条件を`重複`として閉じる場合は、閉じる上流Entityと、同じ範囲をカバーするcurrent Entityを明示します。通常出力では既存の「理由 / 根拠」欄に`カバー先: <stable entity ref>`を記載し、曖昧な説明や自身への参照にしません。Machine Entityでは`covered_by_entity`を`skill`・`entity_type`・`entity_ref`・`content_fingerprint`を持つobjectとして保持し、dependencyにも対象を含めます。Human-readableな参照はこのobjectの表示であり、別の参照元ではありません。
+
+partial rerunでscope外のcase / dispositionをclosureに使うのは、最終runtime evidence gateが同一系列のprevious artifact、Entity identity、currentnessを検証してcarryした場合だけです。前回のID stateや生成器単独の未解決扱いを、carry内容の証拠に置き換えません。最終gateはcurrent CI全体の閉鎖と、current / carriedの全active caseに手順・期待結果があることを再確認します。
+
+生成器がscope外CIを未閉鎖として`unresolved`にした場合、verificationがclosureとcase内容を確認できたときだけ、`current_structure_state.runtime_results`へ最終result projectionを返します。解消してよいのは証拠で閉じたcoverage closure違反だけです。他のblocking violation、空の手順 / 期待結果、重複closureは残し、`ready`へ昇格しません。最終artifactでは返却projectionのresult object全体を適用し、statusだけを手で書き換えないでください。適用後のartifactを再verifyし、その返却`current_structure_state`を下流workflowへ渡します。
+
 共通の扱いは`qa-workflow`、カバレッジ項目の成立・カバレッジ基準詳細は`test-condition-design`を正本とします。
 
 ## テストデータ / 状態 / 環境

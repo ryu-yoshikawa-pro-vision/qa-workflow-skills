@@ -94,6 +94,18 @@ class RegressionRuntimeTests(unittest.TestCase):
         self.assertFalse(truncated["discovery_complete"])
         self.assertFalse(truncated["complete"])
 
+    def test_discovery_listing_complete_requires_native_true(self):
+        for value in (False, "false", 1, None):
+            with self.subTest(listing_complete=value):
+                snapshot = self.discovery(listing_complete=value)
+                self.assertIs(snapshot["listing_complete"], False)
+                self.assertFalse(snapshot["discovery_complete"])
+                self.assertFalse(snapshot["complete"])
+
+        complete = self.discovery(listing_complete=True)
+        self.assertIs(complete["listing_complete"], True)
+        self.assertTrue(complete["discovery_complete"])
+
     def test_snapshot_batches_are_stable_and_stale_resume_requires_new_snapshot(self):
         old = self.discovery()
         first = regression.deterministic_batch(old, offset=0, limit=1)
@@ -1397,6 +1409,13 @@ class RegressionRuntimeTests(unittest.TestCase):
             self.assertFalse(
                 regression.scan_activity_files(root, listing_complete=False)["complete"]
             )
+            for value in ("false", 1, None):
+                with self.subTest(listing_complete=value):
+                    scan = regression.scan_activity_files(root, listing_complete=value)
+                    self.assertIs(scan["complete"], False)
+                    self.assertEqual(
+                        scan["unresolved"], ["listing_incomplete_or_truncated"]
+                    )
 
 
 class ExploratoryRuntimeTests(unittest.TestCase):

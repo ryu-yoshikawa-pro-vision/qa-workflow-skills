@@ -180,6 +180,43 @@ class DeterministicValidatorTests(unittest.TestCase):
         bad["coverage_closure_ids"] = ["TCN-001-CI01", "TCN-001-CI02"]
         self.assert_fails("test-case-design", valid, bad, "TC-D007")
 
+    def test_test_case_duplicate_disposition_requires_a_stable_cover_target(self):
+        valid = """# TC
+## テストケース一覧
+| テストケースID | タイトル / 目的 | 関連観点ID | 関連カバレッジ項目ID | 関連テスト要求ID | 優先度 | 前提条件 | テストデータ | 実施手順 | 期待結果 | 期待結果の根拠 | 備考 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| TC-001 | 保存 | TCN-001 | TCN-001-CI01 | TR-001 | 高 | 管理者 | 名前=A | 保存を押す | 設定一覧にAが表示される | 期待結果1→SPEC-001 | |
+## テストケースへ展開しないカバレッジ項目 / テスト条件
+| 上流ID | 種別 | 扱い | 理由 / 根拠 |
+| --- | --- | --- | --- |
+| TCN-001-CI02 | カバレッジ項目 | 重複 | TCN-001-CI01と同じ結果を確認する。カバー先: TCN-001-CI01 |
+"""
+        expected = {
+            "known_test_requirements": ["TR-001"],
+            "known_test_conditions": ["TCN-001"],
+            "known_coverage_items": ["TCN-001-CI01", "TCN-001-CI02"],
+            "coverage_closure_ids": ["TCN-001-CI01", "TCN-001-CI02"],
+            "known_disposition_targets": ["TCN-001-CI01"],
+            "known_authorities": ["SPEC-001"],
+            "coverage_item_priorities": {
+                "TCN-001-CI01": "高",
+                "TCN-001-CI02": "高",
+            },
+        }
+        self.assert_pass("test-case-design", valid, expected)
+        self.assert_fails(
+            "test-case-design",
+            valid.replace("カバー先: TCN-001-CI01", "カバー先: TCN-001-CI02"),
+            expected,
+            "TC-D015",
+        )
+        self.assert_fails(
+            "test-case-design",
+            valid.replace("カバー先: TCN-001-CI01", "カバー先を示す"),
+            expected,
+            "TC-D015",
+        )
+
     def test_coverage_analysis_valid_and_missed_gap(self):
         graph = {
             "node_types": {

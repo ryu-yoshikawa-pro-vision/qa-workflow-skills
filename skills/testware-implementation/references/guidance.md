@@ -25,8 +25,10 @@
 
 ## 隔離commitの変更確定
 
-`snapshot_guard.py` は共有先への反映前検査であり、書込みの原子性を保証しない。共有branchに対する変更確定には、既存Git remoteを使う `python skills/testware-implementation/scripts/publish_git.py --plan /path/to/publish-plan.json --publish` を使用できる。これ以外のproviderの保存をGit push成功で代用しない。
+`snapshot_guard.py` は共有先への反映前検査であり、書込みの原子性を保証しない。共有branchに対する変更確定には、既存Git remoteを使う `python skills/testware-implementation/scripts/publish_git.py --plan /path/to/publish-plan.json --publish` を使用できる。push前に `git remote get-url --all <remote>` と `git remote get-url --push --all <remote>` の実効URLを取得し、それぞれが一つで完全一致する場合だけ続行する。以後は同じremote名でdefault branch、対象ref、push、readbackを扱う。公開中は対象remoteの設定を変更しない。URLとGitのstderrは結果へ出力しない。
+
+default branchはremoteが広告する`HEAD` symrefが一つの`refs/heads/<branch>`を指すことと、`HEAD`のOID行が40文字の小文字hex（SHA-1）の形式であることを確認する。これはOIDの形式検査であり、HEAD OIDとsymref先refのOID一致やcommit objectの追加fetch・解決を行うものではない。symrefが未広告・曖昧・非branch ref、OID形式不正、または確認に失敗した場合は`not_attested`としてpush前に停止する。`main` / `master` とdefault branchへの更新も拒否する。
 
 publish planには、`repo_path`、設定済みの `remote` 名、`branch`、検査時に取得した `expected_head`、隔離workspaceで作成した単一親の `candidate` commit、`allowed_prefixes`、変更した全pathの変更前 `sha256:` hash（未存在ならnull）を明示する。差分・許可path・HEAD・対象ファイルの通常ファイル性を確認し、**候補が`expected_head`を単一親に持つfast-forward commitであること**を検査し、`--force-with-lease=refs/heads/<branch>:<expected_head>`で共有refが検査時のHEADと原子的に一致する場合にだけ更新する。フラグ上はlease付き更新だが、許すcommitは必ず検査済みHEADの直系子なので、履歴を上書きするnon-fast-forwardは許可しない。保護branchがleaseフラグを拒否する場合は公開をblockedとし、保護設定を変更・回避しない。先行commitによりremoteが進んでいた場合はrejectし、最新commitを取り込み、対象差分と期待内容を再検証してから新しいcandidateを作り直す。
 
-反映成功後はremote refとfetch後のHEAD・各blobをreadbackする。更新応答が失われた場合は成功・未実施を推測せず、保存先を再取得する。隔離commitやsnapshot照合だけで直接共有workspaceの排他を証明しません。Git以外の共有先では、保存先ownerの既存契約が要求する認可・条件付き更新・結果照合・cleanupを使い、必要な制御が利用できない変更だけを停止します。通常の分離済みMarkdown/JSON保存へ汎用CASを要求しません。
+更新前の対象branch OIDが `expected_head` と一致することを確認し、lease付きpushで同じrefを候補OIDへ更新する。更新後は同じremote/refを再照会し、OIDがcandidateと完全一致することを確認する。さらに同じremote/refをfetchし、`FETCH_HEAD`のOIDとcandidateの一致、変更pathのtree entry一致を確認する。いずれかの照合ができない場合は成功扱いしない。更新応答が失われた場合は成功・未実施を推測せず、保存先を再取得する。隔離commitやsnapshot照合だけで直接共有workspaceの排他を証明しません。Git以外の共有先では、保存先ownerの既存契約が要求する認可・条件付き更新・結果照合・cleanupを使い、必要な制御が利用できない変更だけを停止します。通常の分離済みMarkdown/JSON保存へ汎用CASを要求しません。

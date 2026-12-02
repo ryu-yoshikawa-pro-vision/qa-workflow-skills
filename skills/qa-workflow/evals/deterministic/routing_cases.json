@@ -801,7 +801,7 @@
   },
   {
     "id": "WF-PROCESS-001",
-    "input_conditions": "新規案件のProject Contextを初期化し、QA成果物の配置・編集方針を合意する",
+    "input_conditions": "案件共通のQA目的・用語・業務ルール・環境制約を整理し、合意済みDEC/ASMをProject Contextへ記録する",
     "start": "project-context",
     "final": "project-context",
     "skills": [
