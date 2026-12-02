@@ -340,15 +340,19 @@ Skillごとのsemantic case数と合計は各`evals.json`から導出します�
 | `regression-testing`          | baseline currentness / Run scope / actual start / FAIL feedback                             | `REG-SEM-001` ～ `REG-SEM-006`                                                                                         |
 | `exploratory-testing`         | Charter / Observation・Finding / cleanup / resume                                           | `EXP-SEM-001` ～ `EXP-SEM-005`                                                                                         |
 | `qa-knowledge`                | candidate triage / currentness / ordinary persistence / identity lifecycle                  | `KN-SEM-001` ～ `KN-SEM-007`                                                                                           |
-| `usability-evaluation`        | reference/evidenceに基づくUI/UX意味評価と追加観測境界                                       | `UE-SEM-001` ～ `UE-SEM-012`                                                                                           |
-| `usability-inspection`        | live observation、scope、fixed probe、measurement、安全境界                                 | `UI-SEM-001` ～ `UI-SEM-033`                                                                                           |
-| `wcag-conformance-evaluation` | WCAG-EM procedure、sample、handoff、formal report、EARL                                     | `WCAG-SEM-001` ～ `WCAG-SEM-038`                                                                                       |
-| `ui-target-analysis`          | UI構造・操作・状態・遷移、human editing、ui-target-v1 history / migration                   | `UI-SEM-001` ～ `UI-SEM-006`                                                                                           |
+| `usability-evaluation`        | reference/evidenceに基づくUI/UX意味評価と追加観測境界                                       | `UE-SEM-A` ～ `UE-SEM-L`                                                                                               |
+| `usability-inspection`        | live observation、scope、fixed probe、measurement、安全境界                                 | `UI-SEM-A` ～ `UI-SEM-AG`                                                                                              |
+| `wcag-conformance-evaluation` | WCAG-EM procedure、sample、handoff、formal report、EARL                                     | `WCAG-SEM-A` ～ `WCAG-SEM-AJ`、`WCAG-SEM-C2`、`WCAG-SEM-F2`                                                            |
+| `ui-target-analysis`          | UI構造・操作・状態・遷移、human editing、ui-target-v1 history / migration                   | `UI-SEM-001` ～ `UI-SEM-004`                                                                                           |
 | `spec-analysis`               | 期待仕様のAuthority、US / UC / Behavior / AC、UNKNOWN lifecycle、Repository / owner trigger | `SPEC-SEM-003`, `SPEC-SEM-004`, `SPEC-SEM-005`, `SPEC-SEM-006`, `SPEC-SEM-007`                                         |
 | `question-analysis`           | 暫定回答、same-UNKNOWN reopen、Q / UNKNOWN identity lifecycle                               | `QUESTION-SEM-003`, `QUESTION-SEM-004`                                                                                 |
 | `test-requirement-design`     | ui-target-analysis packageのAC→検証責務、Authority独立closure                               | `TR-SEM-003`                                                                                                           |
 
 `rubric.json`の評価基準は`id`, `title`, `description`, `critical`を持ちます。重み付きスコアは持ちません。
+
+`ui-target-analysis`のsemantic manifestは4件のcaseを持ち、rubricは6件のcriterionを定義します。case `UI-SEM-001`はcriteria `UI-SEM-001` / `UI-SEM-002`、case `UI-SEM-002`は`UI-SEM-002` / `UI-SEM-003`、case `UI-SEM-003`は`UI-SEM-001` / `UI-SEM-004` / `UI-SEM-005`、case `UI-SEM-004`は`UI-SEM-004` / `UI-SEM-005` / `UI-SEM-006`を評価します。`UI-SEM-005`と`UI-SEM-006`はcriterion IDで、追加caseではありません。
+
+`ui-target-v1` packageの決定論的生成・検査・validationはproduction helper [`skills/spec-analysis/scripts/ui_target_package.py`](skills/spec-analysis/scripts/ui_target_package.py)が担当し、[`test_ui_target_package.py`](tests/skills/runtime/test_ui_target_package.py)で回帰確認します。repository専用[`scripts/skills/evals/ui_target_projection.py`](scripts/skills/evals/ui_target_projection.py)は複数file packageを評価入力へ投影するhelperです。projectionのfile集合、順序、path境界、本文保持は[`test_ui_target_projection.py`](tests/skills/evals/semantic/test_ui_target_projection.py)で検証し、package validatorやSkill-local output evalとして扱いません。別責務の下流評価`SPEC-OUT-003`と`TR-OUT-003`は、投影packageを受ける`spec-analysis`のfile marker / ID / table検証と、`test-requirement-design`のAC・Authority・Product Risk closureを評価します。両境界は[`test_ui_target_output_contract.py`](tests/skills/evals/deterministic/test_ui_target_output_contract.py)で確認します。これらの役割を分離して照合した結果、現在のpackage決定論的契約を重複するoutput manifestは追加しません。
 
 `input.md`は評価対象Agentが成果物を生成するために必要な仕様根拠、変更、上流成果物、リスク、制約、ブロック中情報等を含みます。
 
@@ -488,19 +492,17 @@ scripts/skills/evals/
 
 決定論的な`qa-workflow` validatorは、開始・省略・再利用・ブロック・再開・修正routing、対象 / 実行範囲付き状態、TCあり / TCなし経路の成果物整合を評価します。実Agentクライアント上のSkill読み込み・遷移・実runtime操作は、利用可能なクライアント環境がある場合に限って別途評価し、dataset検証を実Agent発火PASSとは扱いません。
 
-87件のrouting fixture（既存83件へ単一source signal抽出・訂正と横断context synthesisを各2件追加）は、入力条件と独立した期待routingを`skills/qa-workflow/evals/deterministic/routing_cases.json`へ、検証対象のcandidate outputを`routing_candidate_outputs.json`へ分離して保持します。リポジトリ決定論的テストではcandidateを期待routingから生成せず、UI仕様理解・回答後resume・実対象観測・保存画面評価・live usability・formal WCAGの開始Skillと停止境界を固定します。UI構造packageの作成・更新は`ui-target-analysis`から開始し、回答後は`question-analysis`→`spec-analysis`→`ui-target-analysis`へ戻します。`WF-PROCESS-*`は案件配置、機能ID、item / condition候補、QA要求→方式→計画、E2E選定→inspection→実装、欠陥、統合報告、活動評価、非E2E testware、横断context分析の開始・停止境界を固定し、旧`test-analysis`のE2E選定routeや方式設計の省略を拒否します。routing登録はowner verifier登録とは別で、`workflow_runtime.py`の`RUNTIME_V2_SKILL_ROOTS`外のscopeはowner verifierで検証されない限り`unverified_scopes`として完了不可です。
+現在の91件のrouting fixtureは、入力条件と独立した期待routingを`skills/qa-workflow/evals/deterministic/routing_cases.json`へ、検証対象のcandidate outputを`routing_candidate_outputs.json`へ分離して保持します。リポジトリ決定論的テストではcandidateを期待routingから生成せず、UI仕様理解・回答後resume・実対象観測・保存画面評価・live usability・formal WCAGの開始Skillと停止境界を固定します。UI構造packageの作成・更新は`ui-target-analysis`から開始し、回答後は`question-analysis`→`spec-analysis`→`ui-target-analysis`へ戻します。`WF-PROCESS-*`はProject Contextの意味管理、機能ID、item / condition候補、QA要求→方式→計画、E2E選定→inspection→実装、欠陥、統合報告、活動評価、非E2E testware、横断context分析の開始・停止境界を固定し、旧`test-analysis`のE2E選定routeや方式設計の省略を拒否します。routing登録はowner verifier登録とは別で、`workflow_runtime.py`の`RUNTIME_V2_SKILL_ROOTS`外のscopeはowner verifierで検証されない限り`unverified_scopes`として完了不可です。
 
-PR #16では決定論的output evalを44件から46件へ、semantic evalを155件から163件へ増やします。`SPEC-OUT-003`はrepository専用[`scripts/skills/evals/ui_target_projection.py`](scripts/skills/evals/ui_target_projection.py)で複数Markdown packageを一fileへ投影し、canonical file marker / stable ID / tableを検証します。`TR-OUT-003`はcurrent Acceptance Criteria、Authority、Product Riskの各closureを独立して検証します。raw SHA-256の再計算はprojectionで行わず、production validatorとrepository unit testで確認します。
-
-追加したrouting caseは`WF-UI-TARGET-001`、`WF-UI-TARGET-002`、`WF-UI-TARGET-003`、`WF-UI-TARGET-004`、`WF-UI-TARGET-005`、`WF-UI-TARGET-006`、`WF-UI-TARGET-007`、`WF-UI-TARGET-008`です。
+UI routing cases `WF-UI-TARGET-001`、`WF-UI-TARGET-002`、`WF-UI-TARGET-003`、`WF-UI-TARGET-004`、`WF-UI-TARGET-005`、`WF-UI-TARGET-006`、`WF-UI-TARGET-007`、`WF-UI-TARGET-008`は、UI package作成・回答後再開・実対象確認・保存資料の評価・live usability inspection・formal WCAG評価を区別します。
 
 Agent Skills Specificationは共通Skill-to-Skill APIを規定しません。特定クライアントとの互換性はE2Eで確認します。
 
 ---
 
-## QA workflowの効率比較（PR #22/Aの評価基盤）
+## QA workflowの効率比較
 
-`scripts/skills/evals/workflow_efficiency.py` はPlan詳細07の必須5条件を、baselineとcandidateそれぞれ独立2試行以上の実測から比較します。コード本体はAgentを起動せず、評価対象の元runも書き換えません。
+[`scripts/skills/evals/workflow_efficiency.py`](scripts/skills/evals/workflow_efficiency.py)は[QA全工程Plan 07](docs/plans/2026-11-07_170134_qa-full-process-implementation_07_process-efficiency-acceptance.md)に定める比較契約を、baselineとcandidateそれぞれ独立2試行以上の実測から評価します。コード本体はAgentを起動せず、評価対象の元runも書き換えません。比較シナリオ、受入状態、実Agent評価の最終判定はPlan 07を正本とします。
 
 入力は`qa-workflow-efficiency-v1`のJSONです。最上位に`schema_version`と5件の`scenarios`を置き、各scenarioに`scenario`、`baseline[]`、`candidate[]`を格納します。scenario値は`initial_qa`、`unchanged_request`、`local_code_change`、`external_spec_revision`、`interrupted_resume`です。
 
@@ -510,12 +512,12 @@ Agent Skills Specificationは共通Skill-to-Skill APIを規定しません。特
 
 `human_review_seconds`と`human_approval_seconds`は、利用者が対象外と選択した評価でのみ`excluded_by`を持つ未測定項目にできます。baseline/candidateの全trialで同一の除外根拠を記録し、質問・承認回数の記録は別に維持します。除外は測定値0を意味しません。
 
-`execution_evidence.skill_runs[]`は当該試行で起動した**全Skill呼出し**を記録し、測定した`skill_call_count`と件数を照合します。`retry_count`は`attempt_refs[]`から説明できる回数（attempt数の範囲内）でなければ拒否し、`skill_restart_count`はSkill呼出回数を超えられません。記録元ログの真正性、承認・品質の独立検証、料金条件や人間工数の真偽は入力形式だけでは証明できず、実測収集側とPR #22の横断受入で確認します。
+`execution_evidence.skill_runs[]`は当該試行で起動した**全Skill呼出し**を記録し、測定した`skill_call_count`と件数を照合します。`retry_count`は`attempt_refs[]`から説明できる回数（attempt数の範囲内）でなければ拒否し、`skill_restart_count`はSkill呼出回数を超えられません。記録元ログの真正性、承認・品質の独立検証、料金条件や人間工数の真偽は入力形式だけでは証明できず、実測収集側とPlan 07の受入で確認します。
 
 ```bash
 python scripts/skills/evals/workflow_efficiency.py --input /path/to/recorded-trials.json
 ```
 
-同じproduct commit、source revisions、対象scope、QA目標、独立期待基準、テスト集合、実行環境のみ比較可能とします。固定fixtureは`local_code_change`では製品commitを変え、`external_spec_revision`では製品commitを維持したまま仕様revisionを変えており、各シナリオ内の比較条件は一致させています。これらは入力契約の回帰試験であり、実Agentの効率改善が達成された証拠ではありません。各指標で中央値・最小・最大・試行数と改善／悪化／比較不能を返します。有限な大きな測定値の中央値で加算がオーバーフローしないよう計算し、異常な数値・過度に深いJSONはCLIで`blocked`として出力します。品質／安全が未PASS、比較元不足、同条件でない試行、必須シナリオ欠落は効率改善を実証した扱いにしません。悪化指標があれば、他指標が改善しても`needs_review`とします。実Agentの5条件の実測・改善最終判定はPR #22で実施します。
+同じproduct commit、source revisions、対象scope、QA目標、独立期待基準、テスト集合、実行環境のみ比較可能とします。固定fixtureは`local_code_change`では製品commitを変え、`external_spec_revision`では製品commitを維持したまま仕様revisionを変えており、各シナリオ内の比較条件は一致させています。これらは入力契約の回帰試験であり、実Agentの効率改善が達成された証拠ではありません。各指標で中央値・最小・最大・試行数と改善／悪化／比較不能を返します。有限な大きな測定値の中央値で加算がオーバーフローしないよう計算し、異常な数値・過度に深いJSONはCLIで`blocked`として出力します。品質／安全が未PASS、比較元不足、同条件でない試行、必須シナリオ欠落は効率改善を実証した扱いにしません。悪化指標があれば、他指標が改善しても`needs_review`とします。実Agentの比較結果・受入状態はPlan 07に従います。
 
 反復回数は単に`trial_ref`が別であるだけでは満たさず、`run_ref`と各Skillの実行refも全試行で重複を拒否します。入力JSONは2 MiBを上限とし、重複プロパティやNaN／Infinityを許可しません。これは測定証拠の偽装を防ぐ認証ではなく、実run・品質評価の正本と参照の取得は実測収集側が担当します。

@@ -4024,6 +4024,407 @@ def _runtime_result_entities(
     return [entities[key] for key in sorted(entities)]
 
 
+def _test_case_ready_issues(
+    normalized: dict[str, Any],
+    input_blocks: dict[str, dict[str, Any]],
+    result_blocks: Iterable[tuple[str, dict[str, Any]]],
+    current_result_entities: list[dict[str, Any]],
+    carry_forward_entities: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Check test-case closure and executable content against current evidence."""
+    identity = "test-case-design::artifact:case_structure:all"
+    root = next(
+        (
+            result
+            for result_identity, result in result_blocks
+            if result_identity == identity
+        ),
+        None,
+    )
+    if root is None:
+        return []
+
+    issues: list[dict[str, Any]] = []
+    input_body = input_blocks.get(identity)
+    candidate_input = input_body.get("input") if isinstance(input_body, dict) else None
+    if (
+        isinstance(input_body, dict)
+        and isinstance(input_body.get("metadata"), dict)
+        and input_body["metadata"].get("input_mode") == "direct"
+        and isinstance(candidate_input, dict)
+        and set(candidate_input) == {"normalized"}
+        and isinstance(candidate_input.get("normalized"), dict)
+    ):
+        candidate_input = candidate_input["normalized"]
+    if (
+        not isinstance(input_body, dict)
+        or not isinstance(input_body.get("metadata"), dict)
+        or not isinstance(candidate_input, dict)
+        or canonical_json_text(candidate_input) != canonical_json_text(normalized)
+    ):
+        return [
+            {
+                "issue_type": "ready_test_case_input_mismatch",
+                "blocking": True,
+                "runtime_unit": identity,
+            }
+        ]
+
+    metadata = input_body["metadata"]
+    input_mode = metadata.get("input_mode")
+    current_entities = validate_upstream_entities(metadata)
+    for field, expected_skill, entity_type in (
+        ("coverage_items", "test-condition-design", "ci"),
+        ("environment_requirements", "test-analysis", "environment_requirement"),
+        ("test_data_requirements", "test-condition-design", "test_data_requirement"),
+    ):
+        rows = normalized.get(field, [])
+        if not isinstance(rows, list):
+            issues.append(
+                {
+                    "issue_type": "ready_test_case_input_invalid",
+                    "blocking": True,
+                    "field": field,
+                    "runtime_unit": identity,
+                }
+            )
+            continue
+        for row in rows:
+            if (
+                not isinstance(row, dict)
+                or row.get("schema_version") != ENTITY_SCHEMA_VERSION
+            ):
+                continue
+            entity = validate_machine_entity(row)
+            if (
+                entity["skill"] != expected_skill
+                or entity["entity_type"] != entity_type
+            ):
+                issues.append(
+                    {
+                        "issue_type": "ready_test_case_input_invalid",
+                        "blocking": True,
+                        "field": field,
+                        "runtime_unit": identity,
+                    }
+                )
+                continue
+            current_entities.append(entity)
+
+    source_by_identity: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for entity in current_entities:
+        key = entity_identity(
+            entity["skill"], entity["entity_type"], entity["entity_ref"]
+        )
+        previous = source_by_identity.get(key)
+        if (
+            previous is not None
+            and previous["content_fingerprint"] != entity["content_fingerprint"]
+        ):
+            issues.append(
+                {
+                    "issue_type": "ready_test_case_input_entity_conflict",
+                    "blocking": True,
+                    "entity": list(key),
+                    "runtime_unit": identity,
+                }
+            )
+        source_by_identity[key] = entity
+    current_entities = [source_by_identity[key] for key in sorted(source_by_identity)]
+
+    current_ci_ids = {
+        entity["entity_ref"]
+        for entity in current_entities
+        if entity["skill"] == "test-condition-design" and entity["entity_type"] == "ci"
+    }
+    for row in normalized.get("coverage_items", []):
+        if not isinstance(row, dict):
+            continue
+        if row.get("schema_version") == ENTITY_SCHEMA_VERSION:
+            if row.get("entity_type") == "ci" and isinstance(
+                row.get("entity_ref"), str
+            ):
+                current_ci_ids.add(row["entity_ref"])
+        elif isinstance(row.get("ci_id"), str):
+            current_ci_ids.add(row["ci_id"])
+
+    entities = [*current_result_entities, *carry_forward_entities]
+    case_ci_refs: set[str] = set()
+    disposition_ci_refs: set[str] = set()
+    allowed_handlings = {"対象外", "別テストレベル", "残存リスク", "ブロック中", "重複"}
+    allowed_upstream_entity_types = {
+        "tcn",
+        "ci",
+        "environment_requirement",
+        "test_data_requirement",
+    }
+
+    for entity in entities:
+        if not isinstance(entity, dict) or not isinstance(entity.get("content"), dict):
+            issues.append(
+                {
+                    "issue_type": "ready_test_case_entity_invalid",
+                    "blocking": True,
+                    "runtime_unit": identity,
+                }
+            )
+            continue
+        content = entity["content"]
+        if entity.get("entity_type") == "tc":
+            for field in ("steps", "expected_results"):
+                value = content.get(field)
+                if not isinstance(value, list) or not value:
+                    issues.append(
+                        {
+                            "issue_type": "ready_test_case_content_incomplete",
+                            "blocking": True,
+                            "entity_ref": entity.get("entity_ref"),
+                            "field": field,
+                            "runtime_unit": identity,
+                        }
+                    )
+            ci_refs = content.get("ci_refs")
+            if not isinstance(ci_refs, list) or any(
+                not isinstance(ref, str) for ref in ci_refs
+            ):
+                issues.append(
+                    {
+                        "issue_type": "ready_test_case_ci_refs_invalid",
+                        "blocking": True,
+                        "entity_ref": entity.get("entity_ref"),
+                        "runtime_unit": identity,
+                    }
+                )
+            else:
+                case_ci_refs.update(ref for ref in ci_refs if ref in current_ci_ids)
+        elif entity.get("entity_type") == "disposition":
+            try:
+                normalized_disposition, dependencies = (
+                    normalize_machine_entity_disposition(
+                        content,
+                        current_entities,
+                        allowed_handlings=allowed_handlings,
+                        allowed_upstream_entity_types=allowed_upstream_entity_types,
+                        input_mode=input_mode,
+                    )
+                )
+                upstream = normalized_disposition["upstream_entity"]
+                expected_ref = f"{upstream['entity_type']}:{upstream['entity_ref']}"
+                if (
+                    normalized_disposition != content
+                    or entity.get("entity_ref") != expected_ref
+                    or entity.get("upstream_entity_dependencies") != dependencies
+                ):
+                    raise InvalidInput(
+                        "Disposition Entity does not preserve its canonical references"
+                    )
+                if (
+                    upstream["entity_type"] == "ci"
+                    and upstream["entity_ref"] in current_ci_ids
+                ):
+                    disposition_ci_refs.add(upstream["entity_ref"])
+            except RuntimeErrorBase as exc:
+                issues.append(
+                    {
+                        "issue_type": "ready_test_case_disposition_invalid",
+                        "blocking": True,
+                        "entity_ref": entity.get("entity_ref"),
+                        "runtime_unit": identity,
+                        "message": exc.message,
+                    }
+                )
+
+    for ci_id in sorted(current_ci_ids):
+        closed_by_case = ci_id in case_ci_refs
+        closed_by_disposition = ci_id in disposition_ci_refs
+        if not closed_by_case and not closed_by_disposition:
+            issues.append(
+                {
+                    "issue_type": "ready_coverage_item_not_closed",
+                    "blocking": True,
+                    "ci_id": ci_id,
+                    "runtime_unit": identity,
+                }
+            )
+        elif closed_by_case and closed_by_disposition:
+            issues.append(
+                {
+                    "issue_type": "ready_coverage_item_closed_twice",
+                    "blocking": True,
+                    "ci_id": ci_id,
+                    "runtime_unit": identity,
+                }
+            )
+    return issues
+
+
+def _verified_test_case_result(
+    result: dict[str, Any], completion_issues: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Apply verified CI closure and retain every remaining completion blocker."""
+    if (
+        result.get("runtime_status") != "ok"
+        or result.get("support_status") != "supported"
+        or result.get("runtime_required") is not True
+        or result.get("deterministic_generated") is not True
+        or result.get("result_status") != "unresolved"
+    ):
+        return None
+    payload = result.get("payload")
+    violations = payload.get("violations") if isinstance(payload, dict) else None
+    result_issues = result.get("issues")
+    if not isinstance(violations, list) or not isinstance(result_issues, list):
+        return None
+    blocking_violations = [
+        row
+        for row in violations
+        if isinstance(row, dict) and row.get("blocking") is True
+    ]
+    blocking_issues = [
+        row
+        for row in result_issues
+        if isinstance(row, dict) and row.get("blocking") is True
+    ]
+    closure_violations = [
+        row
+        for row in blocking_violations
+        if row.get("violation_type") == "coverage_item_not_closed"
+    ]
+    closure_issues = [
+        row
+        for row in blocking_issues
+        if row.get("violation_type") == "coverage_item_not_closed"
+    ]
+    violation_ci_ids = [row.get("ci_id") for row in closure_violations]
+    issue_ci_ids = [row.get("ci_id") for row in closure_issues]
+    if any(not isinstance(ci_id, str) for ci_id in [*violation_ci_ids, *issue_ci_ids]):
+        raise InvalidInput("test-case coverage closure CI reference is invalid")
+    closure_projection_matches = sorted(violation_ci_ids) == sorted(
+        issue_ci_ids
+    ) and len(set(violation_ci_ids)) == len(violation_ci_ids)
+    unresolved_closure_ci_ids = {
+        issue.get("ci_id")
+        for issue in completion_issues
+        if issue.get("issue_type")
+        in {
+            "ready_coverage_item_not_closed",
+            "ready_coverage_item_closed_twice",
+        }
+        and isinstance(issue.get("ci_id"), str)
+    }
+
+    finalized = canonicalize(result)
+    finalized_payload = finalized["payload"]
+    finalized_payload["violations"] = list(violations)
+    finalized["issues"] = list(result_issues)
+    if closure_projection_matches:
+        finalized_payload["violations"] = [
+            row
+            for row in finalized_payload["violations"]
+            if not (
+                isinstance(row, dict)
+                and row.get("blocking") is True
+                and row.get("violation_type") == "coverage_item_not_closed"
+                and row.get("ci_id") not in unresolved_closure_ci_ids
+            )
+        ]
+        finalized["issues"] = [
+            row
+            for row in finalized["issues"]
+            if not (
+                isinstance(row, dict)
+                and row.get("blocking") is True
+                and row.get("violation_type") == "coverage_item_not_closed"
+                and row.get("ci_id") not in unresolved_closure_ci_ids
+            )
+        ]
+
+    draft_to_tc = {
+        row.get("draft_key"): row.get("tc_id")
+        for row in finalized_payload.get("test_cases", [])
+        if isinstance(row, dict)
+        and isinstance(row.get("draft_key"), str)
+        and isinstance(row.get("tc_id"), str)
+    }
+    missing_field_by_violation = {
+        "test_case_steps_missing": "steps",
+        "test_case_expected_results_missing": "expected_results",
+    }
+
+    def diagnostic_key(row: dict[str, Any]) -> str:
+        violation_type = row.get("violation_type")
+        entity_ref = row.get("entity_ref")
+        if entity_ref is None and isinstance(row.get("draft_key"), str):
+            entity_ref = draft_to_tc.get(row["draft_key"])
+        field = row.get("field") or missing_field_by_violation.get(violation_type)
+        return canonical_json_text(
+            {
+                "violation_type": violation_type,
+                "ci_id": row.get("ci_id"),
+                "entity_ref": entity_ref,
+                "field": field,
+            }
+        )
+
+    existing_diagnostics = {
+        diagnostic_key(row)
+        for row in finalized_payload["violations"]
+        if isinstance(row, dict)
+    }
+    for issue in completion_issues:
+        if not isinstance(issue, dict) or issue.get("blocking") is not True:
+            continue
+        issue_type = issue.get("issue_type")
+        violation_type = {
+            "ready_coverage_item_not_closed": "coverage_item_not_closed",
+            "ready_coverage_item_closed_twice": "coverage_item_closed_twice",
+            "ready_test_case_ci_refs_invalid": "test_case_ci_refs_invalid",
+            "ready_test_case_disposition_invalid": "test_case_disposition_invalid",
+            "ready_test_case_entity_invalid": "test_case_entity_invalid",
+        }.get(issue_type)
+        field = issue.get("field")
+        if issue_type == "ready_test_case_content_incomplete":
+            violation_type = {
+                "steps": "test_case_steps_missing",
+                "expected_results": "test_case_expected_results_missing",
+            }.get(field, "test_case_content_incomplete")
+        if not isinstance(violation_type, str):
+            violation_type = "test_case_verification_incomplete"
+        diagnostic = {
+            "violation_type": violation_type,
+            "blocking": True,
+        }
+        for field_name in ("ci_id", "entity_ref", "field"):
+            value = issue.get(field_name)
+            if isinstance(value, str):
+                diagnostic[field_name] = value
+        key = diagnostic_key(diagnostic)
+        if key in existing_diagnostics:
+            continue
+        existing_diagnostics.add(key)
+        finalized_payload["violations"].append(diagnostic)
+        finalized["issues"].append(
+            {
+                **diagnostic,
+                "skill": "test-case-design",
+                "runtime_unit_key": result["runtime_unit_key"],
+                "generation_fingerprint": result["generation_fingerprint"],
+                "model_key": result["model_key"],
+                "target_key": None,
+            }
+        )
+
+    remaining_blockers = any(
+        isinstance(row, dict) and row.get("blocking") is True
+        for row in [*finalized_payload["violations"], *finalized["issues"]]
+    )
+    if not remaining_blockers and not completion_issues:
+        finalized["result_status"] = "ready"
+    if canonical_json_text(finalized) == canonical_json_text(result):
+        return None
+    return finalized
+
+
 def _artifact_machine_entity_map(markdown: str) -> dict[str, list[dict[str, Any]]]:
     blocks = extract_machine_blocks(markdown, "Machine Entities", allow_duplicates=True)
     grouped: dict[str, list[dict[str, Any]]] = {}
@@ -6324,6 +6725,56 @@ def verify_runtime_evidence(request: dict[str, Any]) -> dict[str, Any]:
         except RuntimeErrorBase as exc:
             issues.append(
                 {"issue_type": exc.issue_type, "blocking": True, "message": exc.message}
+            )
+    if skill == "test-case-design":
+        try:
+            completion_issues = _test_case_ready_issues(
+                normalized,
+                input_map,
+                result_blocks,
+                current_result_entities,
+                carry_rows,
+            )
+            root_identity = "test-case-design::artifact:case_structure:all"
+            root_result = next(
+                (
+                    result
+                    for result_identity, result in result_blocks
+                    if result_identity == root_identity
+                ),
+                None,
+            )
+            if root_result is not None and root_result.get("result_status") == "ready":
+                issues.extend(completion_issues)
+            elif root_result is not None:
+                finalized = _verified_test_case_result(root_result, completion_issues)
+                if finalized is not None and not issues:
+                    pair_issues = _validate_runtime_pair(
+                        skill,
+                        root_identity,
+                        input_map[root_identity],
+                        finalized,
+                        normalized=normalized,
+                    )
+                    if pair_issues:
+                        issues.extend(pair_issues)
+                    else:
+                        result_blocks = [
+                            (
+                                result_identity,
+                                finalized
+                                if result_identity == root_identity
+                                else result,
+                            )
+                            for result_identity, result in result_blocks
+                        ]
+        except RuntimeErrorBase as exc:
+            issues.append(
+                {
+                    "issue_type": "ready_test_case_revalidation_failed",
+                    "blocking": True,
+                    "message": exc.message,
+                }
             )
     if not previous_state_rows:
         try:

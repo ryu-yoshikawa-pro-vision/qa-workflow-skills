@@ -55,6 +55,53 @@ class CiSecurityContractTests(unittest.TestCase):
                     with self.subTest(workflow=workflow_path.name, job=job_id):
                         self.assertNotIn("permissions", job)
 
+    def test_semantic_evals_keep_jobs_and_single_event_coverage(self) -> None:
+        semantic = load_yaml(
+            ROOT / ".github" / "workflows" / "semantic-output-evals.yml"
+        )
+        deterministic = load_yaml(
+            ROOT / ".github" / "workflows" / "deterministic-output-evals.yml"
+        )
+        agent_validation = load_yaml(
+            ROOT / ".github" / "workflows" / "validate-skills.yml"
+        )
+        self.assertEqual(semantic["name"], "Validate Semantic Output Evals")
+        self.assertEqual(deterministic["name"], "Validate Deterministic Output Evals")
+        self.assertEqual(agent_validation["name"], "Validate Agent Skills")
+        self.assertEqual(semantic.get("on"), deterministic.get("on"))
+        self.assertEqual(semantic.get("on"), agent_validation.get("on"))
+        self.assertIn("semantic-output-evals", semantic["jobs"])
+        self.assertIn("deterministic-output-evals", deterministic["jobs"])
+        self.assertIn("validate", agent_validation["jobs"])
+
+        semantic_commands = [
+            line.strip()
+            for step in semantic["jobs"]["semantic-output-evals"]["steps"]
+            for line in step.get("run", "").splitlines()
+            if line.strip()
+        ]
+        expected_commands = [
+            "python -m compileall -q scripts/skills/evals/semantic",
+            "python -m compileall -q tests/skills/evals/semantic",
+            "python scripts/skills/evals/semantic/validate.py",
+            "python -m unittest discover -s scripts/skills/evals/semantic/tests -v",
+            "python -m unittest discover -s tests/skills/evals/semantic -v",
+        ]
+        for command in expected_commands:
+            self.assertEqual(semantic_commands.count(command), 1, command)
+
+        for workflow, job_id in (
+            (deterministic, "deterministic-output-evals"),
+            (agent_validation, "validate"),
+        ):
+            duplicate_commands = [
+                line.strip()
+                for step in workflow["jobs"][job_id]["steps"]
+                for line in step.get("run", "").splitlines()
+                if line.strip()
+            ]
+            self.assertFalse(set(expected_commands) & set(duplicate_commands))
+
     def test_dependabot_updates_actions_and_pip_without_version_prs(self) -> None:
         config = load_yaml(ROOT / ".github" / "dependabot.yml")
         self.assertIsInstance(config, dict)

@@ -22,11 +22,17 @@ description: 確定済みのTest Conditionや観点を、前提・データ・�
 
 `case_structure`は、currentなTCN / CIと現在有効な仕様根拠から、独立して実施できるテストケース構造を生成します。ケースID、coverage item、test data requirement、前提・手順・観測・期待結果・根拠をstable IDで追跡し、秘密値を出力へ複製しません。semantic itemが不足するケースは実行可能ケースとしてcompleteにせず、未解決・ブロック中・対象外の扱いを保持します。
 
+`ready`は生成器のstatus・issue配列だけで確定しません。最終runtime evidence gateはcanonical inputとcandidateのMachine Entityを照合し、current CIがケースまたは扱いのどちらか一方へ閉じていること、active caseに手順と期待結果があることを独立確認します。partial rerunでは、同一系列のprevious artifactからruntime freshnessとscopeを検証してcarryしたcase / dispositionだけを閉鎖証拠に加えます。前回ID stateだけではclosureを補いません。
+
+生成器がscope外CIのclosureを確認できず`unresolved`にした場合も、verificationでcarry全体と全current CIの閉鎖が確認できたときだけ、既存`current_structure_state.runtime_results`へclosure違反だけを除いた最終result projectionが返ります。他のblocking issueや手順 / 期待結果不足は残し、`ready`へ昇格しません。最終artifactのMachine Runtime Resultにはこの返却projectionのresult object全体をそのまま使い、statusだけを手で変更しません。そのartifactを同じpartial rerun条件で再verifyし、返却`current_structure_state`を下流workflowへ渡します。
+
+扱いが`重複`の場合、Machine Entityの`covered_by_entity` objectとそのdependencyを保持し、文字列だけへ変換しません。通常出力の「理由 / 根拠」欄には`カバー先: <stable entity ref>`を示します。実体のidentityとfingerprintはMachine Entityを正本とし、文章欄を別の参照元として扱いません。
+
 Machine Runtime Input / Resultは入力・model・generation・implementation fingerprintとupstream Entity fingerprintを持ち、`runtime_status=ok`かつ`result_status=ready`、`freshness_status=current`、`deterministic_generated=true`の結果だけを通常のケース生成へ使います。実行時のPASS / FAILはケース設計の期待結果を置き換えません。
 
 ### 最終runtime evidence gate
 
-最終成果物の直前にSkill-local `scripts/runtime_contract.py`の`operation=verify_runtime_evidence`へ、実際に使用したcanonical normalized inputとcandidate成果物全文、固定booleanの`partial_rerun`を渡します。full buildでは`partial_rerun=false`かつ`previous_artifact_markdown=null`、partial rerunではscope外primary Entityの有無にかかわらず`partial_rerun=true`と同一成果物系列の直前artifact全文を渡します。Disposition-onlyのscope外Entityもpreviousから検証するためです。判定やprevious Entity配列を手組みしません。返却`valid=true`の場合だけ完成として返し、`valid=false`は既存の最大1回の局所修正・最終確認契約へ統合し、未解決なら完成扱いしません。
+最終成果物の直前にSkill-local `scripts/runtime_contract.py`の`operation=verify_runtime_evidence`へ、実際に使用したcanonical normalized inputとcandidate成果物全文、固定booleanの`partial_rerun`を渡します。full buildでは`partial_rerun=false`かつ`previous_artifact_markdown=null`、partial rerunではscope外primary Entityの有無にかかわらず`partial_rerun=true`と同一成果物系列の直前artifact全文を渡します。Disposition-onlyのscope外Entityもpreviousから検証するためです。判定やprevious Entity配列を手組みしません。初回verificationで`current_structure_state.runtime_results`がcandidateと異なる場合は、返却されたresult object全体をcandidateへ適用して再verifyし、最終candidateに対する返却`valid=true`の場合だけ完成として返します。`valid=false`は既存の最大1回の局所修正・最終確認契約へ統合し、未解決なら完成扱いしません。
 
 ## インターフェース
 

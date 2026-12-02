@@ -69,7 +69,7 @@ Agent Skills Specificationは共通Skill-to-Skill呼び出しAPIを規定しま�
 
 | 工程固有ロジック                                            | 担当Skill                    |
 | ----------------------------------------------------------- | ---------------------------- |
-| 案件Project Context / 成果物配置・編集方針の合意            | `project-context`            |
+| 案件共通のQA意味情報・DEC/ASMの管理                         | `project-context`            |
 | 単一sourceから中立signalを抽出・訂正・再利用                | `context-signal-audit`       |
 | 複数workflowの横断法則・差異条件・候補run                   | `context-rule-synthesis`     |
 | 製品機能ID / 情報源母集団 / 開発差分分類                    | `feature-analysis`           |
@@ -220,7 +220,7 @@ Explorationは未知領域のCharterベース探索、Investigationは既存owne
 - 新規・改修のテスト設計を要求する場合だけ、仕様根拠、Risk、TR、TCN、TC、coverage等の該当契約を要求します。
 - E2Eを要求する場合だけ、E2E実行・分析・報告・cleanupの該当契約を確認します。
 - Regressionは`regression-testing`、Exploration / Investigationは`exploratory-testing`、QA Knowledgeは`qa-knowledge`の完了条件を正本とします。
-- 案件配置・機能ID・QA要求・方式・計画・E2E選定・欠陥・統合報告・活動評価は各担当Skillの完了条件を正本とします。機械検証対象に登録されたowner scopeはowner verifierで検証します。意味判断だけのSkillは`semantic_scopes`として記録し、generic owner verifierが未登録という理由だけで完了を妨げません。
+- Project Contextの意味情報・DEC/ASM、機能ID、QA要求・方式・計画、E2E選定、欠陥、統合報告、活動評価は各担当Skillの完了条件を正本とします。機械検証対象に登録されたowner scopeはowner verifierで検証します。意味判断だけのSkillは`semantic_scopes`として記録し、generic owner verifierが未登録という理由だけで完了を妨げません。
 
 要求された分析・報告と安全なcleanupが完了し、追加修正が要求されていなければ、FAILを含む実行結果でも完了できます。
 
@@ -292,7 +292,7 @@ WCAG canonical Plan、evaluation inputs、scope/source refs、criteria、current
 - 有効なテスト条件 / カバレッジ項目がありケースだけ作る → `test-case-design`
 - 成果物チェーンの抜け・閉鎖性を見る → `coverage-analysis`
 - 成果物を重大度付きで独立レビューする → `adversarial-review`
-- 新規案件・成果物配置の変更 → `project-context`
+- 案件共通のQA目的・用語・業務ルール・環境制約・決定・仮定を整理または更新する → `project-context`
 - PR / merge / release / 資料改版から機能IDと変更分類を更新する → `feature-analysis`
 - QA活動の目的・品質目標を定める → `test-requirements-analysis`。有効なQA要求があり方式だけ決める → `test-architecture-design`。有効な要求・方式があり計画・進捗だけ扱う → `test-management`
 - E2E自動化対象を選ぶ → `e2e-test-selection`
@@ -398,7 +398,7 @@ adversarial-review
 - 複数方式の横断集計・取得完全性 → `test-reporting`。元結果の再判定はしない
 - QA活動の評価・改善の採用 / 効果測定 → `test-evaluation`。採用された改善の正本改版は各正本ownerへ戻す
 - 機能ID・情報源母集団・開発差分分類 → `feature-analysis`
-- Project Contextの配置・編集方針・stable key → `project-context`
+- Project ContextのQA意味情報・DEC/ASM stable key・履歴 → `project-context`
 
 レビューSkill自身や`qa-workflow`が担当層を直接再設計しません。
 

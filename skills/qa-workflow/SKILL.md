@@ -16,7 +16,7 @@ description: 「既存Playwright testを修正して」や既存TCをPlaywright�
 7. 案件固有情報を新規整理する場合は必要に応じて`assets/project-context-template.md`を利用できます。
 8. ワークフロー状態を明示する必要がある場合だけ`assets/workflow-state-template.md`を使用します。
 9. 同一Skillを複数用途で使う場合は、状態を`Skill + 対象 / 実行範囲`で識別し、開始・最終・再開の対象も正規値で保持します。
-10. 案件配置・機能ID・QA要求・方式・計画・欠陥・統合報告・活動評価は各担当Skillへroutingし、本Skillで工程固有の判断をしません。`workflow_runtime.py`は機械検証が必要な登録scopeだけを検証します。その他のscopeは担当Skillの実成果物・意味上の完了条件をqa-workflowが元依頼と照合し、未登録を理由に一律blockedへしません。
+10. Project ContextのQA意味情報・DEC/ASM、機能ID、QA要求・方式・計画、欠陥・統合報告・活動評価は各担当Skillへroutingし、本Skillで工程固有の判断をしません。`workflow_runtime.py`は機械検証が必要な登録scopeだけを検証します。その他のscopeは担当Skillの実成果物・意味上の完了条件をqa-workflowが元依頼と照合し、未登録を理由に一律blockedへしません。
 11. E2E固有のlocator、Playwrightコード、実行command、原因分析、報告再解釈は担当E2E Skillへ委譲します。本SkillはE2Eを要求しない既存経路も維持します。
 12. ワークフロー完了と全E2EテストPASSを同一視しません。必要な実行・分析・報告・cleanup確認・再検証が完了しているかで判定します。
 13. 最終出力前に、入力・停止条件・成果物を本Skillの契約に照らして確認します。明白かつ局所的で工程固有判断の不要な違反のみ1回修正し、修正箇所も再確認します。根拠不足や他Skill固有の問題は補完せず既存停止・ブロック・ルーティングに従います。残存違反は完了扱いせず制約を示し、自己検証の経緯・回数は出力しません。
@@ -93,7 +93,7 @@ Context A/Bを必須scopeとして使うときは、元の要求・対象・範�
 
 | 工程固有ロジック                                          | 担当Skill                     |
 | --------------------------------------------------------- | ----------------------------- |
-| 案件Project Context / 成果物配置・編集方針の合意          | `project-context`             |
+| 案件共通のQA意味情報・DEC/ASMの管理                       | `project-context`             |
 | 単一sourceから中立signalを抽出・訂正                      | `context-signal-audit`        |
 | 横断法則・差異条件の分析と候補run                         | `context-rule-synthesis`      |
 | 製品機能ID / 情報源母集団 / 開発差分分類                  | `feature-analysis`            |

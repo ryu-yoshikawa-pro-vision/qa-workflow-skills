@@ -35,26 +35,57 @@ def _normalize_branch(name: str) -> str:
     return value.rstrip("/").casefold()
 
 
-def _remote_default_branch(repo: Path, remote: str) -> str | None:
-    # Local remote-tracking HEAD only; absent when the clone never recorded it.
-    process = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(repo),
-            "symbolic-ref",
-            "--short",
-            "refs/remotes/" + remote + "/HEAD",
-        ],
-        capture_output=True,
-        check=False,
-        timeout=30,
-    )
-    if process.returncode:
-        return None
-    short = process.stdout.decode("utf-8", "strict").strip()
-    prefix = remote + "/"
-    return short[len(prefix) :] if short.startswith(prefix) else None
+def _verify_remote_endpoint(repo: Path, remote: str) -> None:
+    # A remote may advertise a separate push URL. Require one identical,
+    # fully-expanded fetch and push endpoint before using the remote name for
+    # preflight, publication, and readback.
+    fetch_output = _git_bytes(repo, "remote", "get-url", "--all", remote)
+    push_output = _git_bytes(repo, "remote", "get-url", "--push", "--all", remote)
+    try:
+        fetch_urls = fetch_output.decode("utf-8", "strict").splitlines()
+        push_urls = push_output.decode("utf-8", "strict").splitlines()
+    except UnicodeDecodeError as exc:
+        raise PublishError("remote_endpoint_invalid") from exc
+    if (
+        len(fetch_urls) != 1
+        or len(push_urls) != 1
+        or not fetch_urls[0]
+        or fetch_urls[0] != fetch_urls[0].strip()
+        or fetch_urls != push_urls
+    ):
+        raise PublishError("remote_endpoint_mismatch")
+
+
+def _remote_default_branch(repo: Path, remote: str) -> str:
+    _verify_remote_endpoint(repo, remote)
+    output = _git_bytes(repo, "ls-remote", "--symref", remote, "HEAD")
+    symrefs: list[str] = []
+    head_objects: list[str] = []
+    for line in output.decode("utf-8", "strict").splitlines():
+        fields = line.split("\t")
+        if len(fields) != 2 or fields[1] != "HEAD":
+            raise PublishError("remote_default_branch_invalid")
+        value = fields[0]
+        if value.startswith("ref: "):
+            ref = value[len("ref: ") :]
+            prefix = "refs/heads/"
+            if not ref.startswith(prefix):
+                raise PublishError("remote_default_branch_invalid")
+            branch = ref[len(prefix) :]
+            if not branch:
+                raise PublishError("remote_default_branch_invalid")
+            try:
+                _git(repo, "check-ref-format", "--branch", branch)
+            except PublishError as exc:
+                raise PublishError("remote_default_branch_invalid") from exc
+            symrefs.append(branch)
+        else:
+            if not HEX_SHA.fullmatch(value):
+                raise PublishError("remote_default_branch_invalid")
+            head_objects.append(value)
+    if len(symrefs) != 1 or len(head_objects) != 1:
+        raise PublishError("remote_default_branch_unavailable")
+    return symrefs[0]
 
 
 def _git_bytes(repo: Path, *args: str) -> bytes:
@@ -110,9 +141,7 @@ def publish(
         raise PublishError("invalid_commit")
     _git(repo, "check-ref-format", "--branch", branch)
     protected = {_normalize_branch(name) for name in DEFAULT_BRANCH_NAMES}
-    default_branch = _remote_default_branch(repo, remote)
-    if default_branch is not None:
-        protected.add(_normalize_branch(default_branch))
+    protected.add(_normalize_branch(_remote_default_branch(repo, remote)))
     if _normalize_branch(branch) in protected:
         raise PublishError("protected_or_default_branch_refused")
     if not allowed_prefixes or not isinstance(prior_content_hashes, dict):

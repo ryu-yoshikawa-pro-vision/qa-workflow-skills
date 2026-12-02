@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 from scripts.skills.evals.deterministic.markdown_parser import find_table, parse_tables
 from scripts.skills.evals.deterministic.result import EvalResult
@@ -109,7 +110,9 @@ def validate(text: str, expected: dict, eval_id: str) -> EvalResult:
         "item IDs use the stable ITEM namespace",
         evidence=invalid_ids or None,
     )
-    duplicates = sorted({value for value in item_ids if item_ids.count(value) > 1})
+    duplicates = sorted(
+        value for value, count in Counter(item_ids).items() if count > 1
+    )
     result.add(
         "ITEM-D002",
         not duplicates,
