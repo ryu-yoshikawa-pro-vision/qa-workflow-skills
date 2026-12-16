@@ -10,6 +10,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
+from urllib.parse import quote
 
 
 class ContractError(ValueError):
@@ -122,7 +123,11 @@ def preflight(request: dict[str, Any]) -> dict[str, Any]:
 
 
 def _test_key(
-    path: Any, title_path: Any, *, vitest_root: bool = False
+    path: Any,
+    title_path: Any,
+    *,
+    vitest_root: bool = False,
+    reporter_format: str | None = None,
 ) -> tuple[str, tuple[str, ...]]:
     path = _relative(path)
     if not isinstance(title_path, list) or not title_path:
@@ -134,7 +139,13 @@ def _test_key(
         titles.pop(0)
     if not titles:
         raise ContractError("invalid_title_path")
-    return path, tuple(_required_str(x, "title") for x in titles)
+    for title in titles:
+        if reporter_format == "vitest-json" and isinstance(title, str):
+            # Ignore only LF/CRLF during validation. Match the original strings,
+            # including the distinction between a newline and a literal "\n".
+            title = title.replace("\r\n", " ").replace("\n", " ")
+        _required_str(title, "title")
+    return path, tuple(titles)
 
 
 def _report_path(value: Any, repo_root: str | None) -> str:
@@ -173,8 +184,9 @@ def reconcile_vitest(
     repo_root: str | None = None,
     project_name: str | None = None,
     project_verified: bool = False,
+    reporter_format: str = "vitest-json",
 ) -> dict[str, Any]:
-    """Compare an exact selected test population to Vitest JSON reporter output.
+    """Compare the selected test population to Vitest or Jest JSON reporter output.
 
     This does not attest to the actual run, retry history, or a TC PASS.
     """
@@ -199,7 +211,15 @@ def reconcile_vitest(
         _required_str(project_name, "project_name")
     elif project_name is not None:
         raise ContractError("unexpected_vitest_project")
-    wanted = Counter(_test_key(t.get("path"), t.get("title_path")) for t in selected)
+    if reporter_format not in ("vitest-json", "jest-json"):
+        raise ContractError("unsupported_reporter_format")
+    allowed_statuses = {"passed", "failed", "pending", "todo", "disabled"}
+    if reporter_format == "vitest-json":
+        allowed_statuses.add("skipped")
+    wanted = Counter(
+        _test_key(t.get("path"), t.get("title_path"), reporter_format=reporter_format)
+        for t in selected
+    )
     raw: list[dict[str, Any]] = []
     failed_suites_without_tests: list[str] = []
     inconsistent_suites: list[str] = []
@@ -234,10 +254,13 @@ def reconcile_vitest(
             ):
                 raise ContractError("invalid_report_assertion")
             key = _test_key(
-                path, [*case["ancestorTitles"], case.get("title")], vitest_root=True
+                path,
+                [*case["ancestorTitles"], case.get("title")],
+                vitest_root=True,
+                reporter_format=reporter_format,
             )
             status = case.get("status")
-            if status not in {"passed", "failed", "pending", "todo", "disabled"}:
+            if status not in allowed_statuses:
                 raise ContractError("unknown_vitest_status")
             raw.append({"key": key, "raw_status": status})
     seen = Counter(r["key"] for r in raw)
@@ -246,7 +269,7 @@ def reconcile_vitest(
         "numTotalTests": len(raw),
         "numPassedTests": statuses["passed"],
         "numFailedTests": statuses["failed"],
-        "numPendingTests": statuses["pending"] + statuses["disabled"],
+        "numPendingTests": sum(statuses[s] for s in ("pending", "disabled", "skipped")),
         "numTodoTests": statuses["todo"],
     }
     # Official Vitest 4 / Jest JSON contains global success and every test
@@ -839,8 +862,8 @@ _FINAL_RUNNER_OUTCOMES = {
 _CLEANUP_STATUS = {"not_required": "対象なし", "success": "成功"}
 
 
-def regression_source_execution(result: dict[str, Any]) -> dict[str, Any]:
-    """Project a runner manifest to the Regression source execution contract.
+def _runner_projection(result: dict[str, Any]) -> dict[str, Any]:
+    """Project process-level evidence shared by Regression and test reporting.
 
     The projection never upgrades evidence: an unverified start, incomplete raw
     capture, a non-terminated process tree, a dirty workspace or fixture-only
@@ -918,23 +941,45 @@ _REPORT_STATE = {
     "passed": "PASS",
     "failed": "FAIL",
     "pending": "SKIP",
+    "disabled": "SKIP",
     "skipped": "SKIP",
     "todo": "SKIP",
     "not_collected": "未実行",
 }
 
 
+def regression_source_execution(result: dict[str, Any]) -> dict[str, Any]:
+    """The whole selected route must have started, not just its runner."""
+    projected = _runner_projection(result)
+    last = result["attempts"][-1]
+    reconciliation = last.get("reconciliation")
+    if result.get("reporter_format") or reconciliation is not None:
+        rows = (
+            reconciliation.get("results") if isinstance(reconciliation, dict) else None
+        )
+        if not rows or any(
+            _REPORT_STATE.get(row["runner_status"]) in {"SKIP", "未実行"}
+            for row in rows
+        ):
+            # 収集完全でも一部未実行なら、route全体の実開始・確定に使わない。
+            # process開始・生のoutcome・証跡と個別testの実績は保持する。
+            source = projected["source_execution"]
+            source["actual_start_confirmed"] = False
+            source["result_finalized"] = False
+    return projected
+
+
 def reporting_records(result: dict[str, Any]) -> dict[str, Any]:
     """Project individual test results of one runner manifest to report records.
 
-    ``unit_ref`` is ``<path>::<title > path>``. A result is reported as finalized
-    only when the same conditions as ``regression_source_execution`` hold
+    Named Playwright projects qualify the usual ``<path>::<title > path>``.
+    Individual results use the process evidence, not aggregate route completion
     (verified start, complete raw collection, closed process tree, a final
     outcome, not fixture evidence); otherwise the test stays "判定不能" /
     non-final so it can never raise a pass rate. Ambiguous or unknown runner
     statuses are "判定不能", never PASS.
     """
-    projected = regression_source_execution(result)["source_execution"]
+    projected = _runner_projection(result)["source_execution"]
     attempts = result["attempts"]
     last = attempts[-1]
     reconciliation = last.get("reconciliation")
@@ -948,14 +993,7 @@ def reporting_records(result: dict[str, Any]) -> dict[str, Any]:
         declared = result.get("declared_selected")
         if not isinstance(declared, list) or not declared:
             raise ContractError("individual_results_required")
-        rows = [
-            {
-                "path": item["path"],
-                "title_path": item["title_path"],
-                "runner_status": "uncollected",
-            }
-            for item in declared
-        ]
+        rows = [{**item, "runner_status": "uncollected"} for item in declared]
     started_at = last.get("started_at")
     executed_at = (
         datetime.fromtimestamp(started_at, timezone.utc).isoformat()
@@ -967,7 +1005,18 @@ def reporting_records(result: dict[str, Any]) -> dict[str, Any]:
     for row in rows:
         title = " > ".join(row["title_path"])
         unit_ref = f"{row['path']}::{title}"
-        state = _REPORT_STATE.get(row["runner_status"], "判定不能")
+        project = row.get("project_name") or "default"
+        status = row["runner_status"]
+        state = _REPORT_STATE.get(status, "判定不能")
+        if result.get("reporter_format") == "playwright-json":
+            if project != "default":
+                unit_ref = f"project:{quote(project, safe='')}::{unit_ref}"
+            # expectedは期待失敗も含み、unexpectedは予期しない成功も含む。
+            observed = {a["status"] for a in row.get("attempt_results", [])}
+            if status == "unexpected" and observed & {"failed", "timedOut", "passed"}:
+                state = "FAIL"
+            elif status == "expected" and observed == {"passed"}:
+                state = "PASS"
         if not projected["actual_start_confirmed"]:
             state = "未実行"
         elif not final and state in {"PASS", "FAIL"}:

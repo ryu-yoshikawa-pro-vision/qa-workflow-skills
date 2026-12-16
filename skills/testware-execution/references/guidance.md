@@ -19,7 +19,8 @@
 
 - 固定source commit、repo相対path、suite／title path、実効filterと選択集合で個別testを照合する。ファイル移動や改名、同じtitle、パラメータ化testでは旧版へ自動対応しない。
 - `contract.reconcile_vitest()`はVitest JSON reporterの選択集合を照合する。reporter中の絶対pathは渡された検証済みrepo rootとの一致を確認して正規化する。suite statusと個別assertion statusの矛盾・集計不一致は取得完全としない。
-- selection_verifiedは実コマンドと列挙完全性の証拠があるときだけtrueとする。重複名の解決不能、missing、unplanned、partial selectionは全件取得・全PASSとしない。
+- `vitest-json`のsuite・title内のLFとCRLFはそのまま照合し、文字列`\n`や空白に置換しない。`skipped`は`numPendingTests`に含め、個別の結果は`skipped`のまま残す。
+- selection_verifiedは実コマンドと列挙完全性の証拠があるときだけtrueとする。Vitest 4の`vitest list --json`にはskip／todoが含まれない場合があるため、事前に対象testwareと突き合わせ、実結果から選択集合を補完しない。重複名の解決不能、missing、unplanned、partial selectionは全件取得・全PASSとしない。
 - retry/attemptをJSON reporterが提供しない場合、attemptの取得完全性は不明と記録する。1件の最終statusを複数attemptへ捏造しない。raw passedはassertion品質やTC合格を証明しない。
 - Vitestのtest-control境界を一般HTTP APIの受入証拠に使わない。独立HTTP fixtureと実製品の結果を分けて保管する。
 

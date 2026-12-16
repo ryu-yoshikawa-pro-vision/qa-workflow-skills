@@ -421,11 +421,18 @@ class ActualRunnerTests(unittest.TestCase):
             summary = json.loads(stdout)
             manifest_path = Path(summary["artifact_directory"]) / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            self.assertTrue(manifest["attempts"][0]["interrupted"])
-            self.assertEqual(manifest["attempts"][0]["cleanup_state"], "success")
-            self.assertEqual(
-                manifest["attempts"][0]["process_tree_state"], "terminated"
+            attempt = manifest["attempts"][0]
+            self.assertTrue(attempt["interrupted"])
+            self.assertFalse(attempt["timeout"])
+            # After SIGKILL the subreaper may still need to reap a worker before cleanup.
+            self.assertIn(
+                attempt["process_tree_state"], {"terminated", "lingering_terminated"}
             )
+            self.assertEqual(attempt["cleanup_state"], "success")
+            self.assertEqual(attempt["cleanup"]["return_code"], 0)
+            self.assertEqual(attempt["cleanup"]["process_tree_state"], "terminated")
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(attempt["pid"], 0)
             self.assertFalse(Path("/proc", marker.read_text(encoding="utf-8")).exists())
             self.assertEqual(manifest["outcome"], "blocked_cleanup_or_timeout")
         finally:
@@ -559,7 +566,7 @@ class ActualRunnerTests(unittest.TestCase):
                     "assertionResults": [
                         {
                             "ancestorTitles": ["suite"],
-                            "title": "one",
+                            "title": "row 1\nrow 2",
                             "status": "passed",
                         }
                     ],
@@ -577,7 +584,7 @@ class ActualRunnerTests(unittest.TestCase):
             kind="vitest",
         )
         plan["selected"] = [
-            {"path": "tests/sample.test.ts", "title_path": ["suite", "one"]}
+            {"path": "tests/sample.test.ts", "title_path": ["suite", "row 1\nrow 2"]}
         ]
         plan["testware_ref"] = "fixture:sample-suite"
         plan["testware_revision"] = self.sha
@@ -591,6 +598,19 @@ class ActualRunnerTests(unittest.TestCase):
         self.assertTrue(reconciliation["collection_complete"])
         self.assertIsNone(reconciliation["results"][0]["tc_verdict"])
         self.assertEqual(artifact["attempts"][0]["result_collection"], "complete")
+
+        for kind, fmt in (
+            ("component", "jest-json"),
+            ("playwright-api", "playwright-json"),
+            ("batch", "case-json"),
+        ):
+            with self.subTest(reporter_format=fmt):
+                code, summary, evidence = self.call(
+                    {**plan, "runner_kind": kind, "reporter_format": fmt}
+                )
+                self.assertEqual(code, 2)
+                self.assertEqual(summary["reason"], "invalid_selected_test")
+                self.assertIsNone(evidence)
 
         # JSON has no per-test project identity. Single-project selection
         # requires an exact reviewed --project filter; multiple projects block.
@@ -644,7 +664,7 @@ class ActualRunnerTests(unittest.TestCase):
         )
         self.assertIsNone(evidence)
         plan["selected"] = [
-            {"path": "tests/sample.test.ts", "title_path": ["suite", "one"]}
+            {"path": "tests/sample.test.ts", "title_path": ["suite", "row 1\nrow 2"]}
         ]
 
         # Missing official global success must not turn a zero-exit process
@@ -831,7 +851,28 @@ class ActualRunnerTests(unittest.TestCase):
         self.assertEqual(artifact["outcome"], "incomplete")
         self.assertFalse(artifact["collection_verified"])
 
-    def test_playwright_native_json_report_reconciles_api_only_tests(self):
+    def playwright_plan(
+        self, projects=("api",), *, skipped=False, outcomes=None, exit_code=0
+    ):
+        if outcomes is None:
+            expected = "skipped" if skipped else "passed"
+            status = "skipped" if skipped else "expected"
+            outcomes = dict.fromkeys(projects, (expected, status, [expected]))
+        tests = []
+        stats = {"expected": 0, "unexpected": 0, "flaky": 0, "skipped": 0}
+        for project, (expected, status, attempts) in outcomes.items():
+            stats[status] += 1
+            tests.append(
+                {
+                    "projectName": project,
+                    "expectedStatus": expected,
+                    "status": status,
+                    "results": [
+                        {"status": value, "retry": i}
+                        for i, value in enumerate(attempts)
+                    ],
+                }
+            )
         report = {
             "config": {
                 "version": "playwright-json-fixture",
@@ -844,26 +885,19 @@ class ActualRunnerTests(unittest.TestCase):
                         {
                             "file": "tests/contracts/api.spec.ts",
                             "title": "returns contract body",
-                            "tests": [
-                                {
-                                    "projectName": "api",
-                                    "expectedStatus": "passed",
-                                    "status": "expected",
-                                    "results": [{"status": "passed", "retry": 0}],
-                                }
-                            ],
+                            "tests": tests,
                         }
                     ],
                 }
             ],
             "errors": [],
-            "stats": {"expected": 1, "unexpected": 0, "flaky": 0, "skipped": 0},
+            "stats": stats,
         }
         command = (
             "import os,pathlib;"
             "pathlib.Path(os.environ['PLAYWRIGHT_JSON_OUTPUT_FILE']).write_text("
             + repr(json.dumps(report))
-            + ",encoding='utf-8')"
+            + f",encoding='utf-8');raise SystemExit({exit_code})"
         )
         plan = self.plan(
             [sys.executable, "-c", command],
@@ -879,15 +913,19 @@ class ActualRunnerTests(unittest.TestCase):
                     {
                         "path": "tests/contracts/api.spec.ts",
                         "title_path": ["returns contract body"],
-                        "project_name": "api",
+                        "project_name": project,
                     }
+                    for project in outcomes
                 ],
                 "selection_verified": True,
                 "selection_evidence_ref": "fixture:selection",
                 "planned_scope_ref": "fixture:scope",
             }
         )
-        code, _, artifact = self.call(plan)
+        return plan
+
+    def test_playwright_native_json_report_reconciles_api_only_tests(self):
+        code, _, artifact = self.call(self.playwright_plan())
         self.assertEqual(code, 0)
         self.assertEqual(artifact["reporter_format"], "playwright-json")
         self.assertTrue(Path(artifact["attempts"][0]["raw_report_ref"]).is_file())

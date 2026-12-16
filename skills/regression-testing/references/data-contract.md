@@ -64,6 +64,8 @@ TCに対応する非E2Eの自動／runner実行は、`required_routes`へ`route_
 
 `manual` / `e2e` routeのcleanup既定値は旧形式の互換のため変更しません。`testware-execution`のrunner manifestは項目名が異なるため（`testware_revision`・`run_ref`・`collection_verified`・`cleanup_state`等）、PR #22で照合し、`skills/testware-execution/scripts/contract.py::regression_source_execution()`がこの契約へ投影します。投影しないmanifestをsource executionとして渡した場合は実開始・結果確定を確認できず、routeを実行済みにしません（`tests/skills/runtime/test_testware_regression_handoff.py`）。
 
+個別reporterを使う場合、`start_state`はrunnerプロセスの開始、`raw_capture_complete`は結果の取得完全性です。routeの選択集合にSKIP（pending / disabled / skipped / todo）や未収集があれば、集合全体の`actual_start_confirmed`と`result_finalized`はfalseにします。TC・必須補助とも、そのrouteを実行済み・完了にしません。個別のPASS / FAILはtest-reportingへそのまま渡し、routeの`source_result`にもrunnerの元のoutcomeを保持します。
+
 ## TCなし補助testwareの実施義務
 
 Runの`auxiliary_routes[]`各entryは`testware_ref`、`executor_owner`（`e2e-test-execution` / `testware-execution`）、`implementation_revision`、`selection_basis`、`completion_required`（真偽値）、`execution_ref`を持ちます。
