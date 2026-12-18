@@ -196,6 +196,77 @@ class VitestTests(unittest.TestCase):
                 selection_verified=True,
             )
 
+    def test_vitest_multiline_titles_keep_exact_identity(self):
+        suite = "input\nrecords"
+        titles = ["id\nid", r"id\nid", "id\r\nid"]
+        selected = [
+            {"path": "a.test.ts", "title_path": [suite, title]} for title in titles
+        ]
+        report = {
+            "success": True,
+            "numTotalTests": 3,
+            "numPassedTests": 3,
+            "numFailedTests": 0,
+            "numPendingTests": 0,
+            "numTodoTests": 0,
+            "testResults": [
+                {
+                    "name": "a.test.ts",
+                    "status": "passed",
+                    "assertionResults": [
+                        {"ancestorTitles": ["", suite], "title": t, "status": "passed"}
+                        for t in reversed(titles)
+                    ],
+                }
+            ],
+        }
+        kwargs = dict(
+            selected=selected,
+            report=report,
+            source_revision="sha",
+            raw_ref="raw",
+            selection_verified=True,
+        )
+        result = contract.reconcile_vitest(**kwargs)
+        self.assertTrue(result["collection_complete"])
+        self.assertEqual(
+            [r["title_path"] for r in result["results"]],
+            [[suite, title] for title in titles],
+        )
+        selected[0]["title_path"][-1] = "id id"
+        mismatch = contract.reconcile_vitest(**kwargs)
+        self.assertFalse(mismatch["collection_complete"])
+        self.assertEqual(mismatch["results"][0]["runner_status"], "not_collected")
+        self.assertEqual(mismatch["unexpected"][0]["title_path"], [suite, "id\nid"])
+
+    def test_vitest_line_breaks_do_not_relax_other_validation(self):
+        item = {"path": "a.test.ts", "title_path": ["a\nb"]}
+        kwargs = dict(
+            selected=[item],
+            report={"testResults": []},
+            source_revision="sha",
+            raw_ref="raw",
+        )
+        with self.assertRaisesRegex(contract.ContractError, "invalid_title"):
+            contract.reconcile_vitest(**kwargs, reporter_format="jest-json")
+        with self.assertRaisesRegex(
+            contract.ContractError, "unsupported_reporter_format"
+        ):
+            contract.reconcile_vitest(**kwargs, reporter_format="other-json")
+        with self.assertRaisesRegex(contract.ContractError, "invalid_raw_ref"):
+            contract.reconcile_vitest(**{**kwargs, "raw_ref": "raw\nref"})
+        item["path"] = "a\nb.test.ts"
+        with self.assertRaisesRegex(contract.ContractError, "invalid_path"):
+            contract.reconcile_vitest(**kwargs)
+        item["path"] = "a.test.ts"
+        for title in ("", " \r\n ", "a\rb", "a\tb", "a\x00b", "a\x1bb", None):
+            with (
+                self.subTest(title=title),
+                self.assertRaisesRegex(contract.ContractError, "invalid_title"),
+            ):
+                item["title_path"] = [title]
+                contract.reconcile_vitest(**kwargs)
+
     def test_vitest_project_requires_verifiable_single_project(self):
         report = {
             "success": True,
@@ -286,35 +357,47 @@ class VitestTests(unittest.TestCase):
             {"path": "tests/new.test.ts", "title_path": [x]}
             for x in ("skipped", "todo")
         ]
-        r = contract.reconcile_vitest(
+        kwargs = dict(
             selected=selected,
-            report=report,
             source_revision="fixed-sha",
             raw_ref="raw",
             selection_verified=True,
         )
-        self.assertTrue(r["collection_complete"])
-        self.assertEqual(
-            [x["runner_status"] for x in r["results"]], ["pending", "todo"]
+        # Vitest 4 reports it.skip as "skipped", counted in numPendingTests.
+        assertion = report["testResults"][0]["assertionResults"][0]
+        for status in ("pending", "disabled", "skipped"):
+            with self.subTest(status=status):
+                assertion["status"] = status
+                result = contract.reconcile_vitest(report=report, **kwargs)
+                self.assertTrue(result["collection_complete"])
+                self.assertEqual(
+                    [x["runner_status"] for x in result["results"]], [status, "todo"]
+                )
+                self.assertIsNone(result["results"][0]["tc_verdict"])
+        assertion["status"] = "skipped"
+        wrong_count = contract.reconcile_vitest(
+            report={**report, "numPendingTests": 0}, **kwargs
         )
-        missing_total = {k: v for k, v in report.items() if k != "numTotalTests"}
-        partial = contract.reconcile_vitest(
-            selected=selected,
-            report=missing_total,
-            source_revision="fixed-sha",
-            raw_ref="raw",
-            selection_verified=True,
+        self.assertFalse(wrong_count["reporter_consistent"])
+        self.assertFalse(wrong_count["collection_complete"])
+        unplanned = contract.reconcile_vitest(
+            report=report, **{**kwargs, "selected": selected[1:]}
         )
-        self.assertFalse(partial["collection_complete"])
-        missing_success = {k: v for k, v in report.items() if k != "success"}
-        partial = contract.reconcile_vitest(
-            selected=selected,
-            report=missing_success,
-            source_revision="fixed-sha",
-            raw_ref="raw",
-            selection_verified=True,
-        )
-        self.assertFalse(partial["collection_complete"])
+        self.assertFalse(unplanned["collection_complete"])
+        self.assertEqual(unplanned["unexpected"][0]["title_path"], ["skipped"])
+        for missing in ("numTotalTests", "success"):
+            with self.subTest(missing=missing):
+                partial = contract.reconcile_vitest(
+                    report={k: v for k, v in report.items() if k != missing}, **kwargs
+                )
+                self.assertFalse(partial["collection_complete"])
+        with self.assertRaisesRegex(contract.ContractError, "unknown_vitest_status"):
+            contract.reconcile_vitest(
+                report=report, reporter_format="jest-json", **kwargs
+            )
+        assertion["status"] = "unknown"
+        with self.assertRaisesRegex(contract.ContractError, "unknown_vitest_status"):
+            contract.reconcile_vitest(report=report, **kwargs)
         with self.assertRaises(contract.ContractError):
             contract.reconcile_vitest(
                 selected=selected,

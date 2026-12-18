@@ -24,6 +24,6 @@
 
 recordは各ownerの`reporting_records()`で作ります。元の結果は変えず、集計用の読み取り投影だけを行います。
 
-- `testware-execution`（`scripts/contract.py`）：runner manifestの個別test結果を`unit=test`、`unit_ref=<path>::<title > path>`のrecordにします。`passed`→PASS、`failed`→FAIL、`pending`／`skipped`／`todo`→SKIP、未収集→未実行。実開始・raw収集・process終了・fixtureでない証拠のどれかが確認できなければ、PASS／FAILにせず`判定不能`・非確定とし、合格率を上げません。reporterを回収できなかった場合（timeout等）は、選択済みtestを`判定不能`（開始済み）または`未実行`で残します。
+- `testware-execution`（`scripts/contract.py`）：runner manifestの個別test結果を`unit=test`、`unit_ref=<path>::<title > path>`のrecordにします。Playwrightの`default`以外のprojectでは、未収集時も含め`project:<UTF-8でパーセント符号化したproject_name>::`を先頭に付け、計画の`expected_refs`にも同じ識別子を使います。`passed`→PASS、`failed`→FAIL、`pending`／`disabled`／`skipped`／`todo`→SKIP、未収集→未実行。Playwrightの個別testは、照合済みの`unexpected`（失敗・タイムアウト・予期しない成功）→FAIL、`expected`かつ全attemptが`passed`→PASSとし、期待した失敗や`flaky`は`判定不能`に留めます。実開始・raw収集・process終了・fixtureでない証拠のどれかが確認できなければ、PASS／FAILにせず`判定不能`・非確定とし、合格率を上げません。reporterを回収できなかった場合（timeout等）は、選択済みtestを`判定不能`（開始済み）または`未実行`で残します。
 - `regression-testing`（`scripts/regression_runtime.py`）：Activityのroute結果を`unit=tc_route`と`auxiliary_route`のrecordにします。実行済みで結果確定のsource result（`PASS`／`runner_pass`→PASS、`FAIL`／`runner_fail`／`observed_FAIL`／`measurement_FAIL`→FAIL）だけが結果になり、Activity状態（`完了`等）は結果にしません。未実行・blockedはそのまま、写像できないsource resultは`判定不能`です。build・環境はRunの計画から呼出し側が渡します。
 - `exploratory-testing`（`scripts/exploratory_runtime.py`）：検証済みSessionを`unit=session`・`判定不能`のrecordにします。探索はPASS／FAILの方式ではないため、合格率にしません。Findingは欠陥候補の経路で扱い、このunitのrecordにはしません。

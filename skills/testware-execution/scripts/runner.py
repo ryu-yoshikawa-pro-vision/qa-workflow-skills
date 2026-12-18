@@ -572,7 +572,11 @@ def execute(plan: dict[str, Any], artifacts_root: Path) -> dict[str, Any]:
             if not isinstance(item, dict):
                 raise RunnerError("invalid_selected_test")
             try:
-                identity = _test_key(item.get("path"), item.get("title_path"))
+                identity = _test_key(
+                    item.get("path"),
+                    item.get("title_path"),
+                    reporter_format=reporter_format,
+                )
             except ContractError as exc:
                 raise RunnerError("invalid_selected_test") from exc
             project = item.get("project_name")
@@ -720,6 +724,7 @@ def execute(plan: dict[str, Any], artifacts_root: Path) -> dict[str, Any]:
                                 repo_root=str(repo),
                                 project_name=selected_project,
                                 project_verified=selected_project is not None,
+                                reporter_format=reporter_format,
                             )
                             # A successful process with a missing global JSON
                             # status cannot attest an official Vitest/Jest result.
