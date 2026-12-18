@@ -3154,62 +3154,110 @@ def evaluate_materialize_completion(
     if not models:
         return []
     tcn_id = normalized.get("tcn_id")
-    materialize_unit = (
-        f"artifact:materialize_coverage:{tcn_id}"
-        if isinstance(tcn_id, str) and tcn_id
-        else None
-    )
-    materialize_rows = [
-        row
-        for row in runtime_rows
-        if str(row.get("runtime_unit_key", "")).startswith(
-            "artifact:materialize_coverage:"
-        )
-        and (
-            materialize_unit is None or row.get("runtime_unit_key") == materialize_unit
-        )
-    ]
-    if len(materialize_rows) > 1:
-        raise InvalidInput("materialize runtime unitが重複しています")
-    materialize = materialize_rows[0] if materialize_rows else None
-    issues: list[dict[str, Any]] = []
-    completion_rows = (
-        materialize.get("model_completion", []) if materialize is not None else []
-    )
-    if not isinstance(completion_rows, list):
-        raise InvalidInput("model_completionはarrayである必要があります")
-    completion_by_model: dict[str, dict[str, Any]] = {}
-    for row in completion_rows:
-        required = {
-            "model_key",
-            "required_target_refs",
-            "closed_target_refs",
-            "active_ci_ids",
-            "semantic_item_keys",
-            "materialize_complete",
-        }
+    if tcn_id is not None and (
+        not isinstance(tcn_id, str) or TCN_ID_RE.fullmatch(tcn_id) is None
+    ):
+        raise InvalidInput("tcn_idが不正です")
+    # A legacy scalar can accompany an explicitly declared aggregate scope.
+    # Without that declaration it identifies a single condition.
+    condition_rows = normalized.get("test_conditions", normalized.get("tcns", []))
+    if not isinstance(condition_rows, list):
+        raise InvalidInput("test_conditionsはarrayである必要があります")
+    selected_tcns = {
+        ref
+        for row in condition_rows
+        if isinstance(row, dict)
+        and isinstance(ref := row.get("tcn_id") or row.get("reuse_id"), str)
+        and TCN_ID_RE.fullmatch(ref) is not None
+    }
+    if tcn_id is not None:
+        if selected_tcns and tcn_id not in selected_tcns:
+            raise InvalidInput("tcn_idが宣言済みtest_conditionsにありません")
+        if not selected_tcns:
+            selected_tcns.add(tcn_id)
+    materialize_prefix = "artifact:materialize_coverage:"
+    owner_models = {
+        row["entity_ref"]: row["content"]
+        for row in entities
+        if row["skill"] == "test-condition-design" and row["entity_type"] == "model"
+    }
+    expected_tcn_by_model: dict[str, str] = {}
+    for model_key, model in models.items():
+        normalized_parent = model.get("parent_tcn_id")
+        owner_parent = owner_models.get(model_key, {}).get("parent_tcn_id")
         if (
-            not isinstance(row, dict)
-            or set(row) != required
-            or not isinstance(row["model_key"], str)
-            or not isinstance(row["materialize_complete"], bool)
-            or not all(
-                isinstance(row[field], list)
-                and len(set(row[field])) == len(row[field])
-                and all(isinstance(value, str) for value in row[field])
-                for field in (
-                    "required_target_refs",
-                    "closed_target_refs",
-                    "active_ci_ids",
-                    "semantic_item_keys",
-                )
-            )
+            owner_parent is not None
+            and normalized_parent is not None
+            and owner_parent != normalized_parent
         ):
-            raise InvalidInput("model_completion schemaが不正です")
-        if row["model_key"] in completion_by_model:
-            raise InvalidInput("model_completion model_keyが重複しています")
-        completion_by_model[row["model_key"]] = row
+            raise InvalidInput("modelのparent_tcn_idがcurrent model Entityと不一致です")
+        parent = owner_parent if owner_parent is not None else normalized_parent
+        if parent is None:
+            parent = tcn_id
+        if parent is not None:
+            if not isinstance(parent, str) or TCN_ID_RE.fullmatch(parent) is None:
+                raise InvalidInput("modelのparent_tcn_idが不正です")
+            if selected_tcns and parent not in selected_tcns:
+                raise InvalidInput("modelのparent_tcn_idが宣言範囲外です")
+            expected_tcn_by_model[model_key] = parent
 
+    expected_tcns = set(expected_tcn_by_model.values())
+    seen_tcns: set[str] = set()
+    completion_by_model: dict[str, dict[str, Any]] = {}
+    required = {
+        "model_key",
+        "required_target_refs",
+        "closed_target_refs",
+        "active_ci_ids",
+        "semantic_item_keys",
+        "materialize_complete",
+    }
+    for materialize in runtime_rows:
+        unit_key = str(materialize.get("runtime_unit_key", ""))
+        if not unit_key.startswith(materialize_prefix):
+            continue
+        parent = unit_key[len(materialize_prefix) :]
+        if TCN_ID_RE.fullmatch(parent) is None:
+            raise InvalidInput("materialize runtime unitのparent_tcn_idが不正です")
+        if materialize.get("skill") != "test-condition-design":
+            raise InvalidInput("materialize runtime unitのowner skillが不正です")
+        if parent not in expected_tcns:
+            continue
+        if parent in seen_tcns:
+            raise InvalidInput("materialize runtime unitが重複しています")
+        seen_tcns.add(parent)
+        completion_rows = materialize.get("model_completion", [])
+        if not isinstance(completion_rows, list):
+            raise InvalidInput("model_completionはarrayである必要があります")
+        for row in completion_rows:
+            if (
+                not isinstance(row, dict)
+                or set(row) != required
+                or not isinstance(row["model_key"], str)
+                or not isinstance(row["materialize_complete"], bool)
+                or not all(
+                    isinstance(row[field], list)
+                    and all(isinstance(value, str) for value in row[field])
+                    and len(set(row[field])) == len(row[field])
+                    for field in (
+                        "required_target_refs",
+                        "closed_target_refs",
+                        "active_ci_ids",
+                        "semantic_item_keys",
+                    )
+                )
+            ):
+                raise InvalidInput("model_completion schemaが不正です")
+            model_key = row["model_key"]
+            owned_parent = owner_models.get(model_key, {}).get("parent_tcn_id")
+            expected_parent = expected_tcn_by_model.get(model_key, owned_parent)
+            if expected_parent != parent:
+                raise InvalidInput("model_completionのparent_tcn_idが不一致です")
+            if model_key in completion_by_model:
+                raise InvalidInput("model_completion model_keyが重複しています")
+            completion_by_model[model_key] = row
+
+    issues: list[dict[str, Any]] = []
     whole_closures = {
         (row["skill"], row["runtime_unit_key"], row["generation_fingerprint"])
         for row in closures

@@ -577,6 +577,146 @@ class WorkflowRuntimeTests(unittest.TestCase):
             },
         }
 
+    def _combined_scope_request(self) -> dict:
+        request = self._multi_scope_request()
+        value = request["input"]
+        first, second = value["workflow_scopes"]
+        normalized_a = first["normalized_input"]
+        normalized_b = second["normalized_input"]
+        normalized_a.pop("tcn_id")
+        for field in ("test_conditions", "models", "ci_ids"):
+            normalized_a[field].extend(normalized_b[field])
+        first["target"] = "combined"
+        value["workflow_scopes"] = [first]
+        value["requested_scopes"] = [
+            required_scope("test-condition-design", "combined")
+        ]
+        value["started_requested_scopes"] = [
+            required_scope("test-condition-design", "combined")
+        ]
+        return request
+
+    def test_combined_scope_accepts_distinct_materialize_owners(self) -> None:
+        result = run(self._combined_scope_request())
+        self.assertEqual(result["runtime_status"], "ok", result)
+        self.assertEqual(result["result_status"], "ready", result)
+        self.assertTrue(result["payload"]["can_complete"], result)
+
+    def test_combined_scope_rejects_duplicate_materialize_identity(self) -> None:
+        request = self._combined_scope_request()
+        units = request["input"]["current_runtime_units"]
+        duplicate = next(
+            row
+            for row in units
+            if row["runtime_unit_key"] == "artifact:materialize_coverage:TCN-002"
+        )
+        units.append(duplicate)
+        result = run(request)
+        self.assertEqual(result["runtime_status"], "invalid_input", result)
+        self.assertEqual(result["result_status"], "blocked", result)
+
+    def test_combined_scope_does_not_complete_when_one_model_is_missing(self) -> None:
+        request = self._combined_scope_request()
+        for row in request["input"]["current_runtime_units"]:
+            if row["runtime_unit_key"] == "artifact:materialize_coverage:TCN-002":
+                row["model_completion"] = []
+                break
+        result = run(request)
+        self.assertEqual(result["runtime_status"], "ok", result)
+        self.assertEqual(result["result_status"], "unresolved", result)
+        self.assertFalse(result["payload"]["can_complete"], result)
+        self.assertTrue(
+            any(
+                issue["issue_type"] == "model_completion_missing"
+                and issue["model_key"] == "ep-002"
+                for issue in result["issues"]
+            ),
+            result,
+        )
+
+    def test_combined_scope_rejects_model_completed_under_the_wrong_tcn(self) -> None:
+        request = self._combined_scope_request()
+        projections = [
+            row["model_completion"]
+            for row in request["input"]["current_runtime_units"]
+            if row["runtime_unit_key"].startswith("artifact:materialize_coverage:")
+        ]
+        projections[0][0], projections[1][0] = projections[1][0], projections[0][0]
+        result = run(request)
+        self.assertEqual(result["runtime_status"], "invalid_input", result)
+        self.assertEqual(result["result_status"], "blocked", result)
+
+    def test_combined_scope_accepts_legacy_scalar_in_declared_scope(self) -> None:
+        request = self._combined_scope_request()
+        scope = request["input"]["workflow_scopes"][0]["normalized_input"]
+        scope["tcn_id"] = "TCN-001"
+        scope["test_conditions"][1] = {"reuse_id": "TCN-002"}
+        result = run(request)
+        self.assertEqual(result["result_status"], "ready", result)
+
+    def test_selected_model_must_belong_to_the_declared_condition(self) -> None:
+        request = self._combined_scope_request()
+        scope = request["input"]["workflow_scopes"][0]["normalized_input"]
+        scope["test_conditions"] = [{"tcn_id": "TCN-001"}]
+        result = run(request)
+        self.assertEqual(result["result_status"], "blocked", result)
+        scope["tcn_id"] = "TCN-001"
+        result = run(request)
+        self.assertEqual(result["result_status"], "blocked", result)
+
+    def test_combined_scope_rejects_conflicting_or_malformed_scalar_tcn(self) -> None:
+        for tcn_id in ("TCN-999", {}):
+            with self.subTest(tcn_id=tcn_id):
+                request = self._combined_scope_request()
+                request["input"]["workflow_scopes"][0]["normalized_input"]["tcn_id"] = (
+                    tcn_id
+                )
+                result = run(request)
+                self.assertEqual(result["runtime_status"], "invalid_input", result)
+                self.assertEqual(result["result_status"], "blocked", result)
+
+    def test_combined_scope_rejects_unowned_model_completion(self) -> None:
+        request = self._combined_scope_request()
+        units = request["input"]["current_runtime_units"]
+        completion = next(
+            row["model_completion"]
+            for row in units
+            if row["runtime_unit_key"] == "artifact:materialize_coverage:TCN-001"
+        )
+        completion.append({**completion[0], "model_key": "ep-999"})
+        result = run(request)
+        self.assertEqual(result["runtime_status"], "invalid_input", result)
+        self.assertEqual(result["result_status"], "blocked", result)
+
+    def test_combined_scope_rejects_malformed_current_materialize_identity(
+        self,
+    ) -> None:
+        for skill, tcn in (
+            ("test-condition-design", "bogus"),
+            ("test-analysis", "TCN-999"),
+        ):
+            with self.subTest(skill=skill, tcn=tcn):
+                request = self._combined_scope_request()
+                value = request["input"]
+                row = next(
+                    row
+                    for row in value["current_runtime_units"]
+                    if row["runtime_unit_key"]
+                    == "artifact:materialize_coverage:TCN-001"
+                )
+                value["current_runtime_units"] = [
+                    *value["current_runtime_units"],
+                    {
+                        **row,
+                        "skill": skill,
+                        "runtime_unit_key": f"artifact:materialize_coverage:{tcn}",
+                        "model_completion": [],
+                    },
+                ]
+                result = run(request)
+                self.assertEqual(result["runtime_status"], "invalid_input", result)
+                self.assertEqual(result["result_status"], "blocked", result)
+
     def test_two_complete_scopes_are_checked_independently(self) -> None:
         result = run(self._multi_scope_request())
         self.assertEqual(result["runtime_status"], "ok")
