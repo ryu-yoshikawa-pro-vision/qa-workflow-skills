@@ -18,6 +18,10 @@ ownerは`test-architecture-design`です。成果物は指定された正本のr
 
 QA requirement refは`<artifact_ref>#<local_id>@<revision>`で固定し、利用できるsource inventory／fixtureでlocal ID、owner、scope、revisionを照合します。単独のlocal IDだけでcurrentnessを推定しません。要求artifactがstale・unknown・未取得・未承認なら、architecture assignmentを確定せずblocked／未確定にします。
 
+同じQA要求artifactの複数要求を参照するときは、`sources[]` に要求ごとの `local_id` を持つ別行を置けます。owner・scope・artifact_ref が同一の行は、すべて異なる要求refで、版・保存本文hash・取得状態・承認状態と証拠refが同一でなければなりません。同一要求の重複、版の混在、QA要求以外の重複は不可です。
+
+`current_source_refs` は owner・scope・artifact_ref に対し引き続き1行です。複数要求の意味指紋は、QA要求ownerの出力 `requirement_semantic_fingerprints`（`requirement_id`・`semantic_fingerprint` の配列）をこの1行に添え、sourceの `local_id` と照合します。重複IDと単一の `semantic_fingerprint` との併用は不可です。従来の単一指紋は、参照される要求が1件のときのみ照合に使えます。必要な要求の指紋がない場合は、そのsourceを `unknown` にします。意味指紋を提供しない場合の完全な版・保存本文hashの照合は変更しません。主要求以外に同一QA要求artifactの別要求を承認根拠に含める場合、承認projectionにはその `local_id` も必要です。
+
 依存sourceがstale・unknown・未取得の場合は、そのsourceに依存する割当だけを未確定にします。同じtargetでも独立したcurrent sourceに基づく割当は保持し、targetごとに既定値・承認済み割当・明示指定との整合を検証します。未確定の依存割当を含むartifactは承認済みとして確定しません。
 
 ## 状態・承認・currentness

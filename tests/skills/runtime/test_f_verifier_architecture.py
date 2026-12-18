@@ -238,20 +238,22 @@ def priority(target, *, explicit=(), approved=(), default=(), conflict=None) -> 
     }
 
 
-def coverage_for(packet: dict) -> None:
-    ids = sorted(
-        row["assignment_id"]
-        for row in packet["assignments"]
-        if row["qa_requirement_ref"] == QA_REF
-    )
-    packet["requirement_coverage"] = [
-        {
-            "qa_requirement_ref": QA_REF,
-            "coverage": "割当済み" if ids else "未割当",
-            "assignment_ids": ids,
-            "exclusion_reason": None,
-        }
-    ]
+def coverage_for(packet: dict, refs=(QA_REF,)) -> None:
+    packet["requirement_coverage"] = []
+    for ref in refs:
+        ids = sorted(
+            row["assignment_id"]
+            for row in packet["assignments"]
+            if row["qa_requirement_ref"] == ref
+        )
+        packet["requirement_coverage"].append(
+            {
+                "qa_requirement_ref": ref,
+                "coverage": "割当済み" if ids else "未割当",
+                "assignment_ids": ids,
+                "exclusion_reason": None,
+            }
+        )
 
 
 def base_packet() -> dict:
@@ -468,6 +470,200 @@ def completion(packet: dict, **extra) -> dict:
     if packet.get("schema") == "test-architecture-v2":
         extra.setdefault("current_source_refs", current_refs_for(packet))
     return {"operation": "completion_check", "artifact": packet, **extra}
+
+
+def two_requirements_packet() -> dict:
+    packet = payment_packet_v2()
+    first = packet["sources"][0]
+    packet["sources"].append(
+        {
+            **first,
+            "source_id": "SRC-003",
+            "local_id": "QAR-002",
+            "semantic_fingerprint": sha("second requirement"),
+        }
+    )
+    assignment = packet["assignments"][-1]
+    assignment["qa_requirement_ref"] = f"{QA_ART}#QAR-002@{QA_REV}"
+    assignment["source_ids"] = ["SRC-003"]
+    assignment["basis_source_ids"] = ["SRC-003"]
+    coverage_for(packet, (QA_REF, assignment["qa_requirement_ref"]))
+    return seal(packet)
+
+
+def grouped_refs(packet: dict) -> list[dict]:
+    first, analysis, second = current_refs_for(packet)
+    first.pop("semantic_fingerprint")
+    first["requirement_semantic_fingerprints"] = [
+        {
+            "requirement_id": row["local_id"],
+            "semantic_fingerprint": row["semantic_fingerprint"],
+        }
+        for row in packet["sources"]
+        if row["role"] == "qa_requirement"
+    ]
+    assert all(first[key] == second[key] for key in ("revision", "content_hash"))
+    return [first, analysis]
+
+
+class MultiRequirementTests(unittest.TestCase):
+    def impact(self, packet: dict, refs: list[dict]) -> dict:
+        return call(
+            {"operation": "impact", "artifact": packet, "current_source_refs": refs}
+        )
+
+    def test_two_requirements_from_same_qra_validate_and_complete(self) -> None:
+        packet = two_requirements_packet()
+        refs = grouped_refs(packet)
+        validated = call(validate_request(packet))
+        self.assertTrue(validated["valid"])
+        self.assertEqual(
+            validated["assignment_ids"], ["ARCH-001", "ARCH-002", "ARCH-003"]
+        )
+        self.assertEqual(self.impact(packet, refs)["status"], "current")
+        approvals = evidence_for(packet)
+        result = call(
+            completion(packet, current_source_refs=refs, approval_evidence=approvals)
+        )
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["approved_assignment_ids"], ["ARCH-002", "ARCH-003"])
+        scope = architecture_owner_scope(packet, approvals)
+        scope["normalized_input"]["owner_verification"]["current_source_refs"] = refs
+        self.assertEqual(
+            _verify_architecture(scope)["artifact_revision"],
+            packet["content_fingerprint"],
+        )
+
+    def test_duplicate_requirement_and_conflicting_shared_metadata_are_blocked(
+        self,
+    ) -> None:
+        for field, changed in (
+            ("local_id", "QAR-001"),
+            ("revision", "qra-other-revision"),
+            ("content_hash", sha("other bytes")),
+            ("acquisition", "未取得"),
+            ("approval_evidence_ref", "evidence:other"),
+        ):
+            with self.subTest(field=field):
+                packet = two_requirements_packet()
+                packet["sources"][-1][field] = changed
+                result = call(validate_request(seal(packet)))
+                self.assertIn("conflicting_source_revision", codes(result))
+
+    def test_non_requirement_rows_cannot_alias(self) -> None:
+        packet = base_packet_v2()
+        packet["sources"].append({**packet["sources"][1], "source_id": "SRC-003"})
+        result = call(validate_request(seal(packet)))
+        self.assertIn("conflicting_source_revision", codes(result))
+
+    def test_missing_or_changed_fingerprint_impacts_only_its_requirement(self) -> None:
+        packet = two_requirements_packet()
+        for change, expected in (("missing", "unknown"), ("change", "stale")):
+            with self.subTest(change=change):
+                refs = grouped_refs(packet)
+                fingerprints = refs[0]["requirement_semantic_fingerprints"]
+                if change == "missing":
+                    fingerprints.pop(1)
+                else:
+                    fingerprints[1]["semantic_fingerprint"] = sha("other meaning")
+                result = self.impact(packet, refs)
+                self.assertEqual(result[f"{expected}_source_ids"], ["SRC-003"])
+                self.assertEqual(result["impacted_assignment_ids"], ["ARCH-003"])
+                self.assertEqual(
+                    result["retained_assignment_ids"], ["ARCH-001", "ARCH-002"]
+                )
+                self.assertFalse(
+                    call(
+                        completion(
+                            packet,
+                            current_source_refs=refs,
+                            approval_evidence=evidence_for(packet),
+                        )
+                    )["complete"]
+                )
+
+    def test_artifact_scalar_cannot_stand_in_for_multiple_requirements(self) -> None:
+        packet = two_requirements_packet()
+        result = self.impact(packet, current_refs_for(packet)[:2])
+        self.assertEqual(result["unknown_source_ids"], ["SRC-001", "SRC-003"])
+        self.assertNotEqual(result["status"], "current")
+
+    def test_grouped_refs_fail_closed_on_ambiguous_or_malformed_proof(self) -> None:
+        packet = two_requirements_packet()
+        for variant in ("duplicate", "empty", "bad hash", "scalar and grouped"):
+            with self.subTest(variant=variant):
+                refs = grouped_refs(packet)
+                fingerprints = refs[0]["requirement_semantic_fingerprints"]
+                if variant == "duplicate":
+                    fingerprints.append(copy.deepcopy(fingerprints[0]))
+                elif variant == "empty":
+                    fingerprints.clear()
+                elif variant == "bad hash":
+                    fingerprints[0]["semantic_fingerprint"] = "invalid"
+                else:
+                    refs[0]["semantic_fingerprint"] = sha("ambiguous")
+                self.assertEqual(self.impact(packet, refs)["status"], "unknown")
+
+    def test_revised_packet_reuses_approval_only_for_unchanged_requirement(
+        self,
+    ) -> None:
+        packet = two_requirements_packet()
+        approved = evidence_for(packet)
+        for source_row in (packet["sources"][0], packet["sources"][2]):
+            source_row["revision"] = "qra-r4"
+            source_row["content_hash"] = sha("updated master bytes")
+        packet["sources"][2]["semantic_fingerprint"] = sha("changed second requirement")
+        for row in packet["assignments"]:
+            row["qa_requirement_ref"] = row["qa_requirement_ref"].replace(
+                f"@{QA_REV}", "@qra-r4"
+            )
+        coverage_for(packet, (f"{QA_ART}#QAR-001@qra-r4", f"{QA_ART}#QAR-002@qra-r4"))
+        seal(packet)
+        result = call(
+            completion(
+                packet,
+                current_source_refs=grouped_refs(packet),
+                approval_evidence=approved,
+            )
+        )
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["approved_assignment_ids"], ["ARCH-002"])
+        self.assertEqual(
+            [
+                issue["subject_id"]
+                for issue in result["issues"]
+                if issue["code"] == "approval_target_changed"
+            ],
+            ["ARCH-003"],
+        )
+
+    def test_exact_bytes_still_work_without_fingerprints_and_bind_other_dependency(
+        self,
+    ) -> None:
+        packet = two_requirements_packet()
+        for source_row in (packet["sources"][0], packet["sources"][2]):
+            source_row.pop("semantic_fingerprint")
+        row = packet["assignments"][1]
+        row["source_ids"].append("SRC-003")
+        row["basis_source_ids"].append("SRC-003")
+        seal(packet)
+        refs = current_refs_for(packet)[:2]
+        approved = evidence_for(packet)
+        basis = approved[0]["approved_assignments"][0]["approved_target"][
+            "basis_sources"
+        ]
+        basis[-1]["local_id"] = "QAR-002"
+        self.assertTrue(
+            call(
+                completion(packet, current_source_refs=refs, approval_evidence=approved)
+            )["complete"]
+        )
+        basis[-1]["local_id"] = "QAR-001"
+        result = call(
+            completion(packet, current_source_refs=refs, approval_evidence=approved)
+        )
+        self.assertEqual(result["approved_assignment_ids"], ["ARCH-003"])
+        self.assertIn("approval_target_changed", codes(result))
 
 
 class ValidateTests(unittest.TestCase):

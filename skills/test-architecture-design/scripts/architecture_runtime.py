@@ -14,7 +14,7 @@ import json
 import re
 import sys
 import unicodedata
-from typing import Any
+from typing import Any, Iterable
 
 SCHEMA_V2 = "test-architecture-v2"
 OWNER = "test-architecture-design"
@@ -210,6 +210,7 @@ IMPACT_KEYS = frozenset(
 CURRENT_REF_KEYS = frozenset(
     {"owner", "scope", "artifact_ref", "revision", "content_hash"}
 )
+REQUIREMENT_FINGERPRINT_KEYS = frozenset({"requirement_id", "semantic_fingerprint"})
 EVIDENCE_KEYS = frozenset(
     {
         "approval_id",
@@ -455,7 +456,8 @@ def _body(packet: dict[str, Any]) -> dict[str, Any]:
 
 def _validate_sources(rows: list[Any]) -> dict[str, dict[str, Any]]:
     sources: dict[str, dict[str, Any]] = {}
-    identities: set[tuple[str, str, str]] = set()
+    identities: dict[tuple[str, str, str], dict[str, Any]] = {}
+    requirement_refs: set[str] = set()
     for index, raw in enumerate(_list(rows, "sources", min_items=1)):
         if (
             not isinstance(raw, dict)
@@ -507,10 +509,35 @@ def _validate_sources(rows: list[Any]) -> dict[str, dict[str, Any]]:
             _fail(
                 "field_invalid", "local_id is allowed only for qa_requirement sources"
             )
-        identity = (source["owner"], source["scope"], source["artifact_ref"])
-        if identity in identities:
-            _fail("conflicting_source_revision", "one logical source has two rows")
-        identities.add(identity)
+        identity = _source_identity(source)
+        previous = identities.get(identity)
+        if previous is not None and (
+            source["role"] != "qa_requirement"
+            or previous["role"] != "qa_requirement"
+            or any(
+                previous[key] != source[key]
+                for key in (
+                    "revision",
+                    "content_hash",
+                    "acquisition",
+                    "approval_state",
+                    "approval_evidence_ref",
+                )
+            )
+        ):
+            _fail(
+                "conflicting_source_revision", "one logical source has conflicting rows"
+            )
+        if source["role"] == "qa_requirement":
+            ref = _qa_ref(
+                source["artifact_ref"], source["local_id"], source["revision"]
+            )
+            if ref in requirement_refs:
+                _fail(
+                    "conflicting_source_revision", "QA requirement source is duplicated"
+                )
+            requirement_refs.add(ref)
+        identities.setdefault(identity, source)
         sources[source_id] = source
     if not any(row["role"] == "qa_requirement" for row in sources.values()):
         _fail("field_missing", "at least one qa_requirement source is required")
@@ -965,16 +992,36 @@ def validate_readback(request: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _current_refs(value: Any) -> list[dict[str, str]] | None:
+def _source_identity(row: dict[str, Any]) -> tuple[str, str, str]:
+    return row["owner"], row["scope"], row["artifact_ref"]
+
+
+def _shared_source_identities(
+    rows: Iterable[dict[str, Any]],
+) -> set[tuple[str, str, str]]:
+    seen: set[tuple[str, str, str]] = set()
+    shared: set[tuple[str, str, str]] = set()
+    for row in rows:
+        identity = _source_identity(row)
+        if identity in seen:
+            shared.add(identity)
+        seen.add(identity)
+    return shared
+
+
+def _current_refs(value: Any) -> list[dict[str, Any]] | None:
     if not isinstance(value, list) or len(value) > MAX_ROWS:
         return None
-    rows: list[dict[str, str]] = []
+    rows: list[dict[str, Any]] = []
     identities: set[tuple[str, str, str]] = set()
     for raw in value:
         if (
             not isinstance(raw, dict)
             or not CURRENT_REF_KEYS <= set(raw)
-            or set(raw) - CURRENT_REF_KEYS - {"semantic_fingerprint"}
+            or set(raw)
+            - CURRENT_REF_KEYS
+            - {"semantic_fingerprint", "requirement_semantic_fingerprints"}
+            or {"semantic_fingerprint", "requirement_semantic_fingerprints"} <= set(raw)
         ):
             return None
         try:
@@ -989,14 +1036,62 @@ def _current_refs(value: Any) -> list[dict[str, str]] | None:
                 row["semantic_fingerprint"] = _hex(
                     raw["semantic_fingerprint"], "semantic_fingerprint"
                 )
+            if "requirement_semantic_fingerprints" in raw:
+                fingerprints = {}
+                for raw_item in _list(
+                    raw["requirement_semantic_fingerprints"],
+                    "requirement_semantic_fingerprints",
+                    min_items=1,
+                ):
+                    item = _exact(
+                        raw_item,
+                        REQUIREMENT_FINGERPRINT_KEYS,
+                        "requirement fingerprint",
+                    )
+                    local_id = _id(item["requirement_id"], "requirement_id", LOCAL_ID)
+                    if local_id in fingerprints:
+                        return None
+                    fingerprints[local_id] = _hex(
+                        item["semantic_fingerprint"], "semantic_fingerprint"
+                    )
+                row["requirement_semantic_fingerprints"] = fingerprints
         except ContractError:
             return None
-        identity = (row["owner"], row["scope"], row["artifact_ref"])
+        identity = _source_identity(row)
         if identity in identities:
             return None
         identities.add(identity)
         rows.append(row)
     return rows
+
+
+def _current_by_source_id(
+    sources: list[dict[str, Any]], current: list[dict[str, Any]] | None
+) -> dict[str, dict[str, str]]:
+    by_identity = {_source_identity(row): row for row in current or []}
+    shared = _shared_source_identities(sources)
+    result = {}
+    for source in sources:
+        identity = _source_identity(source)
+        row = by_identity.get(identity)
+        if row is None:
+            continue
+        if "requirement_semantic_fingerprints" in row:
+            fingerprints = row["requirement_semantic_fingerprints"]
+            local_id = source["local_id"]
+            if source["role"] != "qa_requirement" or local_id not in fingerprints:
+                continue
+            row = {
+                key: value
+                for key, value in row.items()
+                if key != "requirement_semantic_fingerprints"
+            }
+            row["semantic_fingerprint"] = fingerprints[local_id]
+        elif identity in shared and "semantic_fingerprint" in row:
+            # An unqualified fingerprint cannot prove the meaning of multiple QARs.
+            continue
+        result[source["source_id"]] = row
+    return result
 
 
 def _source_key(row: dict[str, str]) -> tuple[str, ...]:
@@ -1012,9 +1107,7 @@ def impact(request: dict[str, Any]) -> dict[str, Any]:
     available = "current_source_refs" in request
     current = _current_refs(request["current_source_refs"]) if available else None
     usable = current is not None
-    by_identity = {
-        (r["owner"], r["scope"], r["artifact_ref"]): r for r in (current or [])
-    }
+    by_source_id = _current_by_source_id(artifact["sources"], current)
     sources = {row["source_id"]: row for row in artifact["sources"]}
     stale: list[str] = []
     unknown: list[str] = []
@@ -1023,9 +1116,7 @@ def impact(request: dict[str, Any]) -> dict[str, Any]:
         if not usable:
             state = "unknown"
         else:
-            found = by_identity.get(
-                (source["owner"], source["scope"], source["artifact_ref"])
-            )
+            found = by_source_id.get(source_id)
             if found is None:
                 state = "unknown"
             elif (
@@ -1138,7 +1229,7 @@ def _state_of(source_id: str, stale: list[str], unknown: list[str]) -> str:
 def _approval_target(
     row: dict[str, Any],
     artifact: dict[str, Any],
-    current_sources: dict[tuple[str, str, str], dict[str, str]] | None,
+    current_sources: dict[str, dict[str, str]],
 ) -> dict[str, Any]:
     """Project the decision and only its referenced semantic evidence.
 
@@ -1165,10 +1256,10 @@ def _approval_target(
         if constraint["threshold_source_id"] is not None
     )
     basis_sources = []
+    shared = _shared_source_identities(source_rows.values())
     for source_id in sorted(source_ids):
         source = source_rows[source_id]
-        identity = (source["owner"], source["scope"], source["artifact_ref"])
-        current = (current_sources or {}).get(identity)
+        current = current_sources.get(source_id)
         if current is None:
             _fail(
                 "approval_basis_unverifiable",
@@ -1198,6 +1289,12 @@ def _approval_target(
             "scope": source["scope"],
             "artifact_ref": source["artifact_ref"],
         }
+        if (
+            source["role"] == "qa_requirement"
+            and _source_identity(source) in shared
+            and (source["artifact_ref"], source["local_id"]) != (artifact_ref, local_id)
+        ):
+            basis_source["local_id"] = source["local_id"]
         if current_fingerprint is not None:
             basis_source["semantic_fingerprint"] = current_fingerprint
         else:
@@ -1293,14 +1390,7 @@ def completion_check(request: dict[str, Any]) -> dict[str, Any]:
         if "current_source_refs" in request
         else None
     )
-    current_sources = (
-        {
-            (source["owner"], source["scope"], source["artifact_ref"]): source
-            for source in current_rows
-        }
-        if current_rows is not None
-        else None
-    )
+    current_sources = _current_by_source_id(artifact["sources"], current_rows)
     sources = {row["source_id"]: row for row in artifact["sources"]}
     reasons: list[dict[str, Any]] = []
 
@@ -1493,7 +1583,7 @@ def _check_approval(
     evidence: dict[str, list[dict[str, Any]]],
     add: Any,
     *,
-    current_sources: dict[tuple[str, str, str], dict[str, str]] | None,
+    current_sources: dict[str, dict[str, str]],
 ) -> None:
     aid = row["assignment_id"]
     approval_id = row["approval_id"]

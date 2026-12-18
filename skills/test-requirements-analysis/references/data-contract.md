@@ -59,7 +59,7 @@ handoffにはowner、artifact ref、revision、scope、要求ID、currentness、
 | `completion_check`  | `artifact`、`current_source_refs`（省略可、省略時は未確認としてincomplete）                    | `complete`（bool）、`status`: `complete` / `incomplete` / `blocked`、`issues`、`requirement_semantic_fingerprints`、承認済みのとき`approval_authenticity: not_established_by_this_validator` |
 
 - `impact`は、packetの`sources`と`current_source_refs`を`owner`、`scope`、`artifact_ref`で同一identityとして比較します。revisionまたはcontent_hashが違えば`stale`、現在側になければ、または未取得ならば`unknown`です。`stale`/`unknown`のsourceに依存するQA要求だけを`impacted_requirement_ids`へ列挙します。packetのsourceに含まれない現在sourceの変更は無関係として扱います。`current_source_refs`が欠落・空・型不正・identity重複のときは`unknown`です。
-- 両operationは、担当ownerがpacketのscope・期間・目的・各要求・対応する未決事項から計算した`requirement_semantic_fingerprints[]`を返します。各行は`requirement_id`とSHA-256の`semantic_fingerprint`です。fingerprintは表示上の連続空白だけを正規化し、意味を持つ値・配列順・未決状態を含みます。source revisionや保存byte hashを意味指紋へ混ぜません。方式設計へ渡すsource行は、その行の`local_id`に対応するfingerprintを転記し、同じsource ownerの最新出力によるcurrent refにも添えます。
+- 両operationは、担当ownerがpacketのscope・期間・目的・各要求・対応する未決事項から計算した`requirement_semantic_fingerprints[]`を返します。各行は`requirement_id`とSHA-256の`semantic_fingerprint`です。fingerprintは表示上の連続空白だけを正規化し、意味を持つ値・配列順・未決状態を含みます。source revisionや保存byte hashを意味指紋へ混ぜません。方式設計へ渡すsource行には、その行の`local_id`に対応するfingerprintを転記します。同じartifactを複数要求から参照する場合、方式設計のcurrent refは1行にまとめ、最新の`requirement_semantic_fingerprints`を添えます。
 - `completion_check`は、必須項目と検証の後、次をすべて満たす場合だけ`complete: true`にします。
   - `status`が`草案`または`承認済み`で、承認状態が`承認済み`のときはartifactの`status`も`承認済み`である。
   - すべてのQA要求が`合意済み`または根拠付きの`対象外`で、未決事項がない。
