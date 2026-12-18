@@ -91,6 +91,25 @@ def session(**overrides) -> dict:
 
 
 class ExplorationToDefectTests(unittest.TestCase):
+    def test_session_completion_requires_native_true_exit_flag(self) -> None:
+        cleanup = {"required": False, "status": "対象なし", "evidence_refs": []}
+        for value in (False, "false", 1):
+            with self.subTest(exit_condition_reached=value):
+                result = exploratory.complete_session(
+                    session(state="実行中"),
+                    exit_condition_reached=value,
+                    cleanup=cleanup,
+                )
+                self.assertEqual(result["status"], "blocked")
+                self.assertEqual(result["reason"], "charter_exit_condition_not_reached")
+
+        complete = exploratory.complete_session(
+            session(state="実行中"),
+            exit_condition_reached=True,
+            cleanup=cleanup,
+        )
+        self.assertEqual(complete["status"], "complete")
+
     def handoff(self, value: dict) -> dict:
         result = exploratory.build_follow_up_handoff(
             value, "FND-1", session_revision=SESSION_REVISION

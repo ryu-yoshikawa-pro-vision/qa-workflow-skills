@@ -158,11 +158,12 @@ class ContextArtifactStoreTests(unittest.TestCase):
             context_artifact_store.DirectoryArtifactStore(link)
 
     def test_cli_write_and_current_readback(self) -> None:
+        artifact = fixtures.build_batch()
         request = {
             "operation": "write",
             "root": str(self.root),
-            "kind": "context-rule-candidate",
-            "artifact": fixtures.build_candidate(),
+            "kind": "context-signal-batch",
+            "artifact": artifact,
         }
         first = context_artifact_store.handle(request)
         self.assertEqual(first["status"], "stored")
@@ -170,7 +171,7 @@ class ContextArtifactStoreTests(unittest.TestCase):
             {
                 "operation": "read",
                 "root": str(self.root),
-                "artifact_ref": request["artifact"]["artifact_ref"],
+                "artifact_ref": artifact["artifact_ref"],
                 "revision": first["readback"]["revision"],
             }
         )
@@ -181,11 +182,32 @@ class ContextArtifactStoreTests(unittest.TestCase):
                 {
                     "operation": "history",
                     "root": str(self.root),
-                    "artifact_ref": request["artifact"]["artifact_ref"],
+                    "artifact_ref": artifact["artifact_ref"],
                 }
             )["status"],
             "blocked",
         )
+
+    def test_cli_write_blocks_on_post_write_readback_mismatch(self) -> None:
+        artifact = fixtures.build_batch()
+        request = {
+            "operation": "write",
+            "root": str(self.root),
+            "kind": "context-signal-batch",
+            "artifact": artifact,
+        }
+        with patch.object(
+            context_artifact_store.DirectoryArtifactStore,
+            "read",
+            return_value={"content": "different"},
+        ) as read:
+            result = context_artifact_store.handle(request)
+
+        self.assertEqual(
+            result,
+            {"status": "blocked", "reason": "artifact_readback_mismatch"},
+        )
+        read.assert_called_once_with(artifact["artifact_ref"])
 
 
 if __name__ == "__main__":

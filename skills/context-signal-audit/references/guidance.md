@@ -35,4 +35,6 @@
 
 canonical JSONはUTF-8、sorted keys、compact separators、ensure_ascii=false、allow_nan=false、末尾改行なしです。保存境界はkind・root-relative ref・identity・canonical bodyを再検査し、immutable create-if-absentと独立readbackを行います。root bindingはartifact本文に保存せず、実行証拠に結び付けます。
 
+`context-signal-audit`の不変batchは、storeの`write`が保存後に同じrefを独立readしてcanonical contentを検証し、そのreadbackを返します。Agentは返却されたroot binding、ref、revision、SHA-256、canonical contentを依頼内容と照合して保存結果を扱います。同じ保存についてAgent側で同じ`read`をもう一度呼ぶ必要はありません。後続の再利用・訂正では、対象refと必要なrevisionを`read`で取得して照合します。write失敗・readback不一致は保存失敗として記録し、現在の内容で置き換えません。
+
 secret実値、個人情報、全文ユーザー回答、認証token、無加工URL/query、本文内の機密を含むlocaterは保存しません。固定のsecretパターン検査は補助的な拒否で、全PII検出の保証ではありません。識別不能な私的情報は含めず、必要ならsanitized locatorと追加取得要求だけを返します。

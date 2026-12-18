@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 from scripts.skills.evals.deterministic.markdown_parser import find_table, parse_tables
 from scripts.skills.evals.deterministic.result import EvalResult
@@ -82,7 +83,7 @@ def validate(text: str, expected: dict, eval_id: str) -> EvalResult:
     rows = _rows(condition_table)
     ids = [_clean(row.get("Condition ID", "")) for row in rows]
     invalid_ids = [value for value in ids if not CONDITION_ID.fullmatch(value)]
-    duplicates = sorted({value for value in ids if ids.count(value) > 1})
+    duplicates = sorted(value for value, count in Counter(ids).items() if count > 1)
     result.add(
         "COND-D001",
         not invalid_ids,

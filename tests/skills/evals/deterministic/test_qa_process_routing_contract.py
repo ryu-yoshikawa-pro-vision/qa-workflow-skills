@@ -182,6 +182,16 @@ class QaProcessRoutingContractTests(unittest.TestCase):
             if case_id.startswith("WF-PROCESS-"):
                 self.assertTrue(row["input_conditions"].strip(), case_id)
 
+    def test_project_context_route_is_for_semantic_context_management(self) -> None:
+        case = self.cases["WF-PROCESS-001"]
+        request = case["input_conditions"]
+
+        self.assertIn("QA目的", request)
+        self.assertIn("用語", request)
+        self.assertIn("DEC/ASM", request)
+        self.assertNotIn("配置", request)
+        self.assertNotIn("編集方針", request)
+
     def test_every_new_owner_skill_has_a_routing_case(self) -> None:
         routed = {
             skill for case_id, row in self.cases.items() for skill in row["skills"]

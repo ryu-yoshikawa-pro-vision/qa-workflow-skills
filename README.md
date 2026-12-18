@@ -48,7 +48,7 @@ Agent Skillsに対応し、必要なSkillを読み込めるAgent環境を使用�
 | Skill | 責務 |
 | --- | --- |
 | `qa-workflow` | 必要なSkillの選択・順序、成果物の再利用、変更影響、局所停止・再開・完了判定 |
-| `project-context` | 案件のQA目的・用語・決定・仮定と既存正本の発見・更新候補、DEC/ASM ID・配置契約 |
+| `project-context` | 案件のQA目的・用語・業務ルール・環境制約・決定・仮定の意味管理、既存正本の発見・更新、DEC/ASM ID・履歴 |
 | `context-signal-audit` | 単一の情報源から中立的な観察情報（signal）を抽出し、訂正可能な不変batchとして保存・再利用 |
 | `context-rule-synthesis` | 複数workflowのsignal・候補・Authorityを横断し、仮説候補、適用条件・差異・反例を分析・再評価 |
 | `feature-analysis` | 製品機能の安定ID・階層、情報源の母集団、Git差分分類・履歴 |
@@ -307,26 +307,13 @@ Skillの選択精度を評価します。正規モードは全Skill同時利用�
 
 ID、参照整合、必須フィールド、closure、freshness、handoff、reportなど、意味解釈なしで判定できる契約を評価します。評価件数は各Skillのmanifestから導出します。`known_*`は既知の参照集合（未指定時は対応する参照検査なし）、`required_*`は出力に必要なEntity・値です。Skillが生成するEntityの扱いは担当契約に従います。
 
-```bash
-python scripts/skills/evals/deterministic/run.py \
-  --skill test-case-design \
-  --eval-id TC-OUT-001 \
-  --output path/to/generated-output.md
-```
+CLIの実行例と引数は[評価契約](EVALS.md#決定論的出力評価)を参照してください。
 
 ### 意味評価
 
 決定論的評価で確定できない意味上の正しさ・妥当性・十分性・抽象度・根拠整合・明瞭性を、Skill固有のルーブリックとフィクスチャに基づいてLLM Judgeで評価します。Judgeは基準ごとの`rating`と根拠を返し、`status`と全体判定は共通ランタイムが算出します。
 
-```bash
-python scripts/skills/evals/semantic/run.py \
-  --skill test-case-design \
-  --eval-id TC-SEM-001 \
-  --output path/to/generated-output.md \
-  --judge-command python path/to/judge_adapter.py
-```
-
-Agent実行と評価対象出力の生成は評価ランタイムの責務外です。CLI、Judgeの接続契約、検証の境界は[EVALS.md](EVALS.md)に従います。
+Agent実行と評価対象出力の生成は評価ランタイムの責務外です。CLIの実行例、Judgeの接続契約、検証の境界は[評価契約](EVALS.md#意味評価)を参照してください。
 
 ## 検証
 

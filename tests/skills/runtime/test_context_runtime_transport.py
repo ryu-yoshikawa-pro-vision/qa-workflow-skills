@@ -690,11 +690,6 @@ class ContextRuntimeTransportTests(unittest.TestCase):
             with self.assertRaises(downstream_state.InvalidInput):
                 downstream_state._validate_frozen_pair(stale_markdown, workflow_ref)
 
-    def test_all_skill_runtime_contract_copies_are_synchronized(self) -> None:
-        copies = sorted((ROOT / "skills").glob("*/scripts/runtime_contract.py"))
-        self.assertEqual(len(copies), 9)
-        self.assertEqual(len({path.read_bytes() for path in copies}), 1)
-
 
 if __name__ == "__main__":
     unittest.main()

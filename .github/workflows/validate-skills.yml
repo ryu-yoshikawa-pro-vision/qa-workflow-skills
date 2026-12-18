@@ -152,10 +152,5 @@ jobs:
           python skills/agent-answer-form/scripts/build_form.py --input skills/agent-answer-form/assets/questionnaire_template.json --validate-only
           python skills/agent-answer-form/scripts/build_form.py --input skills/agent-answer-form/assets/questionnaire_template.json --output "$RUNNER_TEMP/agent-answer-form.html"
 
-      - name: Validate semantic dataset counts
-        run: |
-          python scripts/skills/evals/semantic/validate.py
-          python -m unittest discover -s tests/skills/evals/semantic -v
-
       - name: Validate trigger dataset contract
         run: python -m unittest discover -s tests/skills/evals/trigger -v

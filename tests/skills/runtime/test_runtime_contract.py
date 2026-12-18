@@ -2036,7 +2036,9 @@ class EntityAndEvidenceTests(unittest.TestCase):
             "support_status": "supported",
             "static_data_versions": {},
             "runtime_status": "ok",
-            "result_status": "ready",
+            # This helper tests generic carry / ID state, not executable TC
+            # content; ready semantics use test_case_structure production fixtures.
+            "result_status": "unresolved" if skill == "test-case-design" else "ready",
             "runtime_required": True,
             "deterministic_generated": True,
             "fallback_reason": None,

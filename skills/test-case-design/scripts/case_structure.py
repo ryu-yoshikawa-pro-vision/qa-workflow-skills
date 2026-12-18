@@ -900,14 +900,28 @@ def generate(input_value: dict, metadata: dict) -> dict:
             tc_state[tc_id] = "deleted"
             if zero_scope_terminal:
                 tc_scopes[tc_id] = []
-    for tc_id in inactive_tc_ids:
-        tc_state[tc_id] = "inactive"
     for tc_id in assignments.values():
         tc_state[tc_id] = "active"
     for tc_id in inactive_tc_ids:
         tc_state[tc_id] = "inactive"
     violations: list[dict[str, Any]] = []
     for draft in drafts:
+        if not draft["steps"]:
+            violations.append(
+                {
+                    "violation_type": "test_case_steps_missing",
+                    "draft_key": draft["draft_key"],
+                    "blocking": True,
+                }
+            )
+        if not draft["expected_results"]:
+            violations.append(
+                {
+                    "violation_type": "test_case_expected_results_missing",
+                    "draft_key": draft["draft_key"],
+                    "blocking": True,
+                }
+            )
         referenced_priorities = [
             ci_map[ref]["content"].get("priority")
             for ref in draft["ci_refs"]
@@ -989,6 +1003,37 @@ def generate(input_value: dict, metadata: dict) -> dict:
     disposition_rows = _validate_dispositions(
         input_value["dispositions"], current_entities, metadata["input_mode"]
     )
+    case_ci_refs = {ref for draft in drafts for ref in draft["ci_refs"]}
+    disposition_ci_refs = {
+        disposition["upstream_entity"]["entity_ref"]
+        for disposition, _dependencies in disposition_rows
+        if disposition["upstream_entity"]["entity_type"] == "ci"
+    }
+    current_ci_ids = set(ci_map)
+    current_ci_ids.update(
+        entity["entity_ref"]
+        for entity in current_entities
+        if entity["skill"] == "test-condition-design" and entity["entity_type"] == "ci"
+    )
+    for ci_id in sorted(current_ci_ids):
+        closed_by_case = ci_id in case_ci_refs
+        closed_by_disposition = ci_id in disposition_ci_refs
+        if not closed_by_case and not closed_by_disposition:
+            violations.append(
+                {
+                    "violation_type": "coverage_item_not_closed",
+                    "ci_id": ci_id,
+                    "blocking": True,
+                }
+            )
+        elif closed_by_case and closed_by_disposition:
+            violations.append(
+                {
+                    "violation_type": "coverage_item_closed_twice",
+                    "ci_id": ci_id,
+                    "blocking": True,
+                }
+            )
     for disposition, dependencies in disposition_rows:
         upstream = disposition["upstream_entity"]
         entities.append(

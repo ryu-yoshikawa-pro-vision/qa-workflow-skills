@@ -346,7 +346,7 @@ def complete_session(
 ) -> dict[str, Any]:
     if session.get("state") == "完了":
         return {"status": "blocked", "reason": "completed_session_is_immutable"}
-    if not exit_condition_reached:
+    if exit_condition_reached is not True:
         return {"status": "blocked", "reason": "charter_exit_condition_not_reached"}
     if cleanup.get("required") and cleanup.get("status") not in {
         "成功",

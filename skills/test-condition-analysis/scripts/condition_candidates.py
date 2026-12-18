@@ -457,11 +457,7 @@ def materialize(request: dict[str, Any]) -> dict[str, Any]:
         "candidates",
         "retirements",
     }
-    if (
-        not required <= set(request)
-        or set(request) != required
-        or request.get("operation") != "materialize"
-    ):
+    if set(request) != required or request.get("operation") != "materialize":
         raise ContractError("request_schema", "materialize request fields do not match")
     scope = text(request["scope"], "scope")
     artifact_ref = text(request["artifact_ref"], "artifact_ref")
@@ -482,6 +478,13 @@ def materialize(request: dict[str, Any]) -> dict[str, Any]:
         raise ContractError(
             "previous_artifact_invalid", "previous_artifact must be an object or null"
         )
+    if previous is not None:
+        validate_artifact(previous)
+        if previous["scope"] != scope:
+            raise ContractError(
+                "previous_artifact_scope_mismatch",
+                "previous artifact scope must match the current scope",
+            )
     if previous is not None and previous["artifact_ref"] != artifact_ref:
         raise ContractError(
             "artifact_ref_mismatch", "artifact_ref cannot change across revisions"

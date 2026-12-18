@@ -935,6 +935,113 @@ class TestItemAnalysisContract(unittest.TestCase):
             ),
         )
 
+    def test_previous_artifacts_require_valid_revision_and_matching_scope(self):
+        item = _materialize_item(
+            item_request(candidates=[item_candidate("valid-item")])
+        )["candidate"]
+        invalid_item_revision = copy.deepcopy(item)
+        invalid_item_revision["content_fingerprint"] = "0" * 64
+        _assert_contract_code(
+            self,
+            "item_fingerprint_mismatch",
+            lambda: run_items(
+                item_request(candidates=[], previous=invalid_item_revision)
+            ),
+        )
+
+        condition = _materialize_condition(
+            condition_request(candidates=[condition_candidate("valid-condition")])
+        )["candidate"]
+        invalid_condition_revision = copy.deepcopy(condition)
+        invalid_condition_revision["content_fingerprint"] = "0" * 64
+        _assert_contract_code(
+            self,
+            "condition_fingerprint_mismatch",
+            lambda: run_conditions(
+                condition_request(candidates=[], previous=invalid_condition_revision)
+            ),
+        )
+
+        other_inventory = feature_inventory()
+        other_inventory["snapshot"]["project_ref"] = "project:other"
+        other_inventory["analysis"] = _feature_analysis(
+            other_inventory["snapshot"], "complete"
+        )
+        other_feature_ref = {
+            **_feature_ref_for(other_inventory),
+            "scope": "project:other",
+        }
+        other_authority_ref = {**spec_ref(), "scope": "project:other"}
+        other_item_request = item_request(
+            feature_snapshot=other_inventory,
+            sources=[other_feature_ref, other_authority_ref],
+            candidates=[
+                item_candidate(
+                    "other-scope-item",
+                    evidence_refs=[other_feature_ref, other_authority_ref],
+                )
+            ],
+        )
+        other_item_request["scope"] = "project:other"
+        other_item = _materialize_item(other_item_request)["candidate"]
+        _assert_contract_code(
+            self,
+            "previous_artifact_scope_mismatch",
+            lambda: run_items(item_request(candidates=[], previous=other_item)),
+        )
+
+        other_condition_request = condition_request(
+            feature_snapshot=other_inventory,
+            sources=[other_feature_ref, other_authority_ref],
+            candidates=[
+                condition_candidate(
+                    "other-scope-condition",
+                    evidence_refs=[other_feature_ref, other_authority_ref],
+                    authorities=[
+                        {
+                            "source_ref": other_authority_ref,
+                            "entity_ref": "AUTH-001",
+                        }
+                    ],
+                )
+            ],
+        )
+        other_condition_request["scope"] = "project:other"
+        other_condition = _materialize_condition(other_condition_request)["candidate"]
+        _assert_contract_code(
+            self,
+            "previous_artifact_scope_mismatch",
+            lambda: run_conditions(
+                condition_request(candidates=[], previous=other_condition)
+            ),
+        )
+
+    def test_duplicate_candidate_keys_are_rejected_by_both_materializers(self):
+        _assert_contract_code(
+            self,
+            "candidate_key_duplicate",
+            lambda: run_items(
+                item_request(
+                    candidates=[
+                        item_candidate("duplicate"),
+                        item_candidate("duplicate"),
+                    ]
+                )
+            ),
+        )
+        _assert_contract_code(
+            self,
+            "candidate_key_duplicate",
+            lambda: run_conditions(
+                condition_request(
+                    candidates=[
+                        condition_candidate("duplicate"),
+                        condition_candidate("duplicate"),
+                    ]
+                )
+            ),
+        )
+
     def test_provider_revision_metadata_is_rejected_by_materialization(self):
         request = item_request(candidates=[item_candidate("new")])
         request["expected_revision"] = "rev-a"
@@ -1861,6 +1968,11 @@ class TestInputSecurityContracts(unittest.TestCase):
                 b'{"operation":"validate","operation":"materialize"}',
                 "duplicate_json_key",
             ),
+            (
+                b'{"operation":"materialize","scope":"project:shop",'
+                b'"scope":"project:other"}',
+                "duplicate_json_key",
+            ),
             (b'{"value":"\xff"}', "invalid_json"),
         ]
         for raw, expected_code in cases:
@@ -1926,6 +2038,11 @@ class TestInputSecurityContracts(unittest.TestCase):
         inputs = (
             (
                 b'{"operation":"validate","operation":"materialize"}',
+                "duplicate_json_key",
+            ),
+            (
+                b'{"operation":"materialize","scope":"project:shop",'
+                b'"scope":"project:other"}',
                 "duplicate_json_key",
             ),
             (b'{"operation":"validate","value":NaN}', "invalid_json_constant"),

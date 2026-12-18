@@ -840,7 +840,31 @@ class EpVerticalIntegrationTests(unittest.TestCase):
                         }
                     ],
                     "postconditions_or_cleanup": ["作成データを削除する"],
-                }
+                },
+                {
+                    "draft_key": "tc-user",
+                    "identity_action": "new",
+                    "reuse_id": None,
+                    "title_or_purpose": "一般ユーザーロールを確認する",
+                    "tr_refs": ["TR-001"],
+                    "tcn_refs": ["TCN-001"],
+                    "ci_refs": [ci_entities[1]["entity_ref"]],
+                    "environment_requirement_refs": [],
+                    "test_data_requirement_refs": ["data:role"],
+                    "priority": "中",
+                    "priority_override_reason": None,
+                    "preconditions": ["対象環境を準備する"],
+                    "test_data": ["role=user"],
+                    "steps": [{"number": 1, "text": "一般ユーザーとして操作する"}],
+                    "expected_results": [
+                        {
+                            "number": 1,
+                            "text": "一般ユーザー向け結果が表示される",
+                            "authority_refs": ["SPEC-001"],
+                        }
+                    ],
+                    "postconditions_or_cleanup": ["作成データを削除する"],
+                },
             ],
             "dispositions": [],
             "previous_tc_ids": [],

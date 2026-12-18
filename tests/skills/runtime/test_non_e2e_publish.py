@@ -44,6 +44,8 @@ class GitPublishTests(unittest.TestCase):
         git(self.a, "branch", "-M", "fixture")
         git(self.a, "push", "-q", "origin", "fixture")
         self.base = git(self.a, "rev-parse", "HEAD")
+        git(self.a, "push", "-q", "origin", self.base + ":refs/heads/trunk")
+        git(self.remote, "symbolic-ref", "HEAD", "refs/heads/trunk")
         self.b = root / "writer-b"
         subprocess.run(
             ["git", "clone", "-q", "-b", "fixture", str(self.remote), str(self.b)],
@@ -71,6 +73,170 @@ class GitPublishTests(unittest.TestCase):
             allowed_prefixes=["tests"],
             prior_content_hashes={file: digest},
         )
+
+    def _mock_git_boundary(
+        self,
+        candidate: str,
+        *,
+        fetch_url: str,
+        push_url: str,
+        branch_oid: str | None = None,
+        branch_ref: str = "refs/heads/fixture",
+        default_oid: str | None = None,
+    ):
+        calls = []
+        state = {
+            "branch_oid": branch_oid or self.base,
+            "pushed": False,
+            "fetched": False,
+        }
+        default_oid = default_oid or self.base
+
+        def completed(args, *, stdout=b"", returncode=0, stderr=b""):
+            return subprocess.CompletedProcess(args, returncode, stdout, stderr)
+
+        def run(args, **_kwargs):
+            command = args[3:]
+            calls.append(command)
+            if command[:2] == ["remote", "get-url"]:
+                url = push_url if "--push" in command else fetch_url
+                return completed(args, stdout=(url + "\n").encode("utf-8"))
+            if command[0] == "ls-remote" and "--symref" in command:
+                output = f"ref: refs/heads/trunk\tHEAD\n{default_oid}\tHEAD\n"
+                return completed(args, stdout=output.encode("ascii"))
+            if command[0] == "ls-remote":
+                return completed(
+                    args,
+                    stdout=f"{state['branch_oid']}\t{branch_ref}\n".encode("ascii"),
+                )
+            if command[0] == "push":
+                state["pushed"] = True
+                state["branch_oid"] = candidate
+                return completed(args)
+            if command[0] == "fetch":
+                state["fetched"] = True
+                return completed(args)
+            if command[0] == "check-ref-format":
+                return completed(args)
+            if command[0] == "status":
+                return completed(args)
+            if command[0] == "rev-list":
+                return completed(
+                    args, stdout=f"{candidate} {self.base}\n".encode("ascii")
+                )
+            if command[0] == "diff":
+                return completed(args, stdout=b"tests/case.txt\x00")
+            if command[0] == "ls-tree":
+                revision = command[1]
+                blob = "b" * 40 if revision in {candidate, "FETCH_HEAD"} else "a" * 40
+                return completed(
+                    args,
+                    stdout=f"100644 blob {blob}\ttests/case.txt\n".encode("ascii"),
+                )
+            if command[0] == "show":
+                return completed(args, stdout=b"old\n")
+            if command[0] == "rev-parse" and command[1] == "FETCH_HEAD":
+                return completed(args, stdout=f"{candidate}\n".encode("ascii"))
+            raise AssertionError(f"unexpected mocked git command: {command!r}")
+
+        return run, calls, state
+
+    def test_mocked_publish_uses_one_verified_endpoint_ref_and_oid(self):
+        candidate, digest = self._candidate(self.a, "tests/case.txt", "new\n")
+        endpoint = "https://publisher:secret-token@example.invalid/repo.git"
+        fake_run, calls, state = self._mock_git_boundary(
+            candidate, fetch_url=endpoint, push_url=endpoint
+        )
+
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=fake_run):
+            result = self._publish(
+                self.a, self.base, candidate, "tests/case.txt", digest
+            )
+
+        self.assertEqual(result["state"], "published_and_readback_verified")
+        self.assertEqual(result["remote"], "origin")
+        self.assertNotIn("secret-token", repr(result))
+        self.assertTrue(state["pushed"])
+        self.assertTrue(state["fetched"])
+        self.assertEqual(
+            [command for command in calls if command[:2] == ["remote", "get-url"]],
+            [
+                ["remote", "get-url", "--all", "origin"],
+                ["remote", "get-url", "--push", "--all", "origin"],
+            ],
+        )
+        remote_commands = [
+            command for command in calls if command[0] in {"ls-remote", "push", "fetch"}
+        ]
+        for command in remote_commands:
+            remote_index = 2
+            self.assertEqual(command[remote_index], "origin")
+        push = next(command for command in remote_commands if command[0] == "push")
+        fetch = next(command for command in remote_commands if command[0] == "fetch")
+        self.assertEqual(push[1], f"--force-with-lease=refs/heads/fixture:{self.base}")
+        self.assertEqual(push[-1], f"{candidate}:refs/heads/fixture")
+        self.assertEqual(fetch[-1], "refs/heads/fixture")
+        target_reads = [
+            command
+            for command in remote_commands
+            if command[0] == "ls-remote" and "--heads" in command
+        ]
+        self.assertEqual(
+            [command[-1] for command in target_reads],
+            ["refs/heads/fixture", "refs/heads/fixture"],
+        )
+        self.assertEqual(
+            [command[0] for command in remote_commands],
+            ["ls-remote", "ls-remote", "push", "ls-remote", "fetch"],
+        )
+
+    def test_mismatched_fetch_and_push_endpoints_fail_before_push_without_leaking(self):
+        candidate, digest = self._candidate(self.a, "tests/case.txt", "new\n")
+        fetch_url = "https://publisher:secret-token@example.invalid/read.git"
+        push_url = "https://publisher:secret-token@example.invalid/write.git"
+        fake_run, calls, state = self._mock_git_boundary(
+            candidate, fetch_url=fetch_url, push_url=push_url
+        )
+
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=fake_run):
+            with self.assertRaisesRegex(
+                MODULE.PublishError, "remote_endpoint_mismatch"
+            ) as caught:
+                self._publish(self.a, self.base, candidate, "tests/case.txt", digest)
+
+        self.assertNotIn("secret-token", str(caught.exception))
+        self.assertNotIn("example.invalid", str(caught.exception))
+        self.assertFalse(state["pushed"])
+        self.assertFalse(any(command[0] == "push" for command in calls))
+        self.assertFalse(any(command[0] == "ls-remote" for command in calls))
+
+    def test_ref_and_oid_mismatches_fail_before_push(self):
+        candidate, digest = self._candidate(self.a, "tests/case.txt", "new\n")
+        endpoint = "https://publisher@example.invalid/repo.git"
+        cases = (
+            ("remote_branch_changed", {"branch_oid": "e" * 40}),
+            ("remote_head_invalid", {"branch_ref": "refs/heads/other"}),
+            ("remote_default_branch_invalid", {"default_oid": "a" * 39}),
+        )
+        for expected_error, options in cases:
+            with self.subTest(expected_error=expected_error):
+                fake_run, calls, state = self._mock_git_boundary(
+                    candidate,
+                    fetch_url=endpoint,
+                    push_url=endpoint,
+                    **options,
+                )
+                with mock.patch.object(MODULE.subprocess, "run", side_effect=fake_run):
+                    with self.assertRaisesRegex(MODULE.PublishError, expected_error):
+                        self._publish(
+                            self.a,
+                            self.base,
+                            candidate,
+                            "tests/case.txt",
+                            digest,
+                        )
+                self.assertFalse(state["pushed"])
+                self.assertFalse(any(command[0] == "push" for command in calls))
 
     def test_first_writer_succeeds_and_stale_second_writer_is_rejected(self):
         first, digest = self._candidate(self.a, "tests/case.txt", "first\n")
@@ -226,10 +392,8 @@ class GitPublishTests(unittest.TestCase):
             self.base,
         )
 
-    def test_remote_default_branch_from_symbolic_ref_is_refused(self):
+    def test_remote_advertised_default_branch_is_refused(self):
         git(self.a, "push", "-q", "origin", self.base + ":refs/heads/trunk")
-        git(self.a, "fetch", "-q", "origin")
-        git(self.a, "remote", "set-head", "origin", "trunk")
         candidate, self._digest = self._candidate(self.a, "tests/case.txt", "new")
         with self.assertRaisesRegex(
             MODULE.PublishError, "protected_or_default_branch_refused"
@@ -242,6 +406,20 @@ class GitPublishTests(unittest.TestCase):
         # A non-default feature branch still publishes normally.
         result = self._publish_branch(self.a, "fixture", self.base, candidate)
         self.assertEqual(result["state"], "published_and_readback_verified")
+
+    def test_missing_remote_default_branch_is_rejected_before_push(self):
+        git(self.remote, "symbolic-ref", "HEAD", "refs/heads/unpublished-default")
+        candidate, self._digest = self._candidate(self.a, "tests/case.txt", "new")
+
+        with self.assertRaisesRegex(
+            MODULE.PublishError, "remote_default_branch_unavailable"
+        ):
+            self._publish_branch(self.a, "fixture", self.base, candidate)
+
+        self.assertEqual(
+            git(self.a, "ls-remote", "origin", "refs/heads/fixture").split()[0],
+            self.base,
+        )
 
 
 if __name__ == "__main__":

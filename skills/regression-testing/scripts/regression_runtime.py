@@ -120,6 +120,7 @@ def build_discovery_snapshot(data: dict[str, Any]) -> dict[str, Any]:
         and all(isinstance(x, str) and x.strip() for x in roots)
     )
     revisions, errors = _revision_map(data.get("source_revisions"))
+    listing_complete = data.get("listing_complete") is True
     if not roots_ok:
         errors.append("authoritative_discovery_roots_missing")
     cases = data.get("cases")
@@ -170,7 +171,7 @@ def build_discovery_snapshot(data: dict[str, Any]) -> dict[str, Any]:
         )
     normalized.sort(key=lambda item: (item["tc_ref"], item["source_ref"]))
     discovery_complete = (
-        bool(data.get("listing_complete"))
+        listing_complete
         and roots_ok
         and not any(
             "source_revision" in issue
@@ -193,7 +194,7 @@ def build_discovery_snapshot(data: dict[str, Any]) -> dict[str, Any]:
     return {
         "snapshot_ref": snapshot_ref,
         **source_snapshot,
-        "listing_complete": bool(data.get("listing_complete")),
+        "listing_complete": listing_complete,
         "discovery_complete": discovery_complete,
         "lifecycle_complete": lifecycle_complete,
         "complete": discovery_complete and lifecycle_complete and not errors,
@@ -1568,6 +1569,7 @@ def scan_activity_files(
     root: str | Path, *, listing_complete: bool = True
 ) -> dict[str, Any]:
     """Fixed-root direct scan; callers must report listing truncation or failures."""
+    complete = listing_complete is True
     try:
         files = sorted(
             (
@@ -1585,6 +1587,6 @@ def scan_activity_files(
         }
     return {
         "activity_refs": [p.stem for p in files],
-        "complete": bool(listing_complete),
-        "unresolved": [] if listing_complete else ["listing_incomplete_or_truncated"],
+        "complete": complete,
+        "unresolved": [] if complete else ["listing_incomplete_or_truncated"],
     }

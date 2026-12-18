@@ -102,11 +102,10 @@ def _runtime_metadata(skill: str, unit: str) -> dict:
 
 class RuntimePortabilityTests(unittest.TestCase):
     def test_all_skill_local_contracts_are_byte_identical(self) -> None:
-        paths = [
-            REPO_ROOT / "skills" / skill / "scripts" / "runtime_contract.py"
-            for skill in RUNTIME_CONTRACT_SKILLS
-        ]
-        self.assertTrue(all(path.is_file() for path in paths))
+        paths = sorted((REPO_ROOT / "skills").glob("*/scripts/runtime_contract.py"))
+        self.assertEqual(
+            [path.parents[1].name for path in paths], sorted(RUNTIME_CONTRACT_SKILLS)
+        )
         self.assertEqual(len({path.read_bytes() for path in paths}), 1)
 
     def test_generators_have_no_repo_local_import_other_than_runtime_contract(

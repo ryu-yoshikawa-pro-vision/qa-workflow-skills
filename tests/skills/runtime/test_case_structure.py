@@ -9,6 +9,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = REPO_ROOT / "skills" / "test-case-design" / "scripts" / "case_structure.py"
+WORKFLOW_SCRIPT = (
+    REPO_ROOT / "skills" / "qa-workflow" / "scripts" / "workflow_runtime.py"
+)
 RUNTIME_PATH = (
     REPO_ROOT / "skills" / "test-case-design" / "scripts" / "runtime_contract.py"
 )
@@ -51,10 +54,11 @@ def metadata() -> dict:
 
 
 def run(value: dict, *, meta: dict | None = None) -> dict:
+    runtime_metadata = meta or metadata()
     result = subprocess.run(
         [sys.executable, str(SCRIPT)],
         input=json.dumps(
-            {"metadata": meta or metadata(), "input": value}, ensure_ascii=False
+            {"metadata": runtime_metadata, "input": value}, ensure_ascii=False
         ).encode(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -64,6 +68,62 @@ def run(value: dict, *, meta: dict | None = None) -> dict:
     if result.stderr:
         raise AssertionError(result.stderr.decode())
     return json.loads(result.stdout)
+
+
+def run_workflow(value: dict) -> dict:
+    result = subprocess.run(
+        [sys.executable, str(WORKFLOW_SCRIPT)],
+        input=json.dumps(value, ensure_ascii=False).encode(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=REPO_ROOT,
+        check=False,
+    )
+    if result.stderr:
+        raise AssertionError(result.stderr.decode())
+    return json.loads(result.stdout)
+
+
+def verify_evidence(value: dict, result: dict, *, meta: dict | None = None) -> dict:
+    runtime_metadata = meta or metadata()
+    artifact = "".join(
+        (
+            runtime.render_runtime_input("test-case-design", runtime_metadata, value),
+            runtime.render_runtime_result("test-case-design", result),
+            runtime.render_machine_entities(
+                "test-case-design", result["payload"]["entities"]
+            ),
+        )
+    )
+    return runtime.verify_runtime_evidence(
+        {
+            "operation": "verify_runtime_evidence",
+            "skill": "test-case-design",
+            "normalized_skill_input": value,
+            "artifact_markdown": artifact,
+            "previous_artifact_markdown": None,
+            "partial_rerun": False,
+        }
+    )
+
+
+def render_artifact(
+    value: dict,
+    result: dict,
+    meta: dict,
+    source_entities: list[dict],
+    test_case_entities: list[dict],
+) -> str:
+    blocks = [
+        runtime.render_runtime_input("test-case-design", meta, value),
+        runtime.render_runtime_result("test-case-design", result),
+    ]
+    grouped: dict[str, list[dict]] = {"test-case-design": test_case_entities}
+    for entity in source_entities:
+        grouped.setdefault(entity["skill"], []).append(entity)
+    for skill, entities in sorted(grouped.items()):
+        blocks.append(runtime.render_machine_entities(skill, entities))
+    return "".join(blocks)
 
 
 def valid_input() -> dict:
@@ -338,7 +398,8 @@ class CaseStructureRuntimeTests(unittest.TestCase):
         self.assertEqual(result["payload"]["inactive_tc_history"], [])
 
     def test_ci_machine_content_is_materialized_to_stable_tc(self) -> None:
-        result = run(valid_input())
+        value = valid_input()
+        result = run(value)
         self.assertEqual(result["runtime_status"], "ok")
         self.assertEqual(result["result_status"], "ready")
         self.assertEqual(
@@ -348,6 +409,696 @@ class CaseStructureRuntimeTests(unittest.TestCase):
         entity = result["payload"]["entities"][0]
         self.assertEqual(entity["entity_type"], "tc")
         self.assertEqual(entity["content"]["ci_refs"], ["TCN-001-CI01"])
+        self.assertTrue(verify_evidence(value, result)["valid"])
+
+    def test_current_ci_without_case_or_disposition_is_unresolved(self) -> None:
+        value = valid_input()
+        value["test_cases"] = []
+        result = run(value)
+
+        self.assertEqual(result["runtime_status"], "ok", result)
+        self.assertEqual(result["result_status"], "unresolved", result)
+        self.assertTrue(
+            any(
+                issue["violation_type"] == "coverage_item_not_closed"
+                and issue["ci_id"] == "TCN-001-CI01"
+                and issue["blocking"] is True
+                for issue in result["issues"]
+            ),
+            result,
+        )
+        self.assertTrue(verify_evidence(value, result)["valid"])
+
+        false_ready = json.loads(json.dumps(result))
+        false_ready["result_status"] = "ready"
+        false_ready["issues"] = []
+        false_ready["payload"]["violations"] = []
+        rejected = verify_evidence(value, false_ready)
+        self.assertFalse(rejected["valid"], rejected)
+        self.assertTrue(
+            any(
+                issue["issue_type"] == "ready_coverage_item_not_closed"
+                for issue in rejected["issues"]
+            ),
+            rejected,
+        )
+
+        old_ready = json.loads(json.dumps(result))
+        old_ready["result_status"] = "ready"
+        old_ready["issues"] = []
+        old_ready["payload"]["violations"] = []
+        old_ready["generator_implementation_fingerprint"] = "sha256:" + "0" * 64
+        rejected_old = verify_evidence(value, old_ready)
+        self.assertFalse(rejected_old["valid"], rejected_old)
+        self.assertTrue(
+            any(
+                issue["issue_type"] == "stale_generator_implementation"
+                for issue in rejected_old["issues"]
+            ),
+            rejected_old,
+        )
+
+    def test_malformed_closure_ci_reference_returns_invalid_evidence(self) -> None:
+        value = valid_input()
+        value["test_cases"] = []
+        result = run(value)
+        self.assertEqual(result["result_status"], "unresolved", result)
+        result["payload"]["violations"][0]["ci_id"] = []
+
+        checked = verify_evidence(value, result)
+
+        self.assertFalse(checked["valid"], checked)
+        self.assertTrue(
+            any(
+                issue["issue_type"] == "ready_test_case_revalidation_failed"
+                and "closure CI reference is invalid" in issue.get("message", "")
+                for issue in checked["issues"]
+            ),
+            checked,
+        )
+
+    def test_disposition_can_close_current_ci_without_a_test_case(self) -> None:
+        value = valid_input()
+        complete_drafts = json.loads(json.dumps(value["test_cases"]))
+        tcn = runtime.make_machine_entity(
+            "test-condition-design",
+            "tcn",
+            "TCN-001",
+            {
+                "tcn_id": "TCN-001",
+                "tr_refs": ["TR-001"],
+                "priority": 2,
+                "scope_refs": [],
+            },
+        )
+        ci = runtime.make_machine_entity(
+            "test-condition-design",
+            "ci",
+            "TCN-001-CI01",
+            value["coverage_items"][0] | {"ci_id": "TCN-001-CI01"},
+            model_key="ep-001",
+        )
+        authority = runtime.make_machine_entity(
+            "spec-analysis", "authority", "SPEC-001", {"title": "Checkout contract"}
+        )
+        requirement = runtime.make_machine_entity(
+            "test-requirement-design",
+            "tr",
+            "TR-001",
+            {"text": "checkout completes", "scope_refs": []},
+        )
+        data_requirement = runtime.make_machine_entity(
+            "test-condition-design",
+            "test_data_requirement",
+            "data:role",
+            value["test_data_requirements"][0],
+        )
+        environment = runtime.make_machine_entity(
+            "test-analysis",
+            "environment_requirement",
+            "ENV-001",
+            value["environment_requirements"][0]
+            | {"source_model_key": None, "source_target_versions": []},
+        )
+        current_entities = [
+            requirement,
+            tcn,
+            ci,
+            authority,
+            data_requirement,
+            environment,
+        ]
+        current_metadata = metadata()
+        current_metadata["input_mode"] = "artifact"
+        current_metadata["upstream_entities"] = [
+            {
+                "skill": entity["skill"],
+                "entity_type": entity["entity_type"],
+                "entity_ref": entity["entity_ref"],
+                "content": entity["content"],
+            }
+            for entity in current_entities
+        ]
+        value["coverage_items"] = [ci]
+        value["test_cases"] = []
+        value["dispositions"] = [
+            {
+                "upstream_entity": {
+                    key: ci[key]
+                    for key in (
+                        "skill",
+                        "entity_type",
+                        "entity_ref",
+                        "content_fingerprint",
+                    )
+                },
+                "handling": "対象外",
+                "reason": "The current specification excludes this item.",
+                "authority_refs": ["SPEC-001"],
+                "covered_by_entity": None,
+            }
+        ]
+
+        result = run(value, meta=current_metadata)
+
+        self.assertEqual(result["runtime_status"], "ok", result)
+        self.assertEqual(result["result_status"], "ready", result)
+        self.assertEqual(result["payload"]["test_cases"], [])
+        self.assertEqual(len(result["payload"]["dispositions"]), 1)
+        self.assertFalse(
+            any(
+                issue["violation_type"] == "coverage_item_not_closed"
+                for issue in result["issues"]
+            ),
+            result,
+        )
+
+        double_closed = json.loads(json.dumps(value))
+        double_closed["test_cases"] = complete_drafts
+        overlapping = run(double_closed, meta=current_metadata)
+        self.assertEqual(overlapping["runtime_status"], "ok", overlapping)
+        self.assertEqual(overlapping["result_status"], "unresolved", overlapping)
+        self.assertTrue(
+            any(
+                issue["violation_type"] == "coverage_item_closed_twice"
+                and issue["ci_id"] == "TCN-001-CI01"
+                for issue in overlapping["issues"]
+            ),
+            overlapping,
+        )
+
+    def test_partial_rerun_counts_only_verified_complete_carried_ci_closure(
+        self,
+    ) -> None:
+        base = valid_input()
+        ci_one = runtime.make_machine_entity(
+            "test-condition-design",
+            "ci",
+            "TCN-001-CI01",
+            base["coverage_items"][0] | {"ci_id": "TCN-001-CI01"},
+            model_key="ep-001",
+        )
+        ci_two = runtime.make_machine_entity(
+            "test-condition-design",
+            "ci",
+            "TCN-001-CI02",
+            {
+                **base["coverage_items"][0],
+                "ci_id": "TCN-001-CI02",
+                "execution": {"input": {"role": "user"}},
+            },
+            model_key="ep-001",
+        )
+        tcn = runtime.make_machine_entity(
+            "test-condition-design",
+            "tcn",
+            "TCN-001",
+            {
+                "tcn_id": "TCN-001",
+                "tr_refs": ["TR-001"],
+                "priority": 2,
+                "scope_refs": [],
+            },
+        )
+        tr = runtime.make_machine_entity(
+            "test-requirement-design",
+            "tr",
+            "TR-001",
+            {"text": "checkout completes", "scope_refs": []},
+        )
+        authority = runtime.make_machine_entity(
+            "spec-analysis", "authority", "SPEC-001", {"title": "Checkout contract"}
+        )
+        environment = runtime.make_machine_entity(
+            "test-analysis",
+            "environment_requirement",
+            "ENV-001",
+            base["environment_requirements"][0]
+            | {"source_model_key": None, "source_target_versions": []},
+        )
+        data_requirement = runtime.make_machine_entity(
+            "test-condition-design",
+            "test_data_requirement",
+            "data:role",
+            base["test_data_requirements"][0],
+        )
+        source_entities = [
+            tcn,
+            ci_one,
+            ci_two,
+            tr,
+            authority,
+            environment,
+            data_requirement,
+        ]
+        current_metadata = metadata()
+        current_metadata["input_mode"] = "artifact"
+        current_metadata["upstream_entities"] = [
+            {
+                "skill": entity["skill"],
+                "entity_type": entity["entity_type"],
+                "entity_ref": entity["entity_ref"],
+                "content": entity["content"],
+            }
+            for entity in source_entities
+        ]
+
+        first_case = json.loads(json.dumps(base["test_cases"][0]))
+        second_case = json.loads(json.dumps(first_case))
+        second_case.update(
+            {
+                "draft_key": "tc-user",
+                "title_or_purpose": "利用者ロールを確認する",
+                "ci_refs": ["TCN-001-CI02"],
+                "test_data": ["role=admin"],
+                "steps": [{"number": 1, "text": "利用者として操作する"}],
+                "expected_results": [
+                    {
+                        "number": 1,
+                        "text": "利用者向け結果が表示される",
+                        "authority_refs": ["SPEC-001"],
+                    }
+                ],
+            }
+        )
+        previous_input = json.loads(json.dumps(base))
+        previous_input.update(
+            {
+                "coverage_items": [ci_one, ci_two],
+                "environment_requirements": [environment],
+                "test_data_requirements": [data_requirement],
+                "test_cases": [first_case, second_case],
+            }
+        )
+        previous_result = run(previous_input, meta=current_metadata)
+        self.assertEqual(previous_result["result_status"], "ready", previous_result)
+        previous_artifact = render_artifact(
+            previous_input,
+            previous_result,
+            current_metadata,
+            source_entities,
+            previous_result["payload"]["entities"],
+        )
+
+        partial_input = json.loads(json.dumps(previous_input))
+        current_case = json.loads(json.dumps(second_case))
+        current_case.update({"identity_action": "reuse", "reuse_id": "TC-002"})
+        partial_input.update(
+            {
+                "coverage_items": [ci_two],
+                "test_cases": [current_case],
+                "previous_tc_ids": previous_result["payload"]["tc_id_state"],
+                "update_scope_tc_ids": ["TC-002"],
+            }
+        )
+        partial_result = run(partial_input, meta=current_metadata)
+        self.assertEqual(partial_result["result_status"], "unresolved", partial_result)
+        self.assertEqual(
+            [row["ci_id"] for row in partial_result["payload"]["violations"]],
+            ["TCN-001-CI01"],
+        )
+        carried_case = next(
+            row
+            for row in previous_result["payload"]["entities"]
+            if row["entity_ref"] == "TC-001"
+        )
+        partial_artifact = render_artifact(
+            partial_input,
+            partial_result,
+            current_metadata,
+            source_entities,
+            [carried_case, *partial_result["payload"]["entities"]],
+        )
+        checked = runtime.verify_runtime_evidence(
+            {
+                "operation": "verify_runtime_evidence",
+                "skill": "test-case-design",
+                "normalized_skill_input": partial_input,
+                "artifact_markdown": partial_artifact,
+                "previous_artifact_markdown": previous_artifact,
+                "partial_rerun": True,
+            }
+        )
+        self.assertTrue(checked["valid"], checked)
+        self.assertIn(
+            ("test-case-design", "tc", "TC-001"),
+            {
+                (row["skill"], row["entity_type"], row["entity_ref"])
+                for row in checked["current_structure_state"]["carry_forward_entities"]
+            },
+        )
+        self.assertFalse(
+            any(
+                issue["issue_type"] == "ready_coverage_item_not_closed"
+                for issue in checked["issues"]
+            ),
+            checked,
+        )
+        effective_partial_result = checked["current_structure_state"][
+            "runtime_results"
+        ][0]["result"]
+        self.assertEqual(effective_partial_result["result_status"], "ready")
+
+        full_ci_input = json.loads(json.dumps(partial_input))
+        full_ci_input["coverage_items"] = [ci_one, ci_two]
+        full_ci_result = run(full_ci_input, meta=current_metadata)
+        self.assertEqual(full_ci_result["result_status"], "unresolved", full_ci_result)
+        self.assertEqual(
+            [row["ci_id"] for row in full_ci_result["payload"]["violations"]],
+            ["TCN-001-CI01"],
+        )
+        full_ci_artifact = render_artifact(
+            full_ci_input,
+            full_ci_result,
+            current_metadata,
+            source_entities,
+            [carried_case, *full_ci_result["payload"]["entities"]],
+        )
+        full_ci_checked = runtime.verify_runtime_evidence(
+            {
+                "operation": "verify_runtime_evidence",
+                "skill": "test-case-design",
+                "normalized_skill_input": full_ci_input,
+                "artifact_markdown": full_ci_artifact,
+                "previous_artifact_markdown": previous_artifact,
+                "partial_rerun": True,
+            }
+        )
+        self.assertTrue(full_ci_checked["valid"], full_ci_checked)
+        effective_result = full_ci_checked["current_structure_state"][
+            "runtime_results"
+        ][0]["result"]
+        self.assertEqual(effective_result["result_status"], "ready")
+        self.assertEqual(effective_result["payload"]["violations"], [])
+        self.assertEqual(effective_result["issues"], [])
+
+        incomplete_current_input = json.loads(json.dumps(full_ci_input))
+        incomplete_current_input["test_cases"][0]["expected_results"] = []
+        incomplete_current_result = run(incomplete_current_input, meta=current_metadata)
+        self.assertEqual(incomplete_current_result["result_status"], "unresolved")
+        incomplete_current_artifact = render_artifact(
+            incomplete_current_input,
+            incomplete_current_result,
+            current_metadata,
+            source_entities,
+            [carried_case, *incomplete_current_result["payload"]["entities"]],
+        )
+        incomplete_current_checked = runtime.verify_runtime_evidence(
+            {
+                "operation": "verify_runtime_evidence",
+                "skill": "test-case-design",
+                "normalized_skill_input": incomplete_current_input,
+                "artifact_markdown": incomplete_current_artifact,
+                "previous_artifact_markdown": previous_artifact,
+                "partial_rerun": True,
+            }
+        )
+        self.assertTrue(incomplete_current_checked["valid"], incomplete_current_checked)
+        incomplete_effective_result = incomplete_current_checked[
+            "current_structure_state"
+        ]["runtime_results"][0]["result"]
+        self.assertEqual(incomplete_effective_result["result_status"], "unresolved")
+        self.assertEqual(
+            {
+                row["violation_type"]
+                for row in incomplete_effective_result["payload"]["violations"]
+            },
+            {"test_case_expected_results_missing"},
+        )
+
+        finalized_artifact = render_artifact(
+            full_ci_input,
+            effective_result,
+            current_metadata,
+            source_entities,
+            [carried_case, *full_ci_result["payload"]["entities"]],
+        )
+        finalized_checked = runtime.verify_runtime_evidence(
+            {
+                "operation": "verify_runtime_evidence",
+                "skill": "test-case-design",
+                "normalized_skill_input": full_ci_input,
+                "artifact_markdown": finalized_artifact,
+                "previous_artifact_markdown": previous_artifact,
+                "partial_rerun": True,
+            }
+        )
+        self.assertTrue(finalized_checked["valid"], finalized_checked)
+        self.assertEqual(
+            finalized_checked["current_structure_state"]["runtime_results"][0][
+                "result"
+            ]["result_status"],
+            "ready",
+        )
+
+        workflow_input = json.loads(json.dumps(full_ci_input))
+        workflow_input["upstream_entities"] = [
+            {
+                "skill": entity["skill"],
+                "entity_type": entity["entity_type"],
+                "entity_ref": entity["entity_ref"],
+            }
+            for entity in source_entities
+        ]
+        workflow_runtime_row = runtime._runtime_unit_result_row(effective_result)
+        workflow_metadata = {
+            "envelope_version": "1",
+            "skill": "qa-workflow",
+            "runtime_contract_version": "runtime-v2",
+            "generator_contract_version": "workflow-runtime-v2",
+            "runtime_unit_key": "artifact:workflow_runtime:all",
+            "model_key": None,
+            "model_type": None,
+            "technique_slug": None,
+            "selection_source": None,
+            "selection_key": None,
+            "scope_key": "all",
+            "input_mode": "artifact",
+            "upstream_entities": [],
+            "upstream_runtime_units": [],
+            "static_data_versions": {},
+            "authority_refs": [],
+            "reference_refs": [],
+        }
+        requested_scope = {
+            "skill": "test-case-design",
+            "target": None,
+            "execution_range": None,
+            "requirement": "required",
+        }
+        workflow_request = {
+            "metadata": workflow_metadata,
+            "input": {
+                "workflow_ref": "00000000-0000-4000-8000-000000000042",
+                "requested_scopes": [requested_scope],
+                "started_requested_scopes": [requested_scope],
+                "workflow_scopes": [
+                    {
+                        "skill": "test-case-design",
+                        "target": None,
+                        "execution_range": None,
+                        "input_mode": "artifact",
+                        "normalized_input": workflow_input,
+                        "current_structure_state": finalized_checked[
+                            "current_structure_state"
+                        ],
+                    }
+                ],
+                "runtime_units": [workflow_runtime_row],
+                "current_runtime_units": [workflow_runtime_row],
+                "current_entities": [
+                    *source_entities,
+                    carried_case,
+                    *full_ci_result["payload"]["entities"],
+                ],
+                "unsupported_item_closures": [],
+            },
+        }
+        workflow_result = run_workflow(workflow_request)
+        self.assertEqual(workflow_result["result_status"], "ready", workflow_result)
+        self.assertTrue(workflow_result["payload"]["can_complete"], workflow_result)
+
+        carried_only_input = json.loads(json.dumps(previous_input))
+        carried_only_input.update(
+            {
+                "coverage_items": [ci_one],
+                "test_cases": [],
+                "previous_tc_ids": previous_result["payload"]["tc_id_state"],
+                "update_scope_tc_ids": [],
+            }
+        )
+        carried_only_result = run(carried_only_input, meta=current_metadata)
+        self.assertEqual(
+            carried_only_result["result_status"], "unresolved", carried_only_result
+        )
+        empty_current_coverage_input = json.loads(json.dumps(carried_only_input))
+        empty_current_coverage_input["coverage_items"] = []
+        empty_current_coverage_result = run(
+            empty_current_coverage_input, meta=current_metadata
+        )
+        self.assertEqual(
+            empty_current_coverage_result["result_status"],
+            "unresolved",
+            empty_current_coverage_result,
+        )
+        self.assertEqual(
+            {
+                row["ci_id"]
+                for row in empty_current_coverage_result["payload"]["violations"]
+            },
+            {"TCN-001-CI01", "TCN-001-CI02"},
+        )
+        carried_only_artifact = render_artifact(
+            carried_only_input,
+            carried_only_result,
+            current_metadata,
+            source_entities,
+            previous_result["payload"]["entities"],
+        )
+        carried_only_checked = runtime.verify_runtime_evidence(
+            {
+                "operation": "verify_runtime_evidence",
+                "skill": "test-case-design",
+                "normalized_skill_input": carried_only_input,
+                "artifact_markdown": carried_only_artifact,
+                "previous_artifact_markdown": previous_artifact,
+                "partial_rerun": True,
+            }
+        )
+        self.assertTrue(carried_only_checked["valid"], carried_only_checked)
+        self.assertEqual(
+            carried_only_checked["current_structure_state"]["runtime_results"][0][
+                "result"
+            ]["result_status"],
+            "ready",
+        )
+
+        incomplete_case = json.loads(json.dumps(first_case))
+        incomplete_case["steps"] = []
+        incomplete_input = json.loads(json.dumps(previous_input))
+        incomplete_input["test_cases"] = [incomplete_case, second_case]
+        incomplete_previous_result = run(incomplete_input, meta=current_metadata)
+        incomplete_previous_artifact = render_artifact(
+            incomplete_input,
+            incomplete_previous_result,
+            current_metadata,
+            source_entities,
+            incomplete_previous_result["payload"]["entities"],
+        )
+        incomplete_carried_case = next(
+            row
+            for row in incomplete_previous_result["payload"]["entities"]
+            if row["entity_ref"] == "TC-001"
+        )
+        incomplete_partial_artifact = render_artifact(
+            partial_input,
+            effective_partial_result,
+            current_metadata,
+            source_entities,
+            [incomplete_carried_case, *partial_result["payload"]["entities"]],
+        )
+        unresolved_incomplete_partial_artifact = render_artifact(
+            partial_input,
+            partial_result,
+            current_metadata,
+            source_entities,
+            [incomplete_carried_case, *partial_result["payload"]["entities"]],
+        )
+        unresolved_incomplete_carry = runtime.verify_runtime_evidence(
+            {
+                "operation": "verify_runtime_evidence",
+                "skill": "test-case-design",
+                "normalized_skill_input": partial_input,
+                "artifact_markdown": unresolved_incomplete_partial_artifact,
+                "previous_artifact_markdown": incomplete_previous_artifact,
+                "partial_rerun": True,
+            }
+        )
+        self.assertTrue(
+            unresolved_incomplete_carry["valid"], unresolved_incomplete_carry
+        )
+        incomplete_carry_result = unresolved_incomplete_carry[
+            "current_structure_state"
+        ]["runtime_results"][0]["result"]
+        self.assertEqual(incomplete_carry_result["result_status"], "unresolved")
+        self.assertTrue(
+            any(
+                row["violation_type"] == "test_case_steps_missing"
+                and row["entity_ref"] == "TC-001"
+                for row in incomplete_carry_result["payload"]["violations"]
+            ),
+            incomplete_carry_result,
+        )
+        self.assertFalse(
+            any(
+                row["violation_type"] == "coverage_item_not_closed"
+                for row in incomplete_carry_result["payload"]["violations"]
+            ),
+            incomplete_carry_result,
+        )
+
+        rejected_carry = runtime.verify_runtime_evidence(
+            {
+                "operation": "verify_runtime_evidence",
+                "skill": "test-case-design",
+                "normalized_skill_input": partial_input,
+                "artifact_markdown": incomplete_partial_artifact,
+                "previous_artifact_markdown": incomplete_previous_artifact,
+                "partial_rerun": True,
+            }
+        )
+        self.assertFalse(rejected_carry["valid"], rejected_carry)
+        self.assertTrue(
+            any(
+                issue["issue_type"] == "ready_test_case_content_incomplete"
+                and issue["entity_ref"] == "TC-001"
+                and issue["field"] == "steps"
+                for issue in rejected_carry["issues"]
+            ),
+            rejected_carry,
+        )
+
+    def test_empty_steps_or_expected_results_are_unresolved(self) -> None:
+        cases = (
+            ("steps", "test_case_steps_missing"),
+            ("expected_results", "test_case_expected_results_missing"),
+        )
+        for field, violation_type in cases:
+            with self.subTest(field=field):
+                value = valid_input()
+                value["test_cases"][0][field] = []
+                result = run(value)
+
+                self.assertEqual(result["runtime_status"], "ok", result)
+                self.assertEqual(result["result_status"], "unresolved", result)
+                self.assertTrue(
+                    any(
+                        issue["violation_type"] == violation_type
+                        and issue["blocking"] is True
+                        for issue in result["issues"]
+                    ),
+                    result,
+                )
+                self.assertEqual(
+                    [row["entity_type"] for row in result["payload"]["entities"]],
+                    ["tc"],
+                )
+                self.assertTrue(verify_evidence(value, result)["valid"])
+
+                false_ready = json.loads(json.dumps(result))
+                false_ready["result_status"] = "ready"
+                false_ready["issues"] = []
+                false_ready["payload"]["violations"] = []
+                rejected = verify_evidence(value, false_ready)
+                self.assertFalse(rejected["valid"], rejected)
+                self.assertTrue(
+                    any(
+                        issue["issue_type"] == "ready_test_case_content_incomplete"
+                        and issue["field"] == field
+                        for issue in rejected["issues"]
+                    ),
+                    rejected,
+                )
 
     def test_tc_dependency_freshness_tracks_each_explicit_machine_entity_ref(
         self,
@@ -464,6 +1215,7 @@ class CaseStructureRuntimeTests(unittest.TestCase):
         ]
         result = run(value, meta=current_meta)
         self.assertEqual(result["result_status"], "ready", result)
+        self.assertTrue(verify_evidence(value, result, meta=current_meta)["valid"])
         tc = next(
             row for row in result["payload"]["entities"] if row["entity_type"] == "tc"
         )
@@ -484,6 +1236,18 @@ class CaseStructureRuntimeTests(unittest.TestCase):
             row
             for row in result["payload"]["entities"]
             if row["entity_type"] == "disposition"
+        )
+        self.assertEqual(
+            disposition["content"]["covered_by_entity"],
+            {
+                key: ci_01[key]
+                for key in (
+                    "skill",
+                    "entity_type",
+                    "entity_ref",
+                    "content_fingerprint",
+                )
+            },
         )
         self.assertEqual(
             {
