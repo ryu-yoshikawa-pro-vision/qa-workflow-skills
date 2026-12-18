@@ -174,6 +174,34 @@ def _report_path(value: Any, repo_root: str | None) -> str:
     return _relative(candidate)
 
 
+def _vitest_name_exclusions(
+    declaration: Any,
+    selected_keys: set[tuple[str, tuple[str, ...]]],
+    project_name: str | None,
+) -> tuple[str, dict[tuple[str, tuple[str, ...]], str]]:
+    if not isinstance(declaration, dict) or set(declaration) != {"pattern", "tests"}:
+        raise ContractError("invalid_vitest_name_filter_exclusions")
+    pattern = _required_str(declaration["pattern"], "vitest_name_filter_pattern")
+    tests = declaration["tests"]
+    if not isinstance(tests, list) or not tests:
+        raise ContractError("empty_vitest_name_filter_exclusions")
+    selected_paths = {path for path, _ in selected_keys}
+    exclusions = {}
+    for row in tests:
+        if not isinstance(row, dict) or row.get("project_name") != project_name:
+            raise ContractError("invalid_vitest_name_filter_exclusion_identity")
+        key = _test_key(
+            row.get("path"), row.get("title_path"), reporter_format="vitest-json"
+        )
+        if key in selected_keys or key in exclusions or key[0] not in selected_paths:
+            raise ContractError("invalid_vitest_name_filter_exclusion_identity")
+        status = row.get("expected_raw_status")
+        if status not in ("skipped", "todo"):
+            raise ContractError("invalid_vitest_name_filter_exclusion_status")
+        exclusions[key] = status
+    return pattern, exclusions
+
+
 def reconcile_vitest(
     *,
     selected: list[dict[str, Any]],
@@ -185,6 +213,7 @@ def reconcile_vitest(
     project_name: str | None = None,
     project_verified: bool = False,
     reporter_format: str = "vitest-json",
+    vitest_name_filter_exclusions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compare the selected test population to Vitest or Jest JSON reporter output.
 
@@ -220,7 +249,15 @@ def reconcile_vitest(
         _test_key(t.get("path"), t.get("title_path"), reporter_format=reporter_format)
         for t in selected
     )
+    pattern, exclusions = None, {}
+    if vitest_name_filter_exclusions is not None:
+        if reporter_format != "vitest-json" or selection_verified is not True:
+            raise ContractError("vitest_name_filter_exclusions_unverified")
+        pattern, exclusions = _vitest_name_exclusions(
+            vitest_name_filter_exclusions, set(wanted), project_name
+        )
     raw: list[dict[str, Any]] = []
+    file_paths: Counter[str] = Counter()
     failed_suites_without_tests: list[str] = []
     inconsistent_suites: list[str] = []
     for file in report["testResults"]:
@@ -229,6 +266,7 @@ def reconcile_vitest(
         ):
             raise ContractError("invalid_report_file")
         path = _report_path(file.get("name"), repo_root)
+        file_paths[path] += 1
         status = file.get("status")
         if status not in {"passed", "failed", "pending", "todo", "skipped"}:
             inconsistent_suites.append(path)
@@ -305,22 +343,29 @@ def reconcile_vitest(
                 "tc_verdict": None,
             }
         )
+    excluded_matches = {
+        row["key"]: row["raw_status"]
+        for row in raw
+        if seen[row["key"]] == 1 and exclusions.get(row["key"]) == row["raw_status"]
+    }
     unplanned = [
         {"path": path, "title_path": list(titles), "count": count}
         for (path, titles), count in seen.items()
-        if (path, titles) not in wanted
+        if (path, titles) not in wanted and (path, titles) not in excluded_matches
     ]
     complete = (
         selection_verified is True
         and reporter_consistent
         and not failed_suites_without_tests
         and not unplanned
-        and wanted == seen
+        and wanted + Counter(excluded_matches.keys()) == seen
+        and excluded_matches == exclusions
+        and (not exclusions or file_paths == Counter({path: 1 for path, _ in wanted}))
         and all(
             x["runner_status"] not in {"ambiguous", "not_collected"} for x in results
         )
     )
-    return {
+    result = {
         "source_revision": source_revision,
         "raw_ref": raw_ref,
         "raw_assertion_count": len(raw),
@@ -335,6 +380,13 @@ def reconcile_vitest(
         "tc_verdicts_assessed": False,
         "attempt_completeness": "not_provided_by_reporter",
     }
+    if pattern is not None:
+        result["vitest_name_filter"] = pattern
+        result["filtered_out"] = [
+            {"path": path, "title_path": list(titles), "raw_status": status}
+            for (path, titles), status in excluded_matches.items()
+        ]
+    return result
 
 
 def _reconcile_individual_results(

@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -26,6 +27,7 @@ from contract import (
     ContractError,
     _json_equal_strict,
     _test_key,
+    _vitest_name_exclusions,
     compare_direct,
     compare_metrics,
     diagnosis,
@@ -101,6 +103,25 @@ def _argv(value: Any, name: str, cwd: Path) -> list[str]:
     if not available:
         raise RunnerError(f"runner_missing_{name}")
     return value
+
+
+# CAC's mri parser applies JavaScript Number() to non-boolean options.
+# Refuse numeric spellings (including overflow) rather than matching strings
+# that can be reinterpreted, such as an omitted filter represented by 0.
+_VITEST_NUMERIC_ARG = re.compile(
+    r"(?:[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+    r"|0(?:[xX][0-9a-fA-F]+|[bB][01]+|[oO][0-7]+))"
+)
+
+
+def _literal_vitest_scope_argument(value: str) -> bool:
+    stripped = re.sub(r"^[\s\ufeff]+|[\s\ufeff]+$", "", value)
+    return bool(
+        stripped
+        and not value.startswith("-")
+        and "{reporter_file}" not in value
+        and _VITEST_NUMERIC_ARG.fullmatch(stripped) is None
+    )
 
 
 def _git_head(repo: Path) -> str:
@@ -561,6 +582,8 @@ def execute(plan: dict[str, Any], artifacts_root: Path) -> dict[str, Any]:
         kind, set()
     ):
         raise RunnerError("unsupported_reporter_format")
+    if "vitest_name_filter_exclusions" in plan and reporter_format != "vitest-json":
+        raise RunnerError("vitest_name_filter_exclusions_unverified")
     if reporter_format is not None:
         if plan.get("direct_tc") is True:
             raise RunnerError("reporter_not_supported_for_direct_tc")
@@ -587,6 +610,7 @@ def execute(plan: dict[str, Any], artifacts_root: Path) -> dict[str, Any]:
             identities.append((*identity, project or "default"))
         if len(identities) != len(set(identities)):
             raise RunnerError("duplicate_selected_test")
+        project_name = None
         if reporter_format in {"vitest-json", "jest-json"}:
             named = {item.get("project_name") for item in selected}
             if any(name is not None for name in named):
@@ -610,6 +634,63 @@ def execute(plan: dict[str, Any], artifacts_root: Path) -> dict[str, Any]:
                 # finding one matching argument does NOT prove a single project.
                 if declared_projects != [project_name]:
                     raise RunnerError("vitest_project_filter_unverified")
+        if "vitest_name_filter_exclusions" in plan:
+            try:
+                pattern, _ = _vitest_name_exclusions(
+                    plan["vitest_name_filter_exclusions"],
+                    {key[:2] for key in identities},
+                    project_name,
+                )
+            except ContractError as exc:
+                raise RunnerError(str(exc)) from exc
+            if not _literal_vitest_scope_argument(pattern):
+                raise RunnerError("vitest_name_filter_unverified")
+            if project_name is not None and not _literal_vitest_scope_argument(
+                project_name
+            ):
+                raise RunnerError("vitest_project_filter_unverified")
+            name_flags = ("-t", "--testNamePattern", "--test-name-pattern")
+            name_options = []
+            project_options = []
+            for index, arg in enumerate(command[1:], start=1):
+                if arg == "--":
+                    break
+                key, separator, value = arg.partition("=")
+                if key == "-p":
+                    raise RunnerError("vitest_project_filter_unverified")
+                if key.startswith("---") or (
+                    key.startswith("-") and not key.startswith("--") and len(key) != 2
+                ):
+                    # mri interprets nonstandard leading dashes and bundles
+                    # as per-character flags; the proof only supports atomic flags.
+                    raise RunnerError("vitest_name_filter_unverified")
+                if key.startswith("--"):
+                    # CAC canonicalizes kebab-case and applies dotted options to
+                    # their root. Reject unsupported aliases, negation and dots.
+                    root = re.sub(
+                        r"([a-z])-([a-z])",
+                        lambda match: match[1] + match[2].upper(),
+                        key[2:].removeprefix("no-").split(".", 1)[0],
+                    )
+                    if root in ("testNamePattern", "t") and key not in name_flags:
+                        raise RunnerError("vitest_name_filter_unverified")
+                    if root in ("project", "p") and key != "--project":
+                        raise RunnerError("vitest_project_filter_unverified")
+                if key not in (*name_flags, "--project"):
+                    continue
+                argument = (
+                    value
+                    if separator
+                    else (command[index + 1] if index + 1 < len(command) else None)
+                )
+                if key == "--project":
+                    project_options.append(argument)
+                else:
+                    name_options.append(argument)
+            if name_options != [pattern]:
+                raise RunnerError("vitest_name_filter_unverified")
+            if project_options != ([] if project_name is None else [project_name]):
+                raise RunnerError("vitest_project_filter_unverified")
         for field in (
             "testware_ref",
             "testware_revision",
@@ -725,6 +806,9 @@ def execute(plan: dict[str, Any], artifacts_root: Path) -> dict[str, Any]:
                                 project_name=selected_project,
                                 project_verified=selected_project is not None,
                                 reporter_format=reporter_format,
+                                vitest_name_filter_exclusions=plan.get(
+                                    "vitest_name_filter_exclusions"
+                                ),
                             )
                             # A successful process with a missing global JSON
                             # status cannot attest an official Vitest/Jest result.
@@ -994,6 +1078,10 @@ def execute(plan: dict[str, Any], artifacts_root: Path) -> dict[str, Any]:
         "evidence_is_fixture": bool(plan.get("fixture_only", False)),
         "provider_readback": "not_connected",
     }
+    if "vitest_name_filter_exclusions" in plan:
+        result["declared_vitest_name_filter_exclusions"] = plan[
+            "vitest_name_filter_exclusions"
+        ]
     if diagnostic is not None:
         result["diagnosis"] = diagnostic
     if (

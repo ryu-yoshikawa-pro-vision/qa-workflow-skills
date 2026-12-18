@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import unittest
+from copy import deepcopy
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -122,6 +123,176 @@ class VitestTests(unittest.TestCase):
         self.assertEqual(result["results"][1]["runner_status"], "not_collected")
         self.assertFalse(result["tc_verdicts_assessed"])
         self.assertIsNone(result["results"][0]["tc_verdict"])
+
+    def test_vitest_verified_name_filter_keeps_raw_and_selected_populations_distinct(
+        self,
+    ):
+        path = "tests/sample.test.ts"
+        selected = [
+            {"path": path, "title_path": ["suite", name]}
+            for name in ("selected", "selected skip", "selected todo")
+        ]
+        raw_rows = [
+            ("selected", "passed"),
+            ("selected skip", "skipped"),
+            ("selected todo", "todo"),
+            ("outside", "skipped"),
+            ("outside inherited todo", "todo"),
+        ]
+        report = {
+            "success": True,
+            "numTotalTests": 5,
+            "numPassedTests": 1,
+            "numFailedTests": 0,
+            "numPendingTests": 2,
+            "numTodoTests": 2,
+            "testResults": [
+                {
+                    "name": path,
+                    "status": "passed",
+                    "assertionResults": [
+                        {"ancestorTitles": ["suite"], "title": name, "status": status}
+                        for name, status in raw_rows
+                    ],
+                }
+            ],
+        }
+        exclusions = {
+            "pattern": "selected",
+            "tests": [
+                {
+                    "path": path,
+                    "title_path": ["suite", name],
+                    "expected_raw_status": status,
+                }
+                for name, status in raw_rows[3:]
+            ],
+        }
+        kwargs = dict(
+            selected=selected,
+            report=report,
+            source_revision="sha",
+            raw_ref="raw",
+            selection_verified=True,
+        )
+        strict = contract.reconcile_vitest(**kwargs)
+        self.assertFalse(strict["collection_complete"])
+        self.assertEqual(len(strict["unexpected"]), 2)
+        kwargs["vitest_name_filter_exclusions"] = exclusions
+        original_report = deepcopy(report)
+        result = contract.reconcile_vitest(**kwargs)
+        self.assertTrue(result["collection_complete"])
+        self.assertEqual(report, original_report)
+        self.assertEqual(result["raw_assertion_count"], 5)
+        self.assertEqual(result["selected_count"], 3)
+        self.assertEqual(result["unexpected"], [])
+        self.assertEqual(
+            [row["runner_status"] for row in result["results"]],
+            ["passed", "skipped", "todo"],
+        )
+        self.assertTrue(all(row["tc_verdict"] is None for row in result["results"]))
+        self.assertEqual(
+            [row["raw_status"] for row in result["filtered_out"]],
+            ["skipped", "todo"],
+        )
+
+        for case in (
+            "wrong excluded identity",
+            "excluded ran",
+            "excluded failed",
+            "missing excluded row",
+            "missing selected row",
+            "duplicate excluded row",
+            "unknown skipped row",
+            "unexpected empty file report",
+            "duplicate file report",
+            "bad full counters",
+            "failed empty file",
+        ):
+            with self.subTest(case=case):
+                mutated = deepcopy(report)
+                files = mutated["testResults"]
+                rows = files[0]["assertionResults"]
+                if case == "wrong excluded identity":
+                    rows[3]["title"] = "different"
+                elif case == "excluded ran":
+                    rows[3]["status"] = "passed"
+                    mutated["numPendingTests"] -= 1
+                    mutated["numPassedTests"] += 1
+                elif case == "excluded failed":
+                    rows[3]["status"] = "failed"
+                    files[0]["status"] = "failed"
+                    mutated["numPendingTests"] -= 1
+                    mutated["numFailedTests"] += 1
+                    mutated["success"] = False
+                elif case == "missing excluded row":
+                    rows.pop(3)
+                    mutated["numTotalTests"] -= 1
+                    mutated["numPendingTests"] -= 1
+                elif case == "missing selected row":
+                    rows.pop(0)
+                    mutated["numTotalTests"] -= 1
+                    mutated["numPassedTests"] -= 1
+                elif case in ("duplicate excluded row", "unknown skipped row"):
+                    added = rows[3].copy()
+                    if case == "unknown skipped row":
+                        added["title"] = "not inventoried"
+                    rows.append(added)
+                    mutated["numTotalTests"] += 1
+                    mutated["numPendingTests"] += 1
+                elif case == "unexpected empty file report":
+                    files.append(
+                        {
+                            "name": "other.test.ts",
+                            "status": "passed",
+                            "assertionResults": [],
+                        }
+                    )
+                elif case == "duplicate file report":
+                    files.append({**files[0], "assertionResults": [rows.pop()]})
+                elif case == "failed empty file":
+                    files.append(
+                        {
+                            "name": "other.test.ts",
+                            "status": "failed",
+                            "assertionResults": [],
+                        }
+                    )
+                    mutated["success"] = False
+                else:
+                    mutated["numTotalTests"] -= 1
+                self.assertFalse(
+                    contract.reconcile_vitest(**{**kwargs, "report": mutated})[
+                        "collection_complete"
+                    ]
+                )
+
+        first = exclusions["tests"][0]
+        for invalid in (
+            [first, first],
+            [{**first, "title_path": selected[0]["title_path"]}],
+            [{**first, "path": "wrong.test.ts"}],
+            [{**first, "project_name": "different"}],
+            [{**first, "expected_raw_status": "passed"}],
+        ):
+            with self.subTest(exclusions=invalid):
+                with self.assertRaises(contract.ContractError):
+                    contract.reconcile_vitest(
+                        **{
+                            **kwargs,
+                            "vitest_name_filter_exclusions": {
+                                "pattern": "selected",
+                                "tests": invalid,
+                            },
+                        }
+                    )
+        for overrides in (
+            {"selection_verified": False},
+            {"reporter_format": "jest-json"},
+        ):
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(contract.ContractError):
+                    contract.reconcile_vitest(**{**kwargs, **overrides})
 
     def test_vitest_official_json_root_ancestor_is_ignored(self):
         report = {
