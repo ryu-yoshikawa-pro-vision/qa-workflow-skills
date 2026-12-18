@@ -656,6 +656,8 @@ def execute(plan: dict[str, Any], artifacts_root: Path) -> dict[str, Any]:
                 if arg == "--":
                     break
                 key, separator, value = arg.partition("=")
+                if key == "-p":
+                    raise RunnerError("vitest_project_filter_unverified")
                 if key.startswith("---") or (
                     key.startswith("-") and not key.startswith("--") and len(key) != 2
                 ):
@@ -672,7 +674,7 @@ def execute(plan: dict[str, Any], artifacts_root: Path) -> dict[str, Any]:
                     )
                     if root in ("testNamePattern", "t") and key not in name_flags:
                         raise RunnerError("vitest_name_filter_unverified")
-                    if root == "project" and key != "--project":
+                    if root in ("project", "p") and key != "--project":
                         raise RunnerError("vitest_project_filter_unverified")
                 if key not in (*name_flags, "--project"):
                     continue

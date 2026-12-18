@@ -810,6 +810,11 @@ class ActualRunnerTests(unittest.TestCase):
             ["--project.x=foo"],
             ["--project.0=foo"],
             ["--no-project.x=foo"],
+            ["-p", "different"],
+            ["-p=different"],
+            ["--p=different"],
+            ["--no-p"],
+            ["--p.x=foo"],
         ):
             with self.subTest(project_options=project_options):
                 argv = [*plan["argv"], *project_options]
@@ -844,6 +849,14 @@ class ActualRunnerTests(unittest.TestCase):
         code, _, artifact = self.call({**named, "argv": argv, "reviewed_argv": argv})
         self.assertEqual(code, 0)
         self.assertTrue(artifact["declared_selection_matched_report"])
+
+        argv = [*plan["argv"], "--project=named", "-p", "different"]
+        code, summary, artifact = self.call(
+            {**named, "argv": argv, "reviewed_argv": argv}
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(summary["reason"], "vitest_project_filter_unverified")
+        self.assertIsNone(artifact)
 
         for project in ("0", "0x10", " 42 "):
             with self.subTest(project=project):
