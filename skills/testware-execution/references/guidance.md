@@ -20,7 +20,9 @@
 - 固定source commit、repo相対path、suite／title path、実効filterと選択集合で個別testを照合する。ファイル移動や改名、同じtitle、パラメータ化testでは旧版へ自動対応しない。
 - `contract.reconcile_vitest()`はVitest JSON reporterの選択集合を照合する。reporter中の絶対pathは渡された検証済みrepo rootとの一致を確認して正規化する。suite statusと個別assertion statusの矛盾・集計不一致は取得完全としない。
 - `vitest-json`のsuite・title内のLFとCRLFはそのまま照合し、文字列`\n`や空白に置換しない。`skipped`は`numPendingTests`に含め、個別の結果は`skipped`のまま残す。
-- selection_verifiedは実コマンドと列挙完全性の証拠があるときだけtrueとする。Vitest 4の`vitest list --json`にはskip／todoが含まれない場合があるため、事前に対象testwareと突き合わせ、実結果から選択集合を補完しない。重複名の解決不能、missing、unplanned、partial selectionは全件取得・全PASSとしない。
+- selection_verifiedは実コマンドと列挙完全性の証拠があるときだけtrueとする。Vitest 4の`vitest list --json`にはskip／todoが含まれない場合があるため、事前に対象testwareと突き合わせ、実結果から選択集合を補完しない。重複名の解決不能、missing／unplannedは選択集合の取得完全としない。絞り込んだ集合の取得完全は、ファイル全件の実行・PASSを意味しない。
+- Vitest JSONの名前絞り込みは、対象ファイルの列挙済み全testを、実行前に選択集合と除外集合へ分離する。選択集合は `selected`、余分なreporter行を返す除外集合は任意の `vitest_name_filter_exclusions: {pattern, tests}` で渡す。実際のreview済みargvの `--` より前にある名前filter 1個と `pattern` が完全一致し（先頭の `-` とreporter出力pathの置換は不可）、`tests` は同じproject・選択済みファイル内の `path`／`title_path`／`expected_raw_status`（`skipped` または、継承されたtodo等の `todo`）を指定する。名前付きprojectの場合は `project_name` と実効 `--project` を一致させ、指定なしなら実効 `--project` なしに限る。 Vitest CLIが値や指定先を変えうる数値表記、否定・ドット指定・混在表記や短縮flagの連結は、この照合の対象外とする。filter付き `list --json` や実行後reportだけから除外集合を作らない。固定版testwareと同じ環境・projectの事前資料を `selection_evidence_ref` に保持する（呼出元宣言であり実行providerの認証ではない）。
+- 選択外行の照合に成功した場合も生reportと全行集計を保持し、別欄 `filtered_out` にraw statusを記録する。これは実行前の除外宣言との一致を示し、Vitestが報告しないskip／todoの発生理由を確定したものではない。除外行を選択済みのSKIPやPASSに加えない。選択済みのskip／todoはSKIPのまま。宣言の重複・選択との重複、未宣言の追加行・欠落、raw statusや集計の不一致を取得完全としない。別reporterや名前filter以外にはこの宣言を使用しない。
 - retry/attemptをJSON reporterが提供しない場合、attemptの取得完全性は不明と記録する。1件の最終statusを複数attemptへ捏造しない。raw passedはassertion品質やTC合格を証明しない。
 - Vitestのtest-control境界を一般HTTP APIの受入証拠に使わない。独立HTTP fixtureと実製品の結果を分けて保管する。
 

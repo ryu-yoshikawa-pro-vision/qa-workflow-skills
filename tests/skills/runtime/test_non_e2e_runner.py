@@ -683,6 +683,209 @@ class ActualRunnerTests(unittest.TestCase):
         self.assertEqual(artifact["outcome"], "incomplete")
         self.assertEqual(artifact["attempts"][0]["result_collection"], "incomplete")
 
+    def test_vitest_name_filter_exclusions_require_one_exact_reviewed_option(self):
+        path = "tests/sample.test.ts"
+        payload = {
+            "success": True,
+            "numTotalTests": 2,
+            "numPassedTests": 1,
+            "numFailedTests": 0,
+            "numPendingTests": 1,
+            "numTodoTests": 0,
+            "testResults": [
+                {
+                    "name": str(self.repo / path),
+                    "status": "passed",
+                    "assertionResults": [
+                        {"ancestorTitles": [], "title": "selected", "status": "passed"},
+                        {"ancestorTitles": [], "title": "outside", "status": "skipped"},
+                    ],
+                }
+            ],
+        }
+        write = (
+            "import pathlib,sys;pathlib.Path(sys.argv[1]).write_text("
+            + repr(json.dumps(payload))
+            + ",encoding='utf-8')"
+        )
+        command = [sys.executable, "-c", write, "{reporter_file}"]
+        declaration = {
+            "pattern": "selected",
+            "tests": [
+                {
+                    "path": path,
+                    "title_path": ["outside"],
+                    "expected_raw_status": "skipped",
+                }
+            ],
+        }
+        plan = {
+            **self.plan([*command, "--testNamePattern", "selected"], kind="vitest"),
+            "selected": [{"path": path, "title_path": ["selected"]}],
+            "testware_ref": "fixture:sample",
+            "testware_revision": self.sha,
+            "runner_version": "vitest-fixture",
+            "selection_verified": True,
+            "selection_evidence_ref": "fixture:selection",
+            "planned_scope_ref": "fixture:scope",
+            "vitest_name_filter_exclusions": declaration,
+        }
+        code, _, artifact = self.call(plan)
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            artifact["declared_vitest_name_filter_exclusions"], declaration
+        )
+        run = artifact["attempts"][0]
+        self.assertEqual(run["result_collection"], "complete")
+        self.assertEqual(run["reconciliation"]["selected_count"], 1)
+        self.assertEqual(len(run["reconciliation"]["filtered_out"]), 1)
+        self.assertEqual(
+            json.loads(Path(run["raw_report_ref"]).read_text(encoding="utf-8")), payload
+        )
+
+        for suffix in (
+            [],
+            ["--testNamePattern", "different"],
+            ["--testNamePattern=selected", "-t", "different"],
+            ["--", "--testNamePattern", "selected"],
+            ["--testNamePattern=selected", "--no-testNamePattern"],
+            ["--testNamePattern=selected", "--no-test-namePattern"],
+            ["--testNamePattern=selected", "--testName-pattern=outside"],
+            ["--testNamePattern=selected", "--test-namePattern=outside"],
+            ["--testNamePattern=selected", "--testNamePattern.x=outside"],
+            ["--testNamePattern=selected", "--t.x=outside"],
+            ["--testNamePattern=selected", "---t=outside"],
+            ["--testNamePattern=selected", "-tw=outside"],
+        ):
+            with self.subTest(suffix=suffix):
+                argv = [*command, *suffix]
+                code, summary, artifact = self.call(
+                    {**plan, "argv": argv, "reviewed_argv": argv}
+                )
+                self.assertEqual(code, 2)
+                self.assertEqual(summary["reason"], "vitest_name_filter_unverified")
+                self.assertIsNone(artifact)
+
+        # mri coerces these spellings before Vitest uses the option (0 can
+        # disable the filter). None attests an exact literal argument.
+        for pattern in (
+            "--",
+            "--config",
+            "{reporter_file}",
+            "before{reporter_file}",
+            "0",
+            "00",
+            "42",
+            "+4.5",
+            ".5",
+            "9e1",
+            "0x10",
+            "0b101",
+            "0o7",
+            " 42 ",
+            "\ufeff00",
+            "\ufeff",
+        ):
+            with self.subTest(pattern=pattern):
+                argv = [*command, "--testNamePattern", pattern]
+                code, summary, artifact = self.call(
+                    {
+                        **plan,
+                        "argv": argv,
+                        "reviewed_argv": argv,
+                        "vitest_name_filter_exclusions": {
+                            **declaration,
+                            "pattern": pattern,
+                        },
+                    }
+                )
+                self.assertEqual(code, 2)
+                self.assertEqual(summary["reason"], "vitest_name_filter_unverified")
+                self.assertIsNone(artifact)
+
+        for project_options in (
+            ["--project", "different"],
+            ["--project=different"],
+            ["--no-project"],
+            ["--project.x=foo"],
+            ["--project.0=foo"],
+            ["--no-project.x=foo"],
+        ):
+            with self.subTest(project_options=project_options):
+                argv = [*plan["argv"], *project_options]
+                code, summary, artifact = self.call(
+                    {**plan, "argv": argv, "reviewed_argv": argv}
+                )
+                self.assertEqual(code, 2)
+                self.assertEqual(summary["reason"], "vitest_project_filter_unverified")
+                self.assertIsNone(artifact)
+
+        named = {
+            **plan,
+            "selected": [
+                {**item, "project_name": "named"} for item in plan["selected"]
+            ],
+            "vitest_name_filter_exclusions": {
+                **declaration,
+                "tests": [
+                    {**row, "project_name": "named"} for row in declaration["tests"]
+                ],
+            },
+        }
+        argv = [*plan["argv"], "--", "--project=named"]
+        code, summary, artifact = self.call(
+            {**named, "argv": argv, "reviewed_argv": argv}
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(summary["reason"], "vitest_project_filter_unverified")
+        self.assertIsNone(artifact)
+
+        argv = [*plan["argv"], "--project=named"]
+        code, _, artifact = self.call({**named, "argv": argv, "reviewed_argv": argv})
+        self.assertEqual(code, 0)
+        self.assertTrue(artifact["declared_selection_matched_report"])
+
+        for project in ("0", "0x10", " 42 "):
+            with self.subTest(project=project):
+                argv = [*plan["argv"], f"--project={project}"]
+                code, summary, artifact = self.call(
+                    {
+                        **named,
+                        "argv": argv,
+                        "reviewed_argv": argv,
+                        "selected": [
+                            {**row, "project_name": project}
+                            for row in named["selected"]
+                        ],
+                        "vitest_name_filter_exclusions": {
+                            **declaration,
+                            "tests": [
+                                {**row, "project_name": project}
+                                for row in declaration["tests"]
+                            ],
+                        },
+                    }
+                )
+                self.assertEqual(code, 2)
+                self.assertEqual(summary["reason"], "vitest_project_filter_unverified")
+                self.assertIsNone(artifact)
+
+        for suffix in (["--test-name-pattern=selected"], ["-t", "selected"]):
+            with self.subTest(suffix=suffix):
+                argv = [*command, *suffix]
+                code, _, artifact = self.call(
+                    {**plan, "argv": argv, "reviewed_argv": argv}
+                )
+                self.assertEqual(code, 0)
+                self.assertTrue(artifact["declared_selection_matched_report"])
+
+        code, summary, artifact = self.call(
+            {**plan, "runner_kind": "component", "reporter_format": "jest-json"}
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(summary["reason"], "vitest_name_filter_exclusions_unverified")
+        self.assertIsNone(artifact)
+
     def test_component_native_jest_compatible_json_report(self):
         report = {
             "success": True,
